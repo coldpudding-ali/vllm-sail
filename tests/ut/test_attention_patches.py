@@ -15,10 +15,12 @@ import ast
 import importlib
 import inspect
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 import vllm_sail.patch as patch_pkg
+from tests.support.source import function
 from vllm_sail.patch.utils import PATCH_MARKER, PATCH_REGISTRY
 
 
@@ -520,6 +522,66 @@ def test_phase4_metadata_shape(installed) -> None:
         assert record.reason.strip(), record.target
         assert record.remove_when.strip(), record.target
         assert record.remove_when.strip().lower() != "todo", record.target
+
+
+@pytest.mark.upstream_source
+def test_grouped_decode_dispatch_matches_upstream_grid_and_launch_arguments(
+    upstream_source_root,
+):
+    name = "_decode_grouped_att_m_fwd"
+    platform = SimpleNamespace(
+        is_rocm=lambda: False, is_ppu=lambda: True, is_device_capability=lambda _: False
+    )
+    namespace = {
+        "current_platform": platform,
+        "is_hip_": False,
+        "triton": SimpleNamespace(
+            next_power_of_2=lambda n: 1 << (n - 1).bit_length(),
+            cdiv=lambda n, d: (n + d - 1) // d,
+        ),
+        "_page_stride": lambda tensor, size: tensor.stride(0),
+        "_use_q_tensor_descriptor": lambda *args: False,
+    }
+    original = function(
+        upstream_source_root / "vllm/v1/attention/ops/triton_decode_attention.py",
+        name,
+        namespace,
+    )
+    patched = function(
+        "vllm_sail/patch/enhancement/attention/triton_decode_attention.py",
+        name,
+        namespace,
+    )
+
+    def tensor(shape):
+        return SimpleNamespace(shape=shape, stride=lambda dim: 1)
+
+    args = (
+        tensor((3, 32, 576)),
+        tensor((4, 16, 1, 576)),
+        tensor((4, 16, 1, 512)),
+        tensor((3, 32, 4, 513)),
+        tensor((3, 16)),
+        tensor((3,)),
+        4,
+        0.1,
+        16,
+        0,
+        1,
+        1,
+    )
+    grid, launch = patched(*args, is_mla=True)
+    assert (grid, launch) == original(*args, is_mla=True)
+    assert grid == (2, 3, 4)
+
+
+@pytest.mark.requires_runtime
+def test_triton_mla_registers_warmup_on_the_runtime_dispatcher(installed):
+    provider = importlib.import_module("vllm.v1.attention.ops.triton_decode_attention")
+    consumer = importlib.import_module("vllm.v1.attention.backends.mla.triton_mla")
+    launcher = provider._decode_grouped_att_m_fwd
+    assert consumer._decode_grouped_att_m_fwd is launcher
+    assert callable(launcher.register_warmup)
 
 
 @pytest.mark.requires_runtime

@@ -25,7 +25,7 @@ extend_enum(Fp8MoeBackend, "BATCHED_PPU_DEEPGEMM", "BATCHED_PPU_DEEPGEMM")
 
 _upstream_get_priority_backends = oracle._get_priority_backends
 _upstream_backend_to_kernel_cls = oracle.backend_to_kernel_cls
-_upstream_map_fp8_backend = oracle.map_fp8_backend
+_upstream_resolve_fp8_backend = oracle._resolve_fp8_backend
 _upstream_select_fp8_moe_backend = oracle.select_fp8_moe_backend
 
 
@@ -88,14 +88,14 @@ def backend_to_kernel_cls(
 
 @patch(
     _MODULE,
-    "map_fp8_backend",
+    "_resolve_fp8_backend",
     reason="The public ppu_deep_gemm string has no upstream FP8 member mapping.",
     remove_when=_REMOVE_WHEN,
 )
-def map_fp8_backend(runner_backend: MoEBackend) -> Fp8MoeBackend:
+def _resolve_fp8_backend(runner_backend: MoEBackend):
     if runner_backend == "ppu_deep_gemm":
-        return Fp8MoeBackend.PPU_DEEPGEMM
-    return _upstream_map_fp8_backend(runner_backend)
+        return Fp8MoeBackend.PPU_DEEPGEMM, None
+    return _upstream_resolve_fp8_backend(runner_backend)
 
 
 def _select_ppu_backend(config, weight_key, activation_key, backend):
@@ -171,6 +171,8 @@ def convert_to_fp8_moe_kernel_format(
     w2_scale,
     w13_input_scale,
     w2_input_scale,
+    *,
+    experts_cls=None,
 ):
     if fp8_backend in (Fp8MoeBackend.PPU_DEEPGEMM, Fp8MoeBackend.BATCHED_PPU_DEEPGEMM):
         block_shape = getattr(layer, "weight_block_size", None)
@@ -188,6 +190,7 @@ def convert_to_fp8_moe_kernel_format(
         w2_scale,
         w13_input_scale,
         w2_input_scale,
+        experts_cls=experts_cls,
     )
 
 

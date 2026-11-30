@@ -101,6 +101,8 @@ def gdn_provider(modules, monkeypatch, upstream_source_root):
 
     class Layer:
         def __init__(self, config, vllm_config, prefix=""):
+            self.beta_scale = 1.0
+            self.A_log = NS(dtype=torch.float32)
             self.head_k_dim = self.head_v_dim = 128
             self.num_k_heads, self.num_v_heads = 2, 4
             self.gqa_interleaved_layout = False

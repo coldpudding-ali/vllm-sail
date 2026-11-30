@@ -91,7 +91,11 @@ def context(modules, resident, source_root=None, copied=True, functional=False):
         ),
         "tl": NS(float32="f32", float16="f16", bfloat16="bf16"),
         "functools": functools,
-        "current_platform": NS(is_ppu=lambda: True, is_rocm=lambda: False),
+        "current_platform": NS(
+            is_ppu=lambda: True,
+            is_rocm=lambda: False,
+            is_integrated_gpu=lambda _: False,
+        ),
         "kInt8StaticTensorSym": "static_int8",
         "try_get_optimal_moe_config": lambda *a, **kw: config,
         "_get_config_quant_dtype": lambda **kw: None,
@@ -303,7 +307,11 @@ def test_empty_expert_batch_does_not_prepare_or_launch(
     experts.TritonExperts = type("TritonExperts", (), {"apply": unexpected})
     modules(
         "vllm.platforms",
-        current_platform=NS(is_ppu=lambda: True, is_rocm=lambda: False),
+        current_platform=NS(
+            is_ppu=lambda: True,
+            is_rocm=lambda: False,
+            is_integrated_gpu=lambda _: False,
+        ),
     )
     registry = patch_utils_module.PATCH_REGISTRY
     before = len(registry)

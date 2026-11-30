@@ -586,7 +586,6 @@ def test_sm100_hc_exclusion_and_marlin_schemas_follow_real_bindings(
         "fused_kimi_k3_mla_key_concat_kv_cache_insert",
         "fused_kimi_k3_mla_qkv_quant_kv_cache_fp8_insert",
         "concat_and_cache_mla_rope_fused",
-        "selective_scan_fwd",
         "rms_norm_static_fp8_quant",
         "fused_add_rms_norm_static_fp8_quant",
         "rms_norm_dynamic_per_token_quant",

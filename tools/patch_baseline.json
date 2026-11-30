@@ -1,7 +1,6 @@
 {
   "vllm.config.attention.AttentionConfig.resolve_indexer_kv_dtype": "a0f25a7cbb4048d64f3731e2a386940d2f1e793c7c4576782f7131843ae9b0f2",
   "vllm.config.compilation.CompilationConfig.set_splitting_ops_for_v1": "96e322f7af2c2e86381fc46042036484b3e229029b0722ba80bb87ef82a8fc7a",
-  "vllm.config.kernel.MoEBackend": "additive",
   "vllm.config.model._get_and_verify_dtype": "77610d0d74705260d816441f3d414ab19fa84d1eb9e24cd9614c9af555097429",
   "vllm.device_allocator.cumem.CuMemAllocator.get_instance": "a53acb2fb6ee6f27b906d900f2c9c6e1da8bdbae3f96a44280ece4ea3eaecc2d",
   "vllm.distributed.device_communicators.all2all.DeepEPLLAll2AllManager._make_all2all_kwargs": "9f83c40762c6348719a08070d829598e69d8d929c73aa8448431b354ea3a7030",
@@ -74,7 +73,6 @@
   "vllm.model_executor.layers.fused_moe.oracle.fp8.backend_to_kernel_cls": "7753d72e92f07c37718ac225ada03ac663be3ab7ed4b0f04b971bcc335d2e039",
   "vllm.model_executor.layers.fused_moe.oracle.fp8.convert_to_fp8_moe_kernel_format": "b05f319f6ec0d558f4b1f634fbbdbf94ece36779b2038cf991a11d0531752bbb",
   "vllm.model_executor.layers.fused_moe.oracle.fp8.make_fp8_moe_quant_config": "a595e0f62e5732beeb765c13a78bd1ef1e3b89c9620e71c19dd318b0e4315e19",
-  "vllm.model_executor.layers.fused_moe.oracle.fp8.map_fp8_backend": "0a59717a79d36246bf1b2e5384bb32a5e9352f292baf666876657b0683d87d70",
   "vllm.model_executor.layers.fused_moe.oracle.fp8.select_fp8_moe_backend": "1b37c88627d24135acedcf8cd1030d188c6914a66002694d6edffb4312649689",
   "vllm.model_executor.layers.fused_moe.oracle.int8._get_priority_backends": "4fabbb72efaf5e283da41e69520badfdcf9b3b88a7b43aac48cba3cff43ee8ff",
   "vllm.model_executor.layers.fused_moe.oracle.int8.backend_to_kernel_cls": "5f570a3d6a74e1926a91a1a88b56f9cf622e31bdb71a75a8af02776b56a11a68",

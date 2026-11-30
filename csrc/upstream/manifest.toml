@@ -18,7 +18,7 @@ schema = 1
 
 # The exact upstream vLLM ref the corpus is translated from. Bumping this means
 # re-running tools/port_upstream_kernels.py and reviewing the diff.
-upstream_ref = "e83d82a46b50a27534584a8bf4c6dd2d2cb9eeb5"
+upstream_ref = "baf1dbedbdfdd45ef1f77740c7a9752b520998c0"
 
 # Compiled tiers, in the order CMake receives them. `x` must never appear here.
 # Must stay above [tiers]: a bare key after a table header belongs to that table.
@@ -453,13 +453,6 @@ tier = "a"
 hazards = ["ptx"]
 ops = ["fused_minimax_m3_qknorm_rope_kv_insert"]
 notes = "MiniMax M3 dense/sparse forward dependency. HGGC uses ordinary launches; norm, NeoX RoPE, main/index cache layouts and SDK FP8 conversions are preserved. Device verification is required on PPU 1.0 and 1.5."
-
-[[entry]]
-path = "csrc/mamba/selective_scan_fwd.cu"
-tier = "a"
-hazards = ["cub"]
-ops = ["selective_scan_fwd"]
-notes = "Mamba1/Jamba prefill scan. Uses SDK CUB BlockLoad/BlockStore/BlockScan through the existing ppu_kernel_compat.h namespace bridge, preserving grouped variable B/C, initial states, null slots and APC chunk state writes."
 
 [[entry]]
 path = "csrc/cache_kernels_fused.cu"

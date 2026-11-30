@@ -843,6 +843,7 @@ def test_real_engine_steps_keep_aborts_after_wait_and_close_ranges(
 
     core.scheduler = SimpleNamespace(
         has_requests=lambda: not queued or deferred,
+        should_schedule=lambda: not queued or deferred,
         schedule=lambda throttle: (next_scheduled if deferred else scheduled)
         if throttle is True
         else pytest.fail("throttle lost"),
@@ -869,6 +870,14 @@ def test_real_engine_steps_keep_aborts_after_wait_and_close_ranges(
         else pytest.fail("unexpected finished schedule")
     )
     core.log_error_detail = diagnostic
+    core._pp_admission = False
+    core.deferred_step = None
+    for helper in ("_wait_for_new_request", "_handle_inputs_while_waiting"):
+        setattr(
+            core,
+            helper,
+            types.MethodType(function(path, f"EngineCore.{helper}", {}), core),
+        )
     core._wait_for_output = types.MethodType(
         function(path, "EngineCore._wait_for_output", {}), core
     )

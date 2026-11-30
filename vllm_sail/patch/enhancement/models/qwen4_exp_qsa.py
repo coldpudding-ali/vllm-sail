@@ -213,12 +213,14 @@ def impl_forward(
     layer: torch.nn.Module,
     query: torch.Tensor,
     kv_cache: torch.Tensor,
-    attn_metadata: qsa.Qwen4ExpQSAMetadata,
+    attn_metadata: qsa.Qwen4ExpQSANvidiaMetadata | qsa.Qwen4ExpQSAHiSparseMetadata,
     output: torch.Tensor,
     *,
     token_to_req: torch.Tensor,
     use_prefill_config: bool,
     output_gate: torch.Tensor,
+    block_indices: torch.Tensor,
+    positions: torch.Tensor,
 ) -> torch.Tensor:
     if not self._sail_qsa_fa3.use_fa3:
         return _impl_forward(
@@ -231,6 +233,8 @@ def impl_forward(
             token_to_req=token_to_req,
             use_prefill_config=use_prefill_config,
             output_gate=output_gate,
+            block_indices=block_indices,
+            positions=positions,
         )
 
     # The full tensor, not just the live rows: the owner allocates it with

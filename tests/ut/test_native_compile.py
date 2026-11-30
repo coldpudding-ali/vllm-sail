@@ -448,37 +448,6 @@ def test_model_fused_kernels_use_ordinary_hg_launches(tmp_path, arch, model):
     assert "hggcTriggerProgrammaticLaunchCompletion(" not in result.stdout
 
 
-def test_mamba_scan_composition_and_prefix_carry(tmp_path):
-    """Compile the real scan functors against a worked recurrence example."""
-    compiler = _tool("c++")
-    source = (ROOT / "csrc/upstream/mamba/selective_scan.h").read_text()
-    start = source.index("template<typename scalar_t> struct SSMScanOp;")
-    end = source.index("template<typename Ktraits>", start)
-    unit = tmp_path / "scan.cpp"
-    unit.write_text(
-        "#include <cassert>\n#include <type_traits>\n"
-        "#define __device__ constexpr\n#define __forceinline__ inline\n"
-        "struct float2 { float x, y; }; struct float4 { float x, y, z, w; };\n"
-        "constexpr float2 make_float2(float x, float y) { return {x, y}; }\n"
-        + source[start:end]
-        + """
-constexpr bool check_scan() {
-  SSMScanOp<float> op;
-  auto ab = op(op({2, 3}, {5, 7}), {11, 13});
-  if (ab.x != 110 || ab.y != 255) return false;
-  SSMScanPrefixCallbackOp<float> callback({1, 17});
-  auto old = callback(ab);
-  if (old.x != 1 || old.y != 17) return false;
-  if (callback.running_prefix.y != 2125) return false;
-  old = callback({0.5f, -1});
-  return old.y == 2125 && callback.running_prefix.y == 1061.5f;
-}
-static_assert(check_scan());
-"""
-    )
-    _run([compiler, "-std=c++17", "-fsyntax-only", str(unit)])
-
-
 @pytest.mark.parametrize("arch", [800, 890])
 def test_fused_quant_and_qk_helpers_compile_without_ptx(tmp_path, arch):
     """Type-check generated HG helper branches; numerical tests need a PPU."""

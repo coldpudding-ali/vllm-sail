@@ -20,7 +20,6 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import MoERunner
-from vllm.model_executor.layers.fused_moe.deep_gemm_utils import compute_aligned_M
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsLinearMethod,
@@ -32,6 +31,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import num_compute_units
 
 import vllm_sail.envs as ppu_envs
+from vllm_sail.model_executor.layers.fused_moe.deep_gemm_utils import compute_aligned_M
 from vllm_sail.model_executor.layers.fused_moe.experts.batched_deep_gemm_moe import (
     PPUBatchedDeepGemmExperts,
     PPUBatchedDeepGemmExpertsMXFP4,
@@ -1224,9 +1224,7 @@ def _fused_moe_grouped_gemm_may_use_deep_gemm_w4a8(
     fused_experts = moe_kernel.impl.fused_experts
     return isinstance(
         fused_experts,
-        PPUBatchedDeepGemmExpertsMXFP4W4A8
-        if masked
-        else PPUDeepGemmExpertsMXFP4W4A8,
+        PPUBatchedDeepGemmExpertsMXFP4W4A8 if masked else PPUDeepGemmExpertsMXFP4W4A8,
     )
 
 
@@ -1303,9 +1301,7 @@ def _deepgemm_grouped_w4a8_gemm_nt_contiguous_warmup(
         for num_tokens in m_values:
             # Per-expert token counts for the evenly distributed expert ids.
             base = num_tokens // num_experts
-            rows = torch.full(
-                (num_experts,), base, device=device, dtype=torch.int32
-            )
+            rows = torch.full((num_experts,), base, device=device, dtype=torch.int32)
             rows[0] += num_tokens - base * num_experts
             m_grouped_fp8_fp4_gemm_nt_nopad(
                 (a[:num_tokens], a_scales[:num_tokens]),
@@ -1773,9 +1769,7 @@ def deep_gemm_warmup(model: torch.nn.Module, max_tokens: int):
                 )
                 deepgemm_grouped_w4a16_gemm_nt_masked_warmup(model, max_tokens, pbar)
             if total_w4a8:
-                deepgemm_grouped_w4a8_gemm_nt_contiguous_warmup(
-                    model, max_tokens, pbar
-                )
+                deepgemm_grouped_w4a8_gemm_nt_contiguous_warmup(model, max_tokens, pbar)
                 deepgemm_grouped_w4a8_gemm_nt_masked_warmup(model, max_tokens, pbar)
     else:
         if total:

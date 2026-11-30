@@ -6,7 +6,7 @@
 # tiers. vllm_sail/native/stubs.py registers each one so a call fails
 # with a named NotImplementedError instead of an AttributeError, and so
 # capability probes answer False instead of raising.
-# Upstream vLLM e83d82a46b50a27534584a8bf4c6dd2d2cb9eeb5; compiled tiers a.
+# Upstream vLLM baf1dbedbdfdd45ef1f77740c7a9752b520998c0; compiled tiers a.
 
 [[op]]
 namespace = "_C_custom_ar"
@@ -290,6 +290,14 @@ reason = "not declared in csrc/upstream/manifest.toml"
 
 [[op]]
 namespace = "_C"
+name = "gdn_prefill_conv"
+schema = "gdn_prefill_conv(Tensor x, Tensor weight,Tensor! conv_states, Tensor query_start_loc,Tensor cache_indices, Tensor has_initial_state,Tensor a, Tensor b, Tensor A_log, Tensor dt_bias,Tensor! q, Tensor! k, Tensor! v, Tensor! g, Tensor! beta,int num_k_heads, int head_dim, bool output_g_exp,float beta_scale, int null_block_id) -> ()"
+kind = "compute"
+tier = "unclaimed"
+reason = "not declared in csrc/upstream/manifest.toml"
+
+[[op]]
+namespace = "_C"
 name = "get_cutlass_batched_moe_mm_data"
 schema = "get_cutlass_batched_moe_mm_data(Tensor! expert_offsets,                              Tensor! problem_sizes1,                              Tensor! problem_sizes2,                              Tensor expert_num_tokens,                              int num_local_experts, int padded_m,                              int n, int k) -> ()"
 kind = "compute"
@@ -380,6 +388,14 @@ reason = "not declared in csrc/upstream/manifest.toml"
 namespace = "_C_cache_ops"
 name = "hisparse_resolve_residency"
 schema = "hisparse_resolve_residency(Tensor host_cache,                 Tensor! hot_cache,                 Tensor hot_block_table,                 Tensor global_indices,                 Tensor! hot_indices,                 Tensor! device_global_indices,                 Tensor! lru_slots,                 Tensor? request_state_indices,                 int region_stride,                 int max_union_rows,                 Tensor(a!)? stats=None,                 Tensor(b!)? attention_indices=None,                 int attention_block_stride=0,                 Tensor? request_ids=None,                 Tensor? source_block_table=None,                 int source_block_size=0,                 Tensor(c!)? valid_counts=None,                 Tensor(d!)? swap_host_physical_rows=None,                 Tensor(e!)? swap_device_physical_rows=None,                 Tensor(f!)? swap_counts=None,                 Tensor? resident_block_table=None,                 int resident_block_size=0,                 Tensor? num_valid_rows=None) -> ()"
+kind = "compute"
+tier = "unclaimed"
+reason = "not declared in csrc/upstream/manifest.toml"
+
+[[op]]
+namespace = "_C"
+name = "hy_v4_ihc_boundary"
+schema = "hy_v4_ihc_boundary(Tensor residual, Tensor? x, Tensor? post, Tensor weight, Tensor hc_scale, Tensor hc_base, Tensor? norm_weight, float magnitude, float hc_eps, float rms_eps, float variance_eps, bool round_before_norm, bool fp8_out=False) -> (Tensor, Tensor, Tensor, Tensor, Tensor)"
 kind = "compute"
 tier = "unclaimed"
 reason = "not declared in csrc/upstream/manifest.toml"
@@ -599,6 +615,14 @@ schema = "open_mem_handle(Tensor mem_handle) -> int"
 kind = "compute"
 tier = "b"
 reason = "no PPU implementation"
+
+[[op]]
+namespace = "_C"
+name = "qwen4_exp_hc_down_silu"
+schema = "qwen4_exp_hc_down_silu(Tensor! lowrank, Tensor! inj_out, Tensor xn, Tensor w_down) -> ()"
+kind = "compute"
+tier = "unclaimed"
+reason = "not declared in csrc/upstream/manifest.toml"
 
 [[op]]
 namespace = "_C"

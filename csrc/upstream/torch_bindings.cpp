@@ -369,23 +369,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "Tensor! scale, Tensor? scale_ub) -> "
       "()");
 
-  // Mamba selective scan kernel
-  ops.def(
-      "selective_scan_fwd(Tensor! u, Tensor! delta,"
-      "Tensor! A, Tensor! B, Tensor! C,"
-      "Tensor? D_, Tensor!? z_, Tensor? delta_bias_,"
-      "bool delta_softplus,"
-      "Tensor? query_start_loc,"
-      "Tensor? cache_indices,"
-      "Tensor? has_initial_state,"
-      "Tensor! ssm_states,"
-      "int null_block_id,"
-      "int block_size,"
-      "Tensor? block_idx_first_scheduled_token,"
-      "Tensor? block_idx_last_scheduled_token,"
-      "Tensor? initial_state_idx,"
-      "Tensor? cu_chunk_seqlen,"
-      "Tensor? last_chunk_indices) -> ()");
+#ifndef USE_ROCM
+#endif  // USE_ROCM
 
   // LongCat n-gram embedding index kernel. All tensor args are marked mutable
   // to match the (non-const) stable-Tensor& C++ signature; only ne_token_table
@@ -527,9 +512,8 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
   ops.impl("dynamic_scaled_fp8_quant", TORCH_BOX(&dynamic_scaled_fp8_quant));
   ops.impl("dynamic_per_token_scaled_fp8_quant",
            TORCH_BOX(&dynamic_per_token_scaled_fp8_quant));
-
-  // Mamba kernels
-  ops.impl("selective_scan_fwd", TORCH_BOX(&selective_scan_fwd));
+#ifndef USE_ROCM
+#endif  // USE_ROCM
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_C, CPU, ops) {

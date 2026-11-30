@@ -76,6 +76,21 @@ def load_moe_oracle(upstream, name, namespace):
         "_UNSET": object(),
         "logger": namespace["logger"],
     }
+    if name == "Fp8MoEKernelOracle" and "current_platform" in namespace:
+        from typing import Literal, get_args
+
+        config_path = upstream.parents[4] / "config/kernel.py"
+        names = next(
+            ast.literal_eval(node.value.slice)
+            for node in ast.parse(config_path.read_text()).body
+            if isinstance(node, ast.Assign)
+            and ast.unparse(node.targets[0]) == "InTreeMoEBackend"
+        )
+        base_namespace.update(
+            current_platform=namespace["current_platform"],
+            get_args=get_args,
+            InTreeMoEBackend=Literal[names],
+        )
     namespace["MoEKernelOracle"] = function(
         upstream.parent / "base.py", "MoEKernelOracle", base_namespace
     )

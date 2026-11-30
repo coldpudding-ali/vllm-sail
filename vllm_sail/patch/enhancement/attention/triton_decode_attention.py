@@ -21,11 +21,20 @@ platform-detection rule; ``is_hip_`` keeps its upstream module-level meaning
 
 from __future__ import annotations
 
+import sys
+
+from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+    DispatchSpec,
+    triton_kernel_dispatcher_with_warmup,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import triton
 from vllm.v1.attention.ops.triton_decode_attention import (
+    _decode_grouped_att_m_fwd as _original_dispatcher,
+    _decode_grouped_att_m_fwd_warmup_inputs,
     _fwd_grouped_kernel_stage1,
     _page_stride,
+    _use_q_tensor_descriptor,
 )
 
 from vllm_sail.patch.utils import patch
@@ -49,6 +58,10 @@ _MODULE = "vllm.v1.attention.ops.triton_decode_attention"
         "change, or the fork drops its architecture-specific tile edits."
     ),
 )
+@triton_kernel_dispatcher_with_warmup(
+    kernel=_fwd_grouped_kernel_stage1,
+    warmup_inputs=_decode_grouped_att_m_fwd_warmup_inputs,
+)
 def _decode_grouped_att_m_fwd(
     q,
     k_buffer,
@@ -64,7 +77,7 @@ def _decode_grouped_att_m_fwd(
     v_scale,
     is_mla=False,
     sliding_window=0,
-):
+) -> DispatchSpec:
     # with is_mla there is only a single c_kv in smem.
     # could increase BLOCK or num_stages.
     Lk = k_buffer.shape[-1]
@@ -116,8 +129,8 @@ def _decode_grouped_att_m_fwd(
     BLOCK_H = 16
     NUM_KV_SPLITS = num_kv_splits
     grid = (
-        batch,
         triton.cdiv(head_num, min(BLOCK_H, kv_group_num)),
+        batch,
         NUM_KV_SPLITS,
     )
 
@@ -134,28 +147,31 @@ def _decode_grouped_att_m_fwd(
         # exceeds 101376 bytes limit
         num_stages = 1
 
-    _fwd_grouped_kernel_stage1[grid](
-        q,
-        k_buffer,
-        v_buffer,
-        sm_scale,
-        Req_to_tokens,
-        B_Seqlen,
-        att_out,
-        Req_to_tokens.stride(0),
-        q.stride(0),
-        q.stride(1),
-        _page_stride(k_buffer, page_size),
-        k_buffer.stride(-3),  # Assume (..., PAGE_SIZE, NUM_HEADS, HEAD_DIM)
-        k_buffer.stride(-2),  # Assume (..., PAGE_SIZE, NUM_HEADS, HEAD_DIM)
-        _page_stride(v_buffer, page_size),
-        v_buffer.stride(-3),  # Assume (..., PAGE_SIZE, NUM_HEADS, HEAD_DIM)
-        v_buffer.stride(-2),  # Assume (..., PAGE_SIZE, NUM_HEADS, HEAD_DIM)
-        att_out.stride(0),
-        att_out.stride(1),
-        att_out.stride(2),
-        k_scale,
-        v_scale,
+    use_td = _use_q_tensor_descriptor(q, k_buffer, is_mla)
+
+    return grid, dict(
+        Q=q,
+        K_Buffer=k_buffer,
+        V_Buffer=v_buffer,
+        sm_scale=sm_scale,
+        Req_to_tokens=Req_to_tokens,
+        B_Seqlen=B_Seqlen,
+        Att_Out=att_out,
+        stride_req_to_tokens_b=Req_to_tokens.stride(0),
+        stride_qbs=q.stride(0),
+        stride_qh=q.stride(1),
+        stride_buf_kpbs=_page_stride(k_buffer, page_size),
+        # Assume (..., PAGE_SIZE, NUM_HEADS, HEAD_DIM)
+        stride_buf_kbs=k_buffer.stride(-3),
+        stride_buf_kh=k_buffer.stride(-2),
+        stride_buf_vpbs=_page_stride(v_buffer, page_size),
+        stride_buf_vbs=v_buffer.stride(-3),
+        stride_buf_vh=v_buffer.stride(-2),
+        stride_mid_ob=att_out.stride(0),
+        stride_mid_oh=att_out.stride(1),
+        stride_mid_os=att_out.stride(2),
+        k_scale=k_scale,
+        v_scale=v_scale,
         kv_group_num=kv_group_num,
         q_head_num=head_num,
         BLOCK_DMODEL=BLOCK_DMODEL,
@@ -171,6 +187,18 @@ def _decode_grouped_att_m_fwd(
         Lk=Lk,
         Lv=Lv,
         IS_MLA=is_mla,
+        USE_TD=use_td,
         SLIDING_WINDOW=sliding_window,
         **extra_kargs,
     )
+
+# The MLA backend can cache the dispatcher before the plugin is installed.
+_mla_module = "vllm.v1.attention.backends.mla.triton_mla"
+_mla = sys.modules.get(_mla_module)
+if getattr(_mla, "_decode_grouped_att_m_fwd", None) is _original_dispatcher:
+    patch(
+        _mla_module,
+        "_decode_grouped_att_m_fwd",
+        reason="A preloaded Triton MLA backend must warm up the dispatcher used at decode.",
+        remove_when="Triton MLA looks up the grouped decode dispatcher on the provider.",
+    )(_decode_grouped_att_m_fwd)

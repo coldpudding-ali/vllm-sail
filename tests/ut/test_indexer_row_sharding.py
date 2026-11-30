@@ -127,15 +127,8 @@ def row_shard_case():
             tp_size=2,
             use_shardq=shard,
             fused_mqa_topk_eligible=False,
-            shardq_gather_indices=NS(cpu=Values(np.zeros(8, dtype=np.int64))),
-            shardq_query_start_loc=NS(cpu=Values(np.zeros(2, dtype=np.int32))),
+            device="cpu",
             _prefill_split_seq_lens=lambda value: value,
-        )
-        builder.shardq_gather_indices.copy_to_gpu = (
-            lambda count: builder.shardq_gather_indices.cpu[:count]
-        )
-        builder.shardq_query_start_loc.copy_to_gpu = (
-            lambda count: builder.shardq_query_start_loc.cpu[:count]
         )
 
         def chunk_specs(seq_lens, query_lens, *args, **kwargs):
@@ -180,6 +173,7 @@ def row_shard_case():
             "torch": NS(
                 diff=lambda value: value.diff(),
                 searchsorted=searchsorted,
+                from_numpy=Values,
                 bfloat16="bf16",
                 float32="f32",
             ),
@@ -188,11 +182,19 @@ def row_shard_case():
             "np": np,
             "build_prefill_chunk_metadata": chunk_metadata,
             "build_shardq_split": split,
+            "async_tensor_h2d": lambda values, device: values
+            if isinstance(values, Values)
+            else Values(values),
             "DeepseekV32IndexerMetadata": lambda **kwargs: NS(**kwargs),
             "DeepseekV32IndexerPrefillMetadata": lambda chunks, **kwargs: NS(
                 chunks=chunks, **kwargs
             ),
         }
+        namespace["upload_shardq_indices"] = function(
+            upstream_source_root / "vllm/v1/attention/backends/mla/indexer.py",
+            "upload_shardq_indices",
+            namespace,
+        )
         return builder, common, namespace, compressed_calls, shard_calls
 
     return make

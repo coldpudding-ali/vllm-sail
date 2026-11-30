@@ -64,6 +64,8 @@ _upstream_can_use_mtp = QwenGatedDeltaNetAttention._can_use_fused_gdn_mtp_decode
 
 
 def _pla_unsupported_reason(layer):
+    if layer.beta_scale != 1.0:
+        return "PLA decode requires unscaled beta"
     if layer.head_k_dim != 128 or layer.head_v_dim != 128:
         return "PLA decode requires K=V=128"
     if layer.get_state_dtype()[1] != torch.float32:

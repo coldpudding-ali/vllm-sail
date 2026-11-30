@@ -7,7 +7,7 @@ an owner:
 * ``all2all_deepep_shrink``     — vllm/distributed/device_communicators/all2all.py
 * ``gpu_worker_max_split``      — vllm/v1/worker/gpu_worker.py
 * ``compilation_attention_ops`` — vllm/config/compilation.py
-* ``kernel_moe_backend_literal``— vllm/config/kernel.py
+* ``kernel_moe_backend_validation``— vllm/config/kernel.py
 * ``minimax_fused_ar_rms_qk``   — vllm/model_executor/layers/minimax_rms_norm/
   rms_norm_tp.py
 
@@ -33,7 +33,7 @@ from vllm_sail.patch.enhancement.residual import (
     all2all_deepep_shrink,
     compilation_attention_ops,
     gpu_worker_max_split,
-    kernel_moe_backend_literal,
+    kernel_moe_backend_validation,
     minimax_fused_ar_rms_qk,
 )
 
@@ -42,7 +42,7 @@ __all__ = [
     "compilation_attention_ops",
     "gpu_worker_max_split",
     "install",
-    "kernel_moe_backend_literal",
+    "kernel_moe_backend_validation",
     "minimax_fused_ar_rms_qk",
 ]
 
@@ -52,7 +52,7 @@ _MODULES = (
     all2all_deepep_shrink,
     compilation_attention_ops,
     gpu_worker_max_split,
-    kernel_moe_backend_literal,
+    kernel_moe_backend_validation,
     minimax_fused_ar_rms_qk,
 )
 

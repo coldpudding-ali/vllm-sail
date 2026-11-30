@@ -262,15 +262,16 @@ def test_indexer_subclass_generated_methods_remain_available(upstream_source_roo
 def test_imperative_feature_dependencies_remain_available(upstream_source_root):
     import ast
 
-    alias = resolve_symbol(upstream_source_root, "vllm.config.kernel.MoEBackend")
     field = resolve_symbol(
         upstream_source_root, "vllm.config.kernel.KernelConfig.moe_backend"
     )
-    assert isinstance(alias.node, ast.Assign | ast.AnnAssign)
-    assert isinstance(alias.node.value, ast.Subscript)
-    assert (
-        isinstance(alias.node.value.value, ast.Name)
-        and alias.node.value.value.id == "Literal"
+    validator = resolve_symbol(
+        upstream_source_root, "vllm.config.kernel.KernelConfig._validate_moe_backend"
+    )
+    assert isinstance(validator.node, ast.FunctionDef)
+    assert any(
+        isinstance(node, ast.Call) and ast.unparse(node.func) == "validate_moe_backend"
+        for node in ast.walk(validator.node)
     )
     assert isinstance(field.node, ast.AnnAssign)
     assert (

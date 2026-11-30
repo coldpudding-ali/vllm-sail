@@ -331,6 +331,38 @@ def _maybe_make_prepare_finalize_body(
             num_dispatchers=all2all_manager.world_size,
         )
 
+    elif moe.use_mooncake_ep_kernels:
+        assert quant_config is not None
+        global_to_physical = physical_to_global = local_expert_global_ids = None
+        if routing_tables is not None:
+            (
+                global_to_physical,
+                physical_to_global,
+                local_expert_global_ids,
+            ) = routing_tables
+        all_to_all_args = dict(
+            max_num_tokens_per_dp_rank=moe.max_num_tokens,
+            token_hidden_size=moe.hidden_dim,
+            num_local_experts=moe.num_local_experts,
+        )
+        handle = all2all_manager.get_handle(all_to_all_args)
+
+        # Note: We may want to use FP8 dispatch just to reduce
+        # data movement.
+        use_fp8_dispatch = (
+            quant_config.quant_dtype == current_platform.fp8_dtype()
+            and quant_config.block_shape == MOONCAKE_EP_QUANT_BLOCK_SHAPE
+        )
+
+        prepare_finalize = MooncakeEPPrepareAndFinalize(
+            handle,
+            max_tokens_per_rank=moe.max_num_tokens,
+            num_dispatchers=all2all_manager.max_num_ep_ranks,
+            expert_capacity=moe.num_local_experts * all2all_manager.max_num_ep_ranks,
+            use_fp8_dispatch=use_fp8_dispatch,
+            global_to_physical=global_to_physical,
+        )
+
     elif moe.use_nixl_ep_kernels:
         assert quant_config is not None
         global_to_physical = physical_to_global = local_expert_global_ids = None

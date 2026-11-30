@@ -28,7 +28,7 @@ import sys
 import types
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import pytest
 
@@ -41,7 +41,7 @@ MODULE_NAMES = (
     "all2all_deepep_shrink",
     "compilation_attention_ops",
     "gpu_worker_max_split",
-    "kernel_moe_backend_literal",
+    "kernel_moe_backend_validation",
     "minimax_fused_ar_rms_qk",
 )
 REQUIRED_METADATA = ("reason", "remove_when")
@@ -311,43 +311,32 @@ def test_compilation_registers_ppu_indexer_splitting_op(
     assert CompilationConfig._attention_ops.count("vllm::ppu_sparse_attn_indexer") == 1
 
 
-def test_kernel_literal_widening(monkeypatch: pytest.MonkeyPatch) -> None:
-    import pydantic
-    from pydantic.dataclasses import dataclass
-
-    module = _module("kernel_moe_backend_literal")
-
-    MoEBackend = Literal["auto", "triton", "deep_gemm"]
-
-    @dataclass(config=pydantic.ConfigDict(extra="forbid"))
-    class KernelConfig:
-        moe_backend: MoEBackend = "auto"
-
+def test_kernel_backend_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _module("kernel_moe_backend_validation")
     kernel = types.ModuleType("vllm.config.kernel")
-    kernel.MoEBackend = MoEBackend  # type: ignore[attr-defined]
-    kernel.KernelConfig = KernelConfig  # type: ignore[attr-defined]
+
+    def validate(name):
+        if name not in ("auto", "triton"):
+            raise ValueError(name)
+
+    kernel.validate_moe_backend = validate
     _register_chain(monkeypatch, "vllm.config.kernel", kernel)
-    _stub_logger(monkeypatch)
-
-    with pytest.raises(pydantic.ValidationError):
-        KernelConfig(moe_backend="ppu_deep_gemm")
-
+    draft = types.ModuleType("vllm.config.speculative")
+    draft.validate_moe_backend = validate
+    _register_chain(monkeypatch, "vllm.config.speculative", draft)
+    platform = _stub_platform(monkeypatch)
+    monkeypatch.setattr(platform, "ppu", True)
     module.install()
-
-    assert KernelConfig(moe_backend="ppu_deep_gemm").moe_backend == "ppu_deep_gemm"
-    assert KernelConfig(moe_backend="ppu_acext").moe_backend == "ppu_acext"
-    assert KernelConfig(moe_backend="auto").moe_backend == "auto"
-    with pytest.raises(pydantic.ValidationError):
-        KernelConfig(moe_backend="bogus")
-    from typing import get_args
-
-    assert set(module.PPU_MOE_BACKENDS) <= set(get_args(kernel.MoEBackend))
-    assert any(
-        record.target == "vllm.config.kernel.MoEBackend" for record in PATCH_REGISTRY
-    )
-
+    assert draft.validate_moe_backend is kernel.validate_moe_backend
+    for name in (*module.PPU_MOE_BACKENDS, "auto", "triton"):
+        kernel.validate_moe_backend(name)
+    with pytest.raises(ValueError, match="bogus"):
+        kernel.validate_moe_backend("bogus")
+    monkeypatch.setattr(platform, "ppu", False)
+    with pytest.raises(ValueError, match="ppu_acext"):
+        kernel.validate_moe_backend("ppu_acext")
     before = len(PATCH_REGISTRY)
-    module.install()  # idempotent, no duplicate record
+    module.install()
     assert len(PATCH_REGISTRY) == before
 
 

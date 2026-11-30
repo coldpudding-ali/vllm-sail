@@ -49,7 +49,7 @@ _upstream_is_fused_kda_decode_supported = _kda.is_fused_kda_decode_supported
 _upstream_flashkda_prefill = _kda._flashkda_prefill
 _upstream_forward = _kda.KimiK3DeltaAttention._forward
 _upstream_init = _kda.KimiK3DeltaAttention.__init__
-_upstream_get_kv_cache_checkpoint_alignment = _kda.KimiK3DeltaAttention.get_kv_cache_checkpoint_alignment
+_upstream_get_cache_checkpoint_alignment = _kda.KimiK3DeltaAttention.get_cache_checkpoint_alignment
 _upstream_recoverssm_verify = _kda.KimiK3DeltaAttention._recoverssm_verify
 _upstream_recoverssm_create = _recoverssm.KDARecoverSSMCommitContext.create
 
@@ -446,9 +446,9 @@ def _create_recoverssm_context(
     )
 
 
-@patch(_MODULE, "KimiK3DeltaAttention.get_kv_cache_checkpoint_alignment", **_META)
-def _get_kv_cache_checkpoint_alignment(self, vllm_config):
+@patch(_MODULE, "KimiK3DeltaAttention.get_cache_checkpoint_alignment", **_META)
+def _get_cache_checkpoint_alignment(self):
     if current_platform.is_ppu() and self.kda_prefill_backend == "flashkda":
         # PLA can export the final state only.
         return None
-    return _upstream_get_kv_cache_checkpoint_alignment(self, vllm_config)
+    return _upstream_get_cache_checkpoint_alignment(self)

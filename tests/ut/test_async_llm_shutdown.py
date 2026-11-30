@@ -231,6 +231,7 @@ def test_real_output_loop_distinguishes_shutdown_from_engine_failure(
             output_handler=None,
             engine_core=core,
             output_processor=NS(propagate_error=lambda error: propagated.append(error)),
+            collect_stats=False,
             log_stats=False,
             logger_manager=None,
             renderer=NS(mm_processor_cache=None, shutdown=lambda: None),

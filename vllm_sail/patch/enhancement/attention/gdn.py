@@ -34,86 +34,10 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     from vllm_sail.attention.pla_decode import get_sail_cuda_pla_k_last_packed
 
     # PPU MODIFICATION: end
-    if mixed_qkv.ndim != 2:
-        raise ValueError(
-            f"`mixed_qkv` must be a 2D tensor (got ndim={mixed_qkv.ndim})."
-        )
-    if mixed_qkv.stride(-1) != 1:
-        raise ValueError("`mixed_qkv` must be contiguous in the last dim.")
-    if a.ndim != 2 or b.ndim != 2:
-        raise ValueError(
-            f"`a` and `b` must be 2D tensors (got a.ndim={a.ndim}, b.ndim={b.ndim})."
-        )
-    if a.stride(-1) != 1 or b.stride(-1) != 1:
-        raise ValueError("`a`/`b` must be contiguous in the last dim.")
-    if A_log.ndim != 1 or dt_bias.ndim != 1:
-        raise ValueError("`A_log`/`dt_bias` must be 1D tensors.")
-    if A_log.stride(0) != 1 or dt_bias.stride(0) != 1:
-        raise ValueError("`A_log`/`dt_bias` must be contiguous.")
-    if ssm_state_indices.ndim != 1:
-        raise ValueError(
-            f"`ssm_state_indices` must be 1D for packed decode (got ndim={ssm_state_indices.ndim})."
-        )
-    if not out.is_contiguous():
-        raise ValueError("`out` must be contiguous.")
-
+    B, H, HV, K, V = validate_packed_decode_inputs(
+        mixed_qkv, a, b, A_log, dt_bias, initial_state, out, ssm_state_indices
+    )
     dev = mixed_qkv.device
-    if (
-        a.device != dev
-        or b.device != dev
-        or A_log.device != dev
-        or dt_bias.device != dev
-        or initial_state.device != dev
-        or out.device != dev
-        or ssm_state_indices.device != dev
-    ):
-        raise ValueError("All inputs must be on the same device.")
-
-    B = mixed_qkv.shape[0]
-    if a.shape[0] != B or b.shape[0] != B:
-        raise ValueError(
-            "Mismatched batch sizes: "
-            f"mixed_qkv.shape[0]={B}, a.shape[0]={a.shape[0]}, b.shape[0]={b.shape[0]}."
-        )
-    if ssm_state_indices.shape[0] != B:
-        raise ValueError(
-            f"`ssm_state_indices` must have shape [B] (got {tuple(ssm_state_indices.shape)}; expected ({B},))."
-        )
-
-    if initial_state.ndim != 4:
-        raise ValueError(
-            f"`initial_state` must be a 4D tensor (got ndim={initial_state.ndim})."
-        )
-    if initial_state.stride(-1) != 1:
-        raise ValueError("`initial_state` must be contiguous in the last dim.")
-    HV, V, K = initial_state.shape[-3:]
-    if a.shape[1] != HV or b.shape[1] != HV:
-        raise ValueError(
-            f"`a`/`b` must have shape [B, HV] with HV={HV} (got a.shape={tuple(a.shape)}, b.shape={tuple(b.shape)})."
-        )
-    if A_log.numel() != HV or dt_bias.numel() != HV:
-        raise ValueError(
-            f"`A_log` and `dt_bias` must have {HV} elements (got A_log.numel()={A_log.numel()}, dt_bias.numel()={dt_bias.numel()})."
-        )
-    if out.shape != (B, 1, HV, V):
-        raise ValueError(
-            f"`out` must have shape {(B, 1, HV, V)} (got out.shape={tuple(out.shape)})."
-        )
-
-    qkv_dim = mixed_qkv.shape[1]
-    qk_dim = qkv_dim - HV * V
-    if qk_dim <= 0 or qk_dim % 2 != 0:
-        raise ValueError(
-            f"Invalid packed `mixed_qkv` last dim={qkv_dim} for HV={HV}, V={V}."
-        )
-    q_dim = qk_dim // 2
-    if q_dim % K != 0:
-        raise ValueError(f"Invalid packed Q size {q_dim}: must be divisible by K={K}.")
-    H = q_dim // K
-    if H <= 0 or HV % H != 0:
-        raise ValueError(
-            f"Invalid head config inferred from mixed_qkv: H={H}, HV={HV}."
-        )
 
     BK = triton.next_power_of_2(K)
     if triton.cdiv(K, BK) != 1:
@@ -123,7 +47,9 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     BV = min(triton.next_power_of_2(V), 32)
     if (
         K == V == 128
+        # PPU MODIFICATION: begin
         and not current_platform.is_ppu()
+        # PPU MODIFICATION: end
         and current_platform.is_cuda()
         and current_platform.is_device_capability_family(100, device_id=dev.index)
     ):
@@ -136,11 +62,14 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     elif (
         K == V == 128
         and initial_state.dtype == torch.float32
+        # PPU MODIFICATION: begin
         and not current_platform.is_ppu()
+        # PPU MODIFICATION: end
         and current_platform.is_cuda()
         and current_platform.is_device_capability(90, device_id=dev.index)
     ):
-        # Upstream's H200 tuning applies to CUDA; PPU keeps its own tile.
+        # Tuned on H200: with an FP32 state BV=4 is fastest at every measured shape.
+        # No BF16-state tile wins everywhere on SM90, so BF16 keeps 32.
         BV = 4
     num_stages = 3
     num_warps = 1
@@ -272,6 +201,7 @@ def fused_sigmoid_gating_delta_rule_update(
     num_accepted_tokens: torch.Tensor | None = None,
     use_qk_l2norm_in_kernel: bool = False,
     is_kda: bool = False,
+    beta_scale: float = 1.0,
 ):
     """
     Fused triton implementation of sigmoid gating delta rule update.
@@ -321,6 +251,7 @@ def fused_sigmoid_gating_delta_rule_update(
     is_spec = num_accepted_tokens is not None
     if (
         cuda_k_last is not None
+        and beta_scale == 1.0
         and inplace_final_state
         and initial_state is not None
         and initial_state.dtype == torch.float32
@@ -418,6 +349,7 @@ def fused_sigmoid_gating_delta_rule_update(
         stride_indices_tok=stride_indices_tok,
         INPLACE_FINAL_STATE=inplace_final_state,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+        BETA_SCALE=beta_scale,
         IS_KDA=is_kda,
         num_warps=num_warps,
         num_stages=num_stages,
@@ -526,8 +458,9 @@ def _resolve_gdn_prefill_backend(
     FlashInfer's GDN prefill kernel is chosen when:
     * `requested in ["flashinfer", "auto"]`;
     * `platform == cuda`;
+    * `head_k_dim == head_v_dim == 128`;
     * one of the following:
-      - Hopper (SM90) - no further constraints;
+      - Hopper (SM90);
       - Blackwell (SM10.x) with `head_k_dim == 128`, `cuda_runtime >= 13`;
       - Blackwell (SM12.x) with `head_k_dim == 128`, `cuda_runtime >= 13`.
 
@@ -568,6 +501,12 @@ def _resolve_gdn_prefill_backend(
         raise ValueError("GDN prefill backend 'sycl' is only supported on XPU.")
 
     if current_platform.is_xpu():
+        if getattr(
+            vllm_config.model_config.hf_text_config, "linear_allow_neg_eigval", False
+        ):
+            if backend == "sycl":
+                raise ValueError("The SYCL GDN kernel does not support scaled beta.")
+            return backend, "triton"
         if backend in ("auto", "sycl") and xpu_gdn_kernel_available():
             return backend, "sycl"
         if backend == "sycl":
@@ -662,13 +601,13 @@ def _resolve_gdn_prefill_backend(
     supports_cutedsl = False
 
     if current_platform.is_device_capability(90):
-        supports_flashinfer = True
+        supports_flashinfer = head_k_dim == head_v_dim == 128
     elif (
         current_platform.is_device_capability_family(100)
         and head_k_dim == 128
         and current_platform.get_cuda_runtime_major() >= 13
     ):
-        supports_flashinfer = True
+        supports_flashinfer = head_v_dim == 128
         supports_cutedsl = True
     elif (
         current_platform.is_device_capability_family(110)
@@ -682,7 +621,7 @@ def _resolve_gdn_prefill_backend(
         and current_platform.get_cuda_runtime_major() >= 13
     ):
         # The in-tree CuteDSL kernel targets SM100/SM110 only, so it stays off here.
-        supports_flashinfer = True
+        supports_flashinfer = head_v_dim == 128
 
     if backend in ["flashinfer", "auto"] and supports_flashinfer:
         return backend, "flashinfer"

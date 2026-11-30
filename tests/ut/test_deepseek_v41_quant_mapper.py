@@ -82,6 +82,17 @@ def test_checkpoint_quantization_paths_are_mapped_before_construction(
     quant_class_name = (
         "CompressedTensorsConfig" if quant_type == "compressed-tensors" else "Fp8Config"
     )
+    if quant_type == "compressed-tensors":
+        for name in (
+            "_literal_in_regex_source",
+            "_render_literal",
+            "_replace_literal",
+            "_split_regex_anchors",
+            "_apply_regex_prefix",
+            "_apply_regex_suffix",
+            "_map_regex_target",
+        ):
+            namespace[name] = function(source / quant_source, name, namespace)
     apply_mapper = function(
         source / quant_source,
         f"{quant_class_name}.apply_vllm_mapper",

@@ -70,6 +70,7 @@ def moe_source_boundary(modules, upstream_source_root):
                 use_deepep_ll_kernels=format_name == "BatchedExperts",
                 use_nixl_ep_kernels=False,
                 use_deepep_v2_kernels=format_name == "PaddedStandard",
+                use_mooncake_ep_kernels=False,
                 use_moonep_kernels=False,
                 use_alltoall_batched_kernels=False,
             ),
@@ -237,6 +238,7 @@ def test_real_public_moe_selectors_preserve_ppu_format_boundary(
         is_tpu=lambda: False,
         is_xpu=lambda: False,
         is_out_of_tree=lambda: False,
+        get_moe_backends=lambda: {},
     )
     modules("vllm.platforms", current_platform=platform)
     namespace = {
@@ -263,19 +265,14 @@ def test_real_public_moe_selectors_preserve_ppu_format_boundary(
         "_backend_incompatibility_reason": lambda *args: None,
         "_PPU_ALIASES": ("ppu_deep_gemm", "ppu_deep_gemm_w4a16"),
     }
-    namespace[
-        "_upstream_map_" + ("wna16" if module == "int_wna16" else module) + "_backend"
-    ] = function(
-        path,
-        "map_" + ("wna16" if module == "int_wna16" else module) + "_backend",
-        namespace,
+    mapping = (
+        "_resolve_fp8_backend"
+        if module == "fp8"
+        else "map_" + ("wna16" if module == "int_wna16" else module) + "_backend"
     )
+    namespace["_upstream_" + mapping.lstrip("_")] = function(path, mapping, namespace)
     patch_path = "vllm_sail/registry/moe_backends/" + module + ".py"
-    function(
-        patch_path,
-        "map_" + ("wna16" if module == "int_wna16" else module) + "_backend",
-        namespace,
-    )
+    function(patch_path, mapping, namespace)
     if module == "int_wna16":
         namespace.update(
             user_activation_override=lambda *args: (None, None),
@@ -369,6 +366,7 @@ def _real_unquantized_lora_selector(modules, boundary, accelerated):
         is_tpu=lambda: False,
         is_xpu=lambda: False,
         is_out_of_tree=lambda: False,
+        get_moe_backends=lambda: {},
     )
 
     def lora_supported(config):
@@ -1424,7 +1422,7 @@ def test_map_functions_add_ppu_names_and_delegate_upstream_names(oracles) -> Non
     assert unquantized.map_unquantized_backend("ppu_acext") is (
         unquantized.UnquantizedMoeBackend.ACEXT
     )
-    assert fp8.map_fp8_backend("ppu_deep_gemm") is fp8.Fp8MoeBackend.PPU_DEEPGEMM
+    assert fp8.oracle.map_fp8_backend("ppu_deep_gemm") is fp8.Fp8MoeBackend.PPU_DEEPGEMM
     assert int8.map_int8_backend("ppu_acext") is int8.Int8MoeBackend.ACEXT
     assert mxfp4.map_mxfp4_backend("ppu_deep_gemm") == [
         mxfp4.Mxfp4MoeBackend.PPU_DEEPGEMM_MXFP4,
@@ -1433,7 +1431,7 @@ def test_map_functions_add_ppu_names_and_delegate_upstream_names(oracles) -> Non
     assert unquantized.map_unquantized_backend("triton") is (
         unquantized._upstream_map_unquantized_backend("triton")
     )
-    assert fp8.map_fp8_backend("triton") is fp8._upstream_map_fp8_backend("triton")
+    assert fp8.oracle.map_fp8_backend("triton") is fp8.Fp8MoeBackend.TRITON
     assert int8.map_int8_backend("triton") is int8._upstream_map_int8_backend("triton")
     assert mxfp4.map_mxfp4_backend("triton") == (
         mxfp4._upstream_map_mxfp4_backend("triton")

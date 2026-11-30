@@ -92,7 +92,6 @@ the bundled default recipe for BF16. Device and model qualification is required.
 | Qwen hybrid and Qwen4Exp models | GDN attention, Qwen4Exp QSA (FA3 QSA kernel and Zhenwu M890 DeepGEMM MXFP4 compressed-key scoring), PLE quantization mapping and speculative-decoding adaptations |
 | Step-5 | Step-5 DSA attention backend (native E4M3 on Zhenwu M890, software E4M3 on Zhenwu 810E, optional FP16 indexer storage) and opt-in native HGGC prefill and radix selector |
 | Kimi K3 | KDA attention, native MLA/cache operations, and dense EAGLE3/DSpark MLA drafts retargeted to native FP8 `FLASHMLA` |
-| Mamba / Jamba | HGGC selective-scan source integration |
 
 Model registration and kernel availability are separate checks. Record the exact
 checkpoint revision, quantization, context length, parallelism and SDK when

@@ -140,10 +140,10 @@ def test_qwen35_real_budget_blocks_flashinfer_and_preserves_norm_fallback(
 ):
     ns = types.SimpleNamespace
     source = upstream_source_root / "vllm"
-    fusion = source / "compilation/passes/fusion/allreduce_rms_fusion.py"
+    compilation = source / "config/compilation.py"
     mapping = next(
         ast.literal_eval(node.value)
-        for node in ast.parse(fusion.read_text()).body
+        for node in ast.parse(compilation.read_text()).body
         if isinstance(node, ast.AnnAssign)
         and isinstance(node.target, ast.Name)
         and node.target.id == "FI_ALLREDUCE_FUSION_MAX_SIZE_MB"
@@ -153,14 +153,10 @@ def test_qwen35_real_budget_blocks_flashinfer_and_preserves_norm_fallback(
         get_device_capability=lambda: ns(to_int=lambda: capability),
     )
     modules("vllm.platforms", current_platform=platform)
-    modules(
-        "vllm.compilation.passes.fusion.allreduce_rms_fusion",
-        FI_ALLREDUCE_FUSION_MAX_SIZE_MB=mapping,
-    )
     budget = function(
         source / "config/compilation.py",
         "PassConfig.default_fi_allreduce_fusion_max_size_mb",
-        {},
+        {"FI_ALLREDUCE_FUSION_MAX_SIZE_MB": mapping},
     )
     assert budget() == {}
     assert mapping[90][2] > 0
@@ -407,6 +403,8 @@ def test_step5_sequence_parallel_keeps_ep_tp_backend_gate_with_pipeline(
 def complete_warmup_contract(modules, provider, worker, platform, *, entered=None):
     """Strict external callbacks for the real copied warmup body."""
     import time
+
+    provider.sys = sys
 
     ns = types.SimpleNamespace
     entered = entered or (lambda: None)

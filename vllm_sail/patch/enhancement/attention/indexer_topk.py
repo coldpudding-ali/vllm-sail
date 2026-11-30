@@ -23,6 +23,7 @@ _original_stride = _topk.get_deep_select_stride_requirement
 _original_supported = _topk.is_deep_select_supported
 _original_topk = _topk.deep_select_topk
 _original_resolve = _topk.SparseIndexerTopk.resolve_backend
+_original_prefill_bf16 = _topk.SparseIndexerTopk.prefill_takes_bf16_logits
 _original_takes_bf16 = _topk.SparseIndexerTopk.takes_bf16_logits
 
 
@@ -76,9 +77,10 @@ def deep_select_topk(
     end: torch.Tensor | None = None,
     output_idx: torch.Tensor | None = None,
     indices_dtype: torch.dtype = torch.int32,
+    mask_out_of_range: bool = False,
 ) -> torch.Tensor:
     if not current_platform.is_ppu():
-        return _original_topk(input, topk, end, output_idx, indices_dtype)
+        return _original_topk(input, topk, end, output_idx, indices_dtype, mask_out_of_range)
     if output_idx is not None:
         if (
             output_idx.ndim != 2
@@ -90,6 +92,9 @@ def deep_select_topk(
     else:
         output = None
     indices = _sail.deep_select_topk(input, topk, end, output, indices_dtype)
+    if mask_out_of_range:
+        assert end is not None
+        indices.masked_fill_(indices >= end.reshape(-1, 1), -1)
     return output_idx if output_idx is not None else indices
 
 
@@ -120,6 +125,24 @@ def takes_bf16_logits(self, logits, topk_tokens, num_rows) -> bool:
     ):
         return True
     return _original_takes_bf16(self, logits, topk_tokens, num_rows)
+
+
+@patch(
+    _MODULE,
+    "SparseIndexerTopk.prefill_takes_bf16_logits",
+    reason=_REASON,
+    remove_when=_REMOVE_WHEN,
+)
+def prefill_takes_bf16_logits(self, logits, topk_tokens, dcp_world_size):
+    if current_platform.is_ppu():
+        # SM100's auto-prefill default does not describe the SAIL wheel.
+        return (
+            self._backend == "deep_select"
+            and dcp_world_size == 1
+            and logits.dtype == torch.bfloat16
+            and _sail.can_use_deep_select(logits, topk_tokens)
+        )
+    return _original_prefill_bf16(self, logits, topk_tokens, dcp_world_size)
 
 
 @patch(
@@ -167,7 +190,6 @@ def _rebind_consumers():
         (
             (
                 "vllm.model_executor.kernels.attention.dsa.candidate_blocks",
-                "vllm.model_executor.layers.sparse_attn_indexer",
                 "vllm.models.step5.common.ops.sparse_indexer",
             ),
             _original_supported,

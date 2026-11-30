@@ -85,6 +85,18 @@ def run_decode(path, modules, device, capability, batch, dtype, width, expected)
         "current_platform": platform,
         NAME + "_kernel": Kernel(),
     }
+    if path == PATCH:
+        namespace["validate_packed_decode_inputs"] = lambda *args: (
+            batch,
+            2,
+            4,
+            width,
+            width,
+        )
+    else:
+        namespace["validate_packed_decode_inputs"] = function(
+            path, "validate_packed_decode_inputs", namespace
+        )
     heads, value_heads = 2, 4
     mixed = Tensor((batch, 2 * heads * width + value_heads * width))
     a, b = Tensor((batch, value_heads)), Tensor((batch, value_heads))

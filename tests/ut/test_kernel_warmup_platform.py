@@ -32,9 +32,12 @@ def test_complete_warmup_body_matches_provider_outside_ppu_guards(upstream_sourc
         if isinstance(node, ast.If):
             if (
                 ast.unparse(node.test)
-                == "current_platform.is_cuda() and (not current_platform.is_ppu())"
+                == "current_platform.is_cuda() and 'vllm.models.minimax_m3' in sys.modules and (not current_platform.is_ppu())"
             ):
-                node.test = ast.parse("current_platform.is_cuda()", mode="eval").body
+                node.test = ast.parse(
+                    "current_platform.is_cuda() and 'vllm.models.minimax_m3' in sys.modules",
+                    mode="eval",
+                ).body
             node.body = [
                 child
                 for statement in node.body
@@ -358,6 +361,7 @@ def test_real_warmup_keeps_applicable_work_and_guards_msa(
             ("ppu_deepgemm", model, tokens)
         ),
     )
+    modules("vllm.models.minimax_m3")
     msa = "vllm.model_executor.warmup.minimax_m3_msa_warmup"
 
     class ForbiddenMSA(importlib.abc.MetaPathFinder):

@@ -55,6 +55,7 @@ def installed(modules):
     class Topk:
         # The patch module snapshots both methods at import; the stub must
         # provide every upstream attribute it reads.
+        prefill_takes_bf16_logits = original
         takes_bf16_logits = original
         resolve_backend = original
 
@@ -248,13 +249,14 @@ def test_non_ppu_probes_and_entry_preserve_upstream(installed):
     assert p.resolve_backend(NS(_backend="deep_select"), None, 64, 2) == "cuda-result"
 
 
-def test_upstream_entry_preserves_larger_strided_output():
+@pytest.mark.parametrize("mask", [False, True])
+def test_upstream_entry_preserves_larger_strided_output(mask):
     torch = pytest.importorskip("torch")
     out = torch.full((3, 8), -9, dtype=torch.int64)[:, ::2]
 
     def select(logits, k, end, output, dtype):
         assert output.shape == (2, 3) and dtype == torch.int64
-        output.copy_(torch.tensor([[2, 1, 0], [0, -1, -1]]))
+        output.copy_(torch.tensor([[2, 1, 0], [0, 4, -1]]))
         return output
 
     topk = function(
@@ -267,8 +269,36 @@ def test_upstream_entry_preserves_larger_strided_output():
         },
     )
     assert (
-        topk(torch.zeros((2, 8)), 3, output_idx=out, indices_dtype=torch.int64) is out
+        topk(
+            torch.zeros((2, 8)),
+            3,
+            end=torch.tensor([3, 1]),
+            output_idx=out,
+            indices_dtype=torch.int64,
+            mask_out_of_range=mask,
+        )
+        is out
     )
-    assert out[:2, :3].tolist() == [[2, 1, 0], [0, -1, -1]]
+    assert out[:2, :3].tolist() == [[2, 1, 0], [0, -1 if mask else 4, -1]]
     assert out[:, 3].tolist() == [-9, -9, -9]
     assert out[2].tolist() == [-9, -9, -9, -9]
+
+
+@pytest.mark.parametrize(
+    "backend,dtype,world_size,expected",
+    [
+        ("deep_select", "bf16", 1, True),
+        ("deep_select", "bf16", 2, False),
+        ("deep_select", "fp32", 1, False),
+        ("auto", "bf16", 1, False),
+    ],
+)
+def test_prefill_preserves_ppu_wheel_and_dcp_contract(
+    installed, backend, dtype, world_size, expected
+):
+    assert (
+        installed.provider.SparseIndexerTopk.prefill_takes_bf16_logits(
+            NS(_backend=backend), NS(dtype=dtype), 512, world_size
+        )
+        is expected
+    )

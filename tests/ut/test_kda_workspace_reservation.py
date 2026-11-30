@@ -91,7 +91,7 @@ def kda_constructor(modules):
             def _forward(self, *args):
                 raise AssertionError("forward is not part of constructor test")
 
-            def get_kv_cache_checkpoint_alignment(self, config):
+            def get_cache_checkpoint_alignment(self):
                 return 128
 
             def get_state_dtype(self):
@@ -221,6 +221,6 @@ def test_cache_spec_keeps_unrelated_fields(kda_constructor, backend):
     c = kda_constructor()
     config, cfg = configs(backend)
     layer = c.provider.KimiK3DeltaAttention(config, cfg)
-    assert layer.get_kv_cache_checkpoint_alignment(cfg) == (
+    assert layer.get_cache_checkpoint_alignment() == (
         None if backend == "flashkda" else 128
     )

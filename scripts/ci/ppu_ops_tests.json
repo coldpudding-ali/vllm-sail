@@ -107,8 +107,7 @@
     {"id": "numeric-flash-attn", "test": "tests/e2e/kernels/test_flash_attn_numeric.py", "boards": ["ppu10", "ppu15"], "requires": ["flash_attn", "flash_attn_3", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {"test_fp8_operands_with_descales_match_dequantised_golden": ["ppu15"]}},
     {"id": "numeric-flash-mla", "test": "tests/e2e/kernels/test_flash_mla_numeric.py", "boards": ["ppu10", "ppu15"], "requires": ["flash_mla", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {"test_packed_mla_cache_gather_matches_golden": ["ppu10"], "test_packed_mla_cache_rope_half_round_trips_exactly": ["ppu10"], "test_packed_mla_cache_routes_to_the_ppu_op": ["ppu10"]}},
     {"id": "numeric-pla", "test": "tests/e2e/kernels/test_pla_numeric.py", "boards": ["ppu10", "ppu15"], "requires": ["pla", "pla.decode", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
-    {"id": "norm-quant", "test": "tests/e2e/tier_b/test_norm_quant.py", "boards": ["ppu10", "ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
-    {"id": "selective-scan", "test": "tests/e2e/tier_b/test_selective_scan.py", "boards": ["ppu10", "ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}}
+    {"id": "norm-quant", "test": "tests/e2e/tier_b/test_norm_quant.py", "boards": ["ppu10", "ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}}
   ],
   "execution_profiles": {
     "ppu10": {"runner_group": "8-ppu-m890p", "node_selector": {"board-type": "OAM-810E"}, "nproc_per_node": 1, "group_count": 1},
