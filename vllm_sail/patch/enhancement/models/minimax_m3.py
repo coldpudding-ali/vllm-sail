@@ -137,3 +137,96 @@ def init_fused_moe_finalize(self, vllm_config):
     if current_platform.is_ppu():
         return None
     return _original_init(self, vllm_config)
+
+
+_upstream_use_mega = _model._use_mega_moe
+_upstream_init_mega = _model.MiniMaxM3MoE._init_mega_moe_experts
+
+
+@patch(
+    "vllm.models.minimax_m3.nvidia.model",
+    "_use_mega_moe",
+    reason="SAIL also supports compressed-tensors channelwise FP8 MiniMax experts.",
+    remove_when="Upstream dispatches PPU FP8 experts.",
+)
+def use_mega_moe(vllm_config):
+    quant_config = vllm_config.quant_config
+
+    if (
+        current_platform.is_ppu()
+        and vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
+        and quant_config is not None
+        and getattr(quant_config, "moe_quant_algo", None) != "NVFP4"
+        and quant_config.get_name() == "compressed-tensors"
+    ):
+        parallel = vllm_config.parallel_config
+        if (
+            not parallel.enable_expert_parallel
+            or parallel.enable_eplb
+            or parallel.data_parallel_size != 1
+        ):
+            raise ValueError(
+                "MiniMax channelwise FP8 MegaMoE requires TP+EP without EPLB or DP"
+            )
+        return True
+    return _upstream_use_mega(vllm_config)
+
+
+@patch(
+    "vllm.models.minimax_m3.nvidia.model",
+    "MiniMaxM3MoE._init_mega_moe_experts",
+    reason="Construct channelwise FP8 banks and keep the shared MLP outside MegaMoE.",
+    remove_when="Upstream supports channelwise FP8 MiniMax MegaMoE.",
+)
+def init_mega_moe_experts(self, config, quant_config, prefix):
+    from vllm_sail.utils.deep_gemm_mega import (
+        MEGA_MOE_FP8_CHANNELWISE,
+        check_channelwise_expert_projections,
+    )
+
+    if (
+        not current_platform.is_ppu()
+        or getattr(quant_config, "moe_quant_algo", None) == "NVFP4"
+        or quant_config is None
+        or quant_config.get_name() != "compressed-tensors"
+    ):
+        return _upstream_init_mega(self, config, quant_config, prefix)
+    total = config.num_local_experts
+    check_channelwise_expert_projections(
+        quant_config, f"{prefix}.experts", total, ("w1", "w2", "w3")
+    )
+    engine = _model.get_current_vllm_config()
+    group = _model.get_ep_group()
+    if group.world_size != self.tp_size or total % group.world_size:
+        raise ValueError(
+            "MiniMax FP8 MegaMoE requires evenly partitioned experts and EP=TP"
+        )
+    local = total // group.world_size
+    self.shard_replicated_input = self.tp_size > 1 and not self.use_sequence_parallel
+    budget = max(
+        engine.scheduler_config.max_num_batched_tokens,
+        engine.compilation_config.max_cudagraph_capture_size or 0,
+    )
+    self.experts = _model.DeepGemmMegaMoEExperts(
+        engine,
+        num_experts=total,
+        num_local_experts=local,
+        experts_start_idx=group.rank_in_group * local,
+        top_k=self.top_k,
+        hidden_size=config.hidden_size,
+        intermediate_size=config.intermediate_size,
+        activation=_model.MegaMoEActivation(
+            "swiglu", clamp=config.swiglu_limit, alpha=config.swiglu_alpha, beta=1.0
+        ),
+        weight_format=MEGA_MOE_FP8_CHANNELWISE,
+        max_num_tokens=(budget + self.tp_size - 1) // self.tp_size,
+        prefix=f"{prefix}.experts",
+    )
+    self.shared_experts = _model.MiniMaxM3MLP(
+        config=config,
+        intermediate_size=config.shared_intermediate_size,
+        quant_config=quant_config,
+        reduce_results=False,
+        disable_tp=True,
+        prefix=f"{prefix}.shared_experts",
+    )

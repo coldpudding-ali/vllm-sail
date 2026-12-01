@@ -160,7 +160,9 @@ def test_mega_moe_main_loader_and_eplb_views(monkeypatch):
 
 
 @pytest.mark.parametrize("tokens", [0, 3])
-def test_mega_moe_main_forward_contract(monkeypatch, tokens):
+@pytest.mark.parametrize("with_shared", [False, True])
+@pytest.mark.parametrize("channelwise", [False, True])
+def test_mega_moe_main_forward_contract(monkeypatch, tokens, with_shared, channelwise):
     from types import SimpleNamespace
 
     import torch
@@ -176,6 +178,7 @@ def test_mega_moe_main_forward_contract(monkeypatch, tokens):
     from vllm_sail.model_executor.layers.fused_moe.experts import (
         deep_gemm_mega_moe as mega_moe,
     )
+    from vllm_sail.utils.deep_gemm_mega import MEGA_MOE_FP8_CHANNELWISE
 
     config = SimpleNamespace(
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
@@ -197,13 +200,15 @@ def test_mega_moe_main_forward_contract(monkeypatch, tokens):
             hidden_size=512,
             intermediate_size=128,
             activation=MegaMoEActivation("swiglu", clamp=7.0),
-            weight_format=MEGA_MOE_MXFP4,
+            weight_format=MEGA_MOE_FP8_CHANNELWISE if channelwise else MEGA_MOE_MXFP4,
             fast_math=False,
         )
         hidden = torch.randn(tokens, 512, dtype=torch.bfloat16)
         ids = torch.zeros(tokens, 2, dtype=torch.int64)
         weights = torch.ones(tokens, 2, dtype=torch.float32)
         padding = torch.tensor([True, False, False])[:tokens]
+        hidden[padding] = float("nan")
+        weights[padding] = float("nan")
     calls = []
     buffer = SimpleNamespace(
         x=object(), x_sf=object(), topk_idx=object(), topk_weights=object()
@@ -227,25 +232,35 @@ def test_mega_moe_main_forward_contract(monkeypatch, tokens):
         assert buf_topk_idx is buffer.topk_idx
         assert buf_topk_weights is buffer.topk_weights
         assert num_tokens == tokens
-        assert group_size == 32 and mma_type == "fp4xfp4"
+        assert group_size == (0 if channelwise else 32)
+        assert mma_type == ("fp8xfp8" if channelwise else "fp4xfp4")
+        assert selected_weights is weights
         assert selected_ids.dtype == torch.int32 and selected_ids.is_contiguous()
         assert selected_weights.dtype == torch.float32
-        if tokens:
-            assert (selected_ids[0] == -1).all()
+        assert (selected_ids[padding] == -1).all()
+        assert (selected_ids[~padding] == 0).all()
         calls.append("dispatch")
 
     def kernel(output, l1, l2, actual_buffer, **kwargs):
         assert actual_buffer is buffer
         assert l1[0].data_ptr() == layer.w13_weight.data_ptr()
         assert l2[0].data_ptr() == layer.w2_weight.data_ptr()
-        assert kwargs == {
-            "recipe": (1, 1, 32),
+        expected_kwargs = {
             "activation": "swiglu",
             "activation_clamp": 7.0,
             "fast_math": False,
         }
+        if not channelwise:
+            expected_kwargs["recipe"] = (1, 1, 32)
+        assert kwargs == expected_kwargs
         output.fill_(2)
+        output[padding] = 0
         calls.append("kernel")
+
+    def shared(x):
+        assert x is hidden
+        calls.append("shared")
+        return torch.ones_like(x)
 
     monkeypatch.setattr(layer, "get_symm_buffer", lambda: buffer)
     monkeypatch.setattr(mega_moe, "is_forward_context_available", lambda: True)
@@ -256,15 +271,19 @@ def test_mega_moe_main_forward_contract(monkeypatch, tokens):
         mega_moe,
         "mega_moe_api",
         lambda mode: SimpleNamespace(
-            mega_moe_pre_dispatch=dispatch, fp4_fp4_mega_moe=kernel
+            mega_moe_pre_dispatch=dispatch,
+            fp4_fp4_mega_moe=kernel,
+            fp8_fp8_mega_moe=kernel,
         ),
     )
     monkeypatch.setattr(layer, "_synchronize_first_launch", lambda: None)
     monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "1")
-    output = layer(hidden, weights, ids)
-    assert calls == ["dispatch", "kernel"]
+    output = layer(hidden, weights, ids, shared_experts=shared if with_shared else None)
+    assert calls == ["dispatch", "kernel"] + (["shared"] if with_shared else [])
     assert output.shape == hidden.shape and output.dtype == torch.bfloat16
-    assert (output == 2).all()
+    assert (output[padding] == (1 if with_shared else 0)).all()
+    assert (output[~padding] == (3 if with_shared else 2)).all()
+    assert hidden[padding].isnan().all()
 
 
 @pytest.mark.parametrize("tokens", [0, 16])

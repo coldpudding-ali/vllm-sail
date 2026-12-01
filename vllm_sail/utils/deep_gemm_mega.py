@@ -18,6 +18,14 @@ class MegaMoEFormat(NamedTuple):
 
 
 MEGA_MOE_FORMATS = {
+    "fp8xfp8": MegaMoEFormat(
+        "fp8_fp8_mega_moe",
+        "transform_weights_for_fp8_mega_moe",
+        ("swiglu", "swiglu_oai", "situ"),
+        256,
+        256,
+        128,
+    ),
     "fp4xfp4": MegaMoEFormat(
         "fp4_fp4_mega_moe", None, ("swiglu", "situ"), 2048, 512, 64
     ),
@@ -38,6 +46,89 @@ MEGA_MOE_FORMATS = {
         128,
     ),
 }
+
+
+MEGA_MOE_FP8_CHANNELWISE = "fp8_channelwise"
+
+
+def mega_moe_kernel_kwargs(mma_type, activation, fast_math):
+    """Translate vLLM's gated activation into DeepGEMM epilogue arguments."""
+    name = activation.name
+    kwargs = {"fast_math": fast_math}
+    if name == "swiglu":
+        # vLLM computes gate * sigmoid(alpha * gate) * (up + beta).
+        if activation.beta == 1 and activation.alpha > 0:
+            name = "swiglu_oai"
+            kwargs["activation_alpha"] = activation.alpha
+        elif activation.beta != 0 or activation.alpha != 1:
+            raise ValueError(
+                f"Unsupported SAIL MegaMoE SwiGLU parameters: "
+                f"alpha={activation.alpha}, beta={activation.beta}."
+            )
+        kwargs["activation_clamp"] = activation.clamp
+    elif name == "situ":
+        kwargs["situ_beta"] = activation.alpha
+        kwargs["situ_linear_beta"] = activation.beta or None
+    else:
+        raise ValueError(f"Unsupported vLLM MegaMoE activation {name!r}.")
+
+    fmt = MEGA_MOE_FORMATS[mma_type]
+    if name not in fmt.activations:
+        raise ValueError(
+            f"SAIL MegaMoE {mma_type} does not support activation {name!r}."
+        )
+    kwargs["activation"] = name
+    if fmt.transform is None:
+        kwargs["recipe"] = (1, 1, 32)
+    return kwargs
+
+
+def check_channelwise_expert_projections(
+    quant_config, prefix, num_experts, projections
+):
+    """Require static per-channel FP8 weights and dynamic per-token FP8 inputs."""
+    targets = quant_config.target_scheme_map
+    if prefix in quant_config.ignore:
+        raise ValueError(f"{prefix}: routed experts are ignored by quantization")
+
+    if any(
+        name.startswith(("re:", prefix + ".")) or name == prefix
+        for name in targets.keys() | set(quant_config.ignore)
+    ):
+        from vllm.model_executor.layers.fused_moe import RoutedExperts
+
+        quant_config._add_fused_moe_to_target_scheme_map()
+        layer = object.__new__(RoutedExperts)
+        names = (
+            f"{prefix}.{expert_id}.{proj}"
+            for expert_id in range(num_experts)
+            for proj in projections
+        )
+        schemes = ((name, quant_config.get_scheme_dict(layer, name)) for name in names)
+    else:
+        # Without overrides all projections inherit the same scheme.
+        schemes = ((prefix, targets.get("RoutedExperts", targets.get("Linear"))),)
+
+    for name, scheme in schemes:
+        for key, strategy, dynamic in (
+            ("weights", "channel", False),
+            ("input_activations", "token", True),
+        ):
+            spec = (scheme or {}).get(key)
+            if not (
+                spec is not None
+                and spec.type == "float"
+                and spec.num_bits == 8
+                and spec.symmetric
+                and spec.strategy == strategy
+                and spec.dynamic is dynamic
+                and spec.block_structure is None
+                and spec.group_size is None
+            ):
+                raise ValueError(
+                    f"{name}: expected symmetric FP8 {key} with "
+                    f"strategy={strategy} and dynamic={dynamic}."
+                )
 
 
 @functools.cache
@@ -62,7 +153,7 @@ def mega_moe_api(mma_type: str):
 
 
 def check_mega_moe_supported(
-    device, hidden_size: int, intermediate_size: int | None, mma_type: str
+    device, hidden_size: int, intermediate_size: int | None, mma_type: str | None
 ):
     from vllm.platforms import current_platform
 
@@ -74,6 +165,8 @@ def check_mega_moe_supported(
         and is_deep_gemm_supported()
     ):
         raise NotImplementedError("SAIL MegaMoE requires Zhenwu M890 and DeepGEMM.")
+    if mma_type is None:
+        return
     fmt = MEGA_MOE_FORMATS[mma_type]
     if intermediate_size is not None and (
         hidden_size < fmt.min_hidden

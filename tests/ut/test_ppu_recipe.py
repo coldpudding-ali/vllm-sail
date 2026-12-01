@@ -545,6 +545,23 @@ def test_resolve_new_tp8_fp8_recipes_and_golden_contracts(
         assert any(item["key"] == slug and item["ppu_count"] == 8 for item in matrix)
 
 
+def test_minimax_flash_megamoe_recipe() -> None:
+    recipe = RECIPES_DIR / "MiniMaxAI" / "MiniMax-M3.1-Flash.yaml"
+    prefill = ppu_recipe.resolve_recipe(recipe, preset="prefill")["flags"]
+    assert prefill[prefill.index("--tensor-parallel-size") + 1] == "8"
+    assert "--enable-expert-parallel" in prefill
+    assert prefill[prefill.index("--moe-backend") + 1] == "deep_gemm_mega_moe"
+
+    decode = ppu_recipe.resolve_recipe(recipe, preset="decode")["flags"]
+    assert "--moe-backend" not in decode
+    assert "--enable-expert-parallel" in decode
+    assert decode[decode.index("--all2all-backend") + 1] == "deepep_low_latency"
+
+    int8 = ppu_recipe.resolve_recipe(recipe, variant="w8a8_int8", preset="prefill")
+    assert "--enable-expert-parallel" not in int8["flags"]
+    assert "--moe-backend" not in int8["flags"]
+
+
 def test_model_sanity_policy_selects_eight_card_dp_ep_preset() -> None:
     base_slug = "deepseek-v4-flash"
     slug = f"{base_slug}-dp-ep"

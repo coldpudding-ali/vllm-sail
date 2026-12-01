@@ -88,6 +88,24 @@ reaches a tuned kernel, while tensor-parallel size 1 keeps two and runs FA3's
 QSA-aware generic kernel. Correctness is unaffected. Use `triton` to compare
 against the Triton kernel on your own shape.
 
+## MiniMax M3 channelwise FP8 MegaMoE
+
+On Zhenwu M890, select the routed expert backend explicitly:
+
+```bash
+vllm serve /path/to/MiniMax-M3.1-Flash-FP8 --tensor-parallel-size 8 \
+  --enable-expert-parallel --moe-backend deep_gemm_mega_moe
+```
+
+For compressed-tensors E4M3 per-output-channel expert weights with dynamic
+per-token FP8 activations, the checkpoint selects the FP8×FP8 kernel; do not
+set the MXFP4 MMA selector. DeepGEMM-for-sail must expose
+`fp8_fp8_mega_moe` and `transform_weights_for_fp8_mega_moe`. EP partitions
+the routed experts evenly across the TP group; the shared expert runs
+separately. Each expert matrix of shape `[out_features, in_features]` must
+have an FP32 scale of shape `[out_features, 1]`. Blockwise FP8 checkpoints,
+EPLB and data parallelism are not supported by this path.
+
 ## DeepSeek V4.1
 
 The main integration retains upstream V4.1 target/DSpark execution, shared KV
@@ -118,10 +136,9 @@ the selected kernel and its weight transform, where applicable.
 
 DeepSeek V4/V4.1 uses SwiGLU and can select W4A4 or W4A8. Kimi K3's native
 latent MoE uses SiTU and requires an eligible MXFP4 checkpoint. The platform
-gate checks hardware and DeepGEMM APIs without a model-name allow-list and
-accepts EPLB configuration; the expert implementation checks the actual geometry,
-activation and EPLB compatibility. Models without `moe_intermediate_size` defer
-the shape check to expert construction. W4A8 still requires EPLB to be disabled
+gate checks hardware and DeepGEMM availability without choosing a weight
+layout. Each expert layer checks the selected kernel API, geometry and
+activation. W4A8 still requires EPLB to be disabled
 because rebalancing can change the inverse weight scale captured by the kernel.
 W4A16 refreshes its transformed weight banks each step when EPLB is active.
 Restart the server to replace checkpoint weights
