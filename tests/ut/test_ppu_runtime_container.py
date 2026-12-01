@@ -110,6 +110,11 @@ def test_runtime_wrapper_serializes_jobs_and_verifies_source_identity():
     assert ".github/vllm-main-verified.commit" in text
     assert '--env EXPECTED_VLLM_COMMIT="${expected_vllm_commit}"' in text
     assert '--env EXPECTED_SAIL_COMMIT="${expected_sail_commit}"' in text
+    assert '--label "io.vllm-sail.managed=true"' in text
+    assert '--label "io.vllm-sail.run-id=${run_id_tag}"' in text
+    assert '--label "io.vllm-sail.run-attempt=${run_attempt_tag}"' in text
+    assert '--label "io.vllm-sail.mode=${mode}"' in text
+    assert "PPU_CI_OWNED_CONTAINERS_FILE" in text
     assert "docker stop --time=2" in text
     assert "docker rm --force" in text
 

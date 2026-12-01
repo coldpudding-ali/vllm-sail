@@ -22,8 +22,10 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 import vllm_sail.envs as sail_envs
 from vllm_sail.utils.deep_gemm_mega import (
     MEGA_MOE_FORMATS,
+    MEGA_MOE_FP8_CHANNELWISE,
     check_mega_moe_supported,
     mega_moe_api,
+    mega_moe_kernel_kwargs,
 )
 
 
@@ -51,16 +53,22 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
         prefix="",
         l2_input_scale=None,
     ):
-        if weight_format != MEGA_MOE_MXFP4:
-            raise ValueError("SAIL MegaMoE requires MXFP4 weights.")
-        self.mma_type = sail_envs.VLLM_SAIL_MEGA_MOE_MMA_TYPE
-        self.mma_format = MEGA_MOE_FORMATS[self.mma_type]
-        if activation.name not in self.mma_format.activations:
+        if weight_format == MEGA_MOE_FP8_CHANNELWISE:
+            self.mma_type = "fp8xfp8"
+        elif weight_format == MEGA_MOE_MXFP4:
+            config = getattr(vllm_config, "model_config", None)
+            text_config = getattr(config, "hf_text_config", None)
+            if getattr(text_config, "expert_dtype", "fp4") != "fp4":
+                raise ValueError("MXFP4 MegaMoE requires expert_dtype=fp4.")
+            self.mma_type = sail_envs.VLLM_SAIL_MEGA_MOE_MMA_TYPE
+        else:
             raise ValueError(
-                f"SAIL MegaMoE {self.mma_type} requires "
-                f"{' or '.join(self.mma_format.activations)} activation, "
-                f"got {activation.name}."
+                f"Unsupported SAIL MegaMoE weight format: {weight_format}."
             )
+        self.mma_format = MEGA_MOE_FORMATS[self.mma_type]
+        self._kernel_kwargs = mega_moe_kernel_kwargs(
+            self.mma_type, activation, fast_math
+        )
         max_local_experts = 127 if self.mma_type == "bf16xfp4" else 128
         if num_local_experts > max_local_experts:
             raise ValueError(
@@ -100,10 +108,8 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
         self._register_weight(
             "w2", (num_local_experts, hidden_size, intermediate_size), None
         )
-        for name, param in self.named_parameters():
+        for param in self.parameters():
             set_weight_attrs(param, {"weight_loader": self.weight_loader})
-            if name.endswith("_scale"):
-                param.quant_method = "block"
         self._check_runtime_supported()
         context = vllm_config.compilation_config.static_forward_context
         if prefix in context:
@@ -175,8 +181,13 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
             (self.w2_weight, self.w2_weight_scale),
         )
         if self.mma_type == "bf16xfp4":
-            args += (self.activation.name,)
-        transformed_l1, transformed_l2 = transform(*args)
+            args += (self._kernel_kwargs["activation"],)
+        options = (
+            {"quantization": "channelwise"}
+            if self.weight_format == MEGA_MOE_FP8_CHANNELWISE
+            else {}
+        )
+        transformed_l1, transformed_l2 = transform(*args, **options)
         if self.mma_type == "fp8xfp4":
             (
                 self.w13_weight.data,
@@ -218,6 +229,19 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
 
     def _register_weight(self, name, shape, spec):
         experts, n, k = shape
+        if self.weight_format == MEGA_MOE_FP8_CHANNELWISE:
+            for suffix, dims, dtype in (
+                ("weight", shape, torch.float8_e4m3fn),
+                ("weight_scale", (experts, n, 1), torch.float32),
+            ):
+                self.register_parameter(
+                    f"{name}_{suffix}",
+                    torch.nn.Parameter(
+                        torch.empty(dims, dtype=dtype), requires_grad=False
+                    ),
+                )
+            getattr(self, f"{name}_weight_scale").quant_method = "channel"
+            return
         self.register_parameter(
             f"{name}_weight",
             torch.nn.Parameter(
@@ -234,6 +258,8 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
             f"{name}_weight_scale", torch.nn.Parameter(scales, requires_grad=False)
         )
 
+        getattr(self, f"{name}_weight_scale").quant_method = "block"
+
     def _load_weight(self, dst, src, shard_id, is_scale):
         if self._transformed:
             # Post-load processing overwrote the raw banks with the kernel
@@ -244,7 +270,13 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
             )
         if shard_id not in ("w1", "w2", "w3"):
             raise ValueError(f"Unsupported expert shard id: {shard_id}")
-        if not is_scale:
+        if self.weight_format == MEGA_MOE_FP8_CHANNELWISE:
+            rows = dst.shape[0] // (1 if shard_id == "w2" else 2)
+            if src.shape != (rows, dst.shape[1]) or src.dtype != dst.dtype:
+                raise ValueError(
+                    f"Invalid channelwise {shard_id} tensor: {src.shape}, {src.dtype}; expected {(rows, dst.shape[1])}, {dst.dtype}"
+                )
+        elif not is_scale:
             src = src.view(torch.uint8)
             rows = dst.shape[0] // (1 if shard_id == "w2" else 2)
             if src.shape != (rows, dst.shape[1]):
@@ -272,20 +304,9 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
                 dst = dst[:rows] if shard_id == "w1" else dst[rows:]
         dst.copy_(src)
 
-    def _kernel_kwargs(self):
-        activation = self.activation
-        kwargs = {"activation": activation.name, "fast_math": self.fast_math}
-        if activation.name == "situ":
-            kwargs["situ_beta"] = activation.alpha
-            kwargs["situ_linear_beta"] = activation.beta or None
-        else:
-            kwargs["activation_clamp"] = activation.clamp
-        if self.mma_format.transform is None:
-            kwargs["recipe"] = (1, 1, 32)
-        return kwargs
-
     def get_symm_buffer(self):
         group = get_ep_group().device_group
+        activation = self._kernel_kwargs["activation"]
         key = (
             id(group),
             torch.cuda.current_device(),
@@ -295,7 +316,8 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
             self.hidden_size,
             self.intermediate_size,
             self.mma_type,
-            self.activation.name,
+            self.weight_format,
+            activation,
         )
         if key not in self._symm_buffers:
             self._symm_buffers[key] = mega_moe_api(
@@ -308,7 +330,12 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
                 self.hidden_size,
                 self.intermediate_size,
                 mma_type=self.mma_type,
-                activation=self.activation.name,
+                activation=activation,
+                **(
+                    {"quantization": "channelwise"}
+                    if self.weight_format == MEGA_MOE_FP8_CHANNELWISE
+                    else {}
+                ),
             )
         return self._symm_buffers[key]
 
@@ -353,7 +380,7 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
             # EPLB writes into the registered raw banks, so re-transform each
             # step; without EPLB the banks were transformed in place at load.
             l1, l2 = api.transform_weights_for_w4a16_mega_moe(
-                l1, l2, self.activation.name
+                l1, l2, self._kernel_kwargs["activation"]
             )
         buffer = self.get_symm_buffer()
         x = hidden_states.contiguous()
@@ -367,11 +394,16 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
             buf_topk_weights=buffer.topk_weights,
             num_tokens=tokens,
             mma_type=self.mma_type,
+            **(
+                {"group_size": 0}
+                if self.weight_format == MEGA_MOE_FP8_CHANNELWISE
+                else {}
+            ),
         )
         output = torch.empty_like(x, dtype=torch.bfloat16)
         # Every EP rank participates, including ranks with zero local tokens.
         kernel = getattr(api, self.mma_format.kernel)
-        kernel(output, l1, l2, buffer, **self._kernel_kwargs())
+        kernel(output, l1, l2, buffer, **self._kernel_kwargs)
         if shared_experts is not None:
             output += shared_experts(hidden_states)
         return output

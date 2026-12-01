@@ -64,7 +64,10 @@ variants:
     hf_model_id: T-HEAD/MiniMax-M3.1-Flash-Quant-W-FP8-PerChannel-A-FP8-PerToken
     golden_model_key: minimax-m3.1-flash-fp8
     served_name: MiniMax-M3.1-Flash-Quant-W-FP8-PerChannel-A-FP8-PerToken
-    extra_args: []
+    extra_args:
+      - --enable-expert-parallel
+      - --moe-backend
+      - deep_gemm_mega_moe
     extra_env: {}
   w8a8_int8:
     precision: w8a8_int8
@@ -96,6 +99,7 @@ presets:
   decode:
     remove_args:
       - --tensor-parallel-size
+      - --moe-backend
     select:
       features:
         spec_decoding: true
@@ -119,7 +123,7 @@ presets:
     args: []
 notes: >-
   Default serving configuration aligns with the single-node 8-card Zhenwu M890
-  FP8 baseline (TP8, FP8 KV cache, block size 128, 16K context window, and
-  MiniMax M3 tool-call/reasoning parsers). Static catalog entries add standard
-  prefill/decode slots and the 8-card Zhenwu 810E w8a8_int8 variant. Prefix
-  caching is controlled by the test policy.
+  FP8 baseline (TP8 + EP8 with DeepGEMM MegaMoE, FP8 KV cache, block size 128,
+  16K context window, and MiniMax M3 tool-call/reasoning parsers). Static catalog
+  entries add standard prefill/decode slots and the 8-card Zhenwu 810E w8a8_int8
+  variant. Prefix caching is controlled by the test policy.

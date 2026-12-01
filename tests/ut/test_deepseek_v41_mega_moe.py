@@ -11,6 +11,7 @@ import pytest
 
 from tests.support.modules import load_patch
 from tests.support.source import ROOT, definition, function
+from vllm_sail.utils.deep_gemm_mega import mega_moe_kernel_kwargs
 
 _MEGAMOE_IMPL_MODULE = (
     "vllm_sail.model_executor.layers.fused_moe.experts.deep_gemm_mega_moe"
@@ -30,6 +31,7 @@ _MEGAMOE_COMMON_APIS = (
     "mega_moe_pre_dispatch",
 )
 _MEGAMOE_MODE_APIS = {
+    "fp8xfp8": ("fp8_fp8_mega_moe", "transform_weights_for_fp8_mega_moe"),
     "fp4xfp4": ("fp4_fp4_mega_moe",),
     "fp8xfp4": ("fp8_fp4_mega_moe", "transform_weights_for_w4a8_mega_moe"),
     "bf16xfp4": ("bf16_fp4_mega_moe", "transform_weights_for_w4a16_mega_moe"),
@@ -502,6 +504,7 @@ def megamoe_platform_gate(modules):
     config = SimpleNamespace(
         kernel_config=SimpleNamespace(moe_backend="deep_gemm_mega_moe"),
         model_config=SimpleNamespace(),
+        quant_config=None,
         parallel_config=SimpleNamespace(enable_eplb=True),
         compilation_config=SimpleNamespace(custom_ops=[]),
         attention_config=SimpleNamespace(),
@@ -511,7 +514,7 @@ def megamoe_platform_gate(modules):
 
 
 @pytest.mark.parametrize("model_type", ["deepseek_v41", "kimi_k31", "other_moe"])
-@pytest.mark.parametrize("mode", _MEGAMOE_MODE_APIS)
+@pytest.mark.parametrize("mode", ["fp4xfp4", "fp8xfp4", "bf16xfp4"])
 @pytest.mark.parametrize("intermediate", [None, 128])
 def test_megamoe_platform_gate_accepts_models_and_eplb(
     megamoe_platform_gate, model_type, mode, intermediate
@@ -536,6 +539,80 @@ def test_megamoe_platform_gate_rejects_declared_non_fp4_experts(megamoe_platform
     assert calls == []
 
 
+@pytest.mark.parametrize("expert_dtype", [None, "fp8", "fp4"])
+def test_platform_gate_defers_compressed_tensors_format_to_experts(
+    megamoe_platform_gate, expert_dtype
+):
+    gate, config, _, calls = megamoe_platform_gate
+    hf = SimpleNamespace(hidden_size=2048, moe_intermediate_size=128)
+    if expert_dtype is not None:
+        hf.expert_dtype = expert_dtype
+    config.model_config.hf_text_config = hf
+    config.quant_config = SimpleNamespace(get_name=lambda: "compressed-tensors")
+    gate(None, config)
+    if expert_dtype == "fp4":
+        assert calls == [(("cuda", 0), 2048, 128, "fp8xfp4")]
+    else:
+        assert calls == [(("cuda", 0), 2048, 128, None)]
+
+
+@pytest.mark.parametrize("alpha,beta", [(1.7, 0.0), (1.0, 0.5), (0.0, 1.0)])
+def test_fp8_megamoe_rejects_unrepresentable_swiglu(alpha, beta):
+    spec = SimpleNamespace(name="swiglu", alpha=alpha, beta=beta, clamp=None)
+    with pytest.raises(ValueError, match="SwiGLU parameters"):
+        mega_moe_kernel_kwargs("fp8xfp8", spec, fast_math=True)
+
+
+def test_fp8_megamoe_buffer_matches_kernel_activation():
+    allocations = []
+
+    def allocate(*args, **kwargs):
+        allocations.append(kwargs)
+        return object()
+
+    group = SimpleNamespace(device_group=object())
+    get_buffer = function(
+        _MEGAMOE_IMPL,
+        f"{_MEGAMOE_CLASS}.get_symm_buffer",
+        {
+            "torch": SimpleNamespace(cuda=SimpleNamespace(current_device=lambda: 0)),
+            "get_ep_group": lambda: group,
+            "mega_moe_api": lambda mode: SimpleNamespace(
+                get_symm_buffer_for_mega_moe=allocate
+            ),
+            "MEGA_MOE_FP8_CHANNELWISE": "fp8_channelwise",
+        },
+    )
+    buffers = {}
+
+    def buffer_for(alpha, beta):
+        spec = SimpleNamespace(name="swiglu", alpha=alpha, beta=beta, clamp=None)
+        return get_buffer(
+            SimpleNamespace(
+                activation=spec,
+                _kernel_kwargs=mega_moe_kernel_kwargs("fp8xfp8", spec, True),
+                _symm_buffers=buffers,
+                mma_type="fp8xfp8",
+                weight_format="fp8_channelwise",
+                num_experts=8,
+                max_num_tokens=32,
+                top_k=2,
+                hidden_size=512,
+                intermediate_size=128,
+            )
+        )
+
+    plain = buffer_for(1.0, 0.0)
+    oai = buffer_for(1.7, 1.0)
+    assert plain is not oai
+    assert buffer_for(1.0, 0.0) is plain
+    assert buffer_for(1.0, 1.0) is oai
+    assert allocations == [
+        {"mma_type": "fp8xfp8", "activation": name, "quantization": "channelwise"}
+        for name in ("swiglu", "swiglu_oai")
+    ]
+
+
 @pytest.mark.parametrize("tokens", [0, 3])
 @pytest.mark.parametrize("with_shared", [False, True])
 @pytest.mark.parametrize(
@@ -543,6 +620,9 @@ def test_megamoe_platform_gate_rejects_declared_non_fp4_experts(megamoe_platform
     [
         ("fp4xfp4", "swiglu"),
         ("fp8xfp4", "swiglu"),
+        ("fp8xfp8", "swiglu"),
+        ("fp8xfp8", "swiglu_oai"),
+        ("fp8xfp8", "situ"),
         ("fp4xfp4", "situ"),
         ("fp8xfp4", "situ"),
         ("bf16xfp4", "situ"),
@@ -575,10 +655,15 @@ def test_expert_forward_uses_sail_dispatch_and_main_shared_contract(
     l1, l2 = object(), object()
     kernel_name = _MEGAMOE_MODE_APIS[mode][0]
     expected_kwargs = {"fast_math": False, "activation": activation}
+    spec = SimpleNamespace(name="swiglu", alpha=1.0, beta=0.0, clamp=7.0)
     if activation == "situ":
-        expected_kwargs.update(situ_beta=1.7, situ_linear_beta=-0.2)
+        spec = SimpleNamespace(name="situ", alpha=4.0, beta=25.0, clamp=None)
+        expected_kwargs.update(situ_beta=4.0, situ_linear_beta=25.0)
     else:
         expected_kwargs["activation_clamp"] = 7.0
+        if activation == "swiglu_oai":
+            spec.alpha, spec.beta = 1.7, 1.0
+            expected_kwargs["activation_alpha"] = 1.7
     if mode == "fp4xfp4":
         expected_kwargs["recipe"] = (1, 1, 32)
 
@@ -600,7 +685,7 @@ def test_expert_forward_uses_sail_dispatch_and_main_shared_contract(
         assert buf_topk_idx is buffer.topk_idx
         assert buf_topk_weights is buffer.topk_weights
         assert num_tokens == tokens
-        assert group_size == 32 and mma_type == mode
+        assert group_size == (0 if mode == "fp8xfp8" else 32) and mma_type == mode
         calls.append("dispatch")
 
     def kernel(y, first, second, symm, **kwargs):
@@ -640,10 +725,10 @@ def test_expert_forward_uses_sail_dispatch_and_main_shared_contract(
             empty_like=lambda x, dtype: output,
         ),
         "envs": SimpleNamespace(VLLM_MOE_SKIP_PADDING=False),
+        "MEGA_MOE_FP8_CHANNELWISE": "fp8_channelwise",
         "mega_moe_api": get_api,
     }
     forward = function(_MEGAMOE_IMPL, f"{_MEGAMOE_CLASS}.forward", ns)
-    kernel_kwargs = function(_MEGAMOE_IMPL, f"{_MEGAMOE_CLASS}._kernel_kwargs", {})
     expert = Expert(
         max_num_tokens=4,
         _synchronize_first_launch=lambda: calls.append("sync"),
@@ -651,15 +736,14 @@ def test_expert_forward_uses_sail_dispatch_and_main_shared_contract(
         eplb_state=SimpleNamespace(logical_to_physical_map=None),
         get_symm_buffer=lambda: buffer,
         mma_type=mode,
+        weight_format="fp8_channelwise" if mode == "fp8xfp8" else "mxfp4",
         mma_format=SimpleNamespace(
             kernel=kernel_name,
             transform=None if mode == "fp4xfp4" else "transform",
         ),
-        activation=SimpleNamespace(name=activation, alpha=1.7, beta=-0.2, clamp=7.0),
-        fast_math=False,
+        _kernel_kwargs=mega_moe_kernel_kwargs(mode, spec, fast_math=False),
         _kernel_weights=kernel_weights,
     )
-    expert._kernel_kwargs = lambda: kernel_kwargs(expert)
     assert (
         forward(expert, hidden, weights, ids, shared if with_shared else None) is output
     )

@@ -320,12 +320,12 @@ _EXPECTED_TARGETS = {
     "vllm.models.kimi_k3.nvidia.ops.dsa_indexer.indexer_k_norm_quant_insert",
     "vllm.models.kimi_k3.nvidia.ops.dsa_indexer.indexer_q_quant_fold_weights",
     "vllm.models.kimi_k3.nvidia.ops.dsa_indexer.dsa_fused_prologue",
-        (
-            "vllm.models.kimi_k3.common.dsa_cache.SelfAddressedMLASpec.from_spec"
-        ),
+    ("vllm.models.kimi_k3.common.dsa_cache.SelfAddressedMLASpec.from_spec"),
     "vllm.model_executor.models.llama4.Llama4MoE.custom_routing_function",
     "vllm.models.minimax_m3.nvidia.model.MiniMaxM3Model._init_fused_moe_finalize",
     "vllm.models.minimax_m3.nvidia.model.GateLinear",
+    "vllm.models.minimax_m3.nvidia.model._use_mega_moe",
+    "vllm.models.minimax_m3.nvidia.model.MiniMaxM3MoE._init_mega_moe_experts",
     "vllm.models.minimax_m3.nvidia.model.MiniMaxM3MLP.__init__",
     "vllm.models.minimax_m3.nvidia.model._supports_qkv_fused_epilogue",
     "vllm.models.minimax_m3.nvidia.model._maybe_init_gemm_rs",
@@ -499,8 +499,8 @@ def test_kimi_k3_moe_sequence_parallel_default_on_preserves_shared_contract(
     calls = []
 
     def fake_init(self, *args, **kwargs):
-        use_sp = args[5] if len(args) > 5 else kwargs.get(
-            "use_sequence_parallel", False
+        use_sp = (
+            args[5] if len(args) > 5 else kwargs.get("use_sequence_parallel", False)
         )
         calls.append((args, kwargs))
         self.use_mega_moe = True
@@ -533,9 +533,7 @@ def test_kimi_k3_moe_sequence_parallel_default_on_preserves_shared_contract(
     assert keyword_moe.routed_output_transform._mega_shared_partial is False
 
     positional_moe = SimpleNamespace()
-    patch_module.moe_init(
-        positional_moe, object(), config, None, "", 0, False, True
-    )
+    patch_module.moe_init(positional_moe, object(), config, None, "", 0, False, True)
     assert positional_moe._moe_sequence_parallel is True
     assert calls[-1][0][5] is True
     assert calls[-1][0][6] is False
