@@ -22,6 +22,8 @@ from typing import Any
 
 import pytest
 
+from tests.support.source import function
+from tests.support.upstream import resolve_symbol
 from vllm_sail.patch.utils import PATCH_REGISTRY
 
 ENHANCEMENT_DIR = Path(__file__).parents[2] / "vllm_sail" / "patch" / "enhancement"
@@ -579,7 +581,20 @@ def _load_naive_dp_ep_source(state):
             FusedMoEPrepareAndFinalizeMonolithic=object,
         ),
         moe_kernel_quantize_input=state["utils"].moe_kernel_quantize_input,
-        nvfp4_block_scale_interleave=lambda scale: scale + 1,
+        restore_dispatched_scale_layout=function(
+            path.parents[1] / "utils.py",
+            "restore_dispatched_scale_layout",
+            {
+                "torch": torch,
+                "block_scale_interleave": lambda scale: scale + 1,
+                "_SWIZZLED_SCALE_DTYPES": ast.literal_eval(
+                    resolve_symbol(
+                        Path(source),
+                        "vllm.model_executor.layers.fused_moe.utils._SWIZZLED_SCALE_DTYPES",
+                    ).node.value
+                ),
+            },
+        ),
     )
     exec(compile(ast.fix_missing_locations(tree), str(path), "exec"), naive.__dict__)
     return naive

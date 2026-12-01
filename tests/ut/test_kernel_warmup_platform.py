@@ -703,6 +703,7 @@ def _glm_kda_warmup_boundary(modules, monkeypatch, root, torch, capability):
         is_rocm=lambda: False,
         get_device_capability=lambda: NS(major=capability // 10),
         has_device_capability=lambda required: capability >= required,
+        is_device_capability_family=lambda required: capability // 10 == required // 10,
     )
     modules("vllm.platforms", current_platform=platform)
     modules("vllm.envs")
@@ -878,6 +879,7 @@ def test_glm_real_kda_constructor_registers_l2norm_and_preserves_quant_config(
     function(path, "_is_flashinfer_kda_decode_supported", namespace)
     function(path, "_resolve_kda_decode_backend", namespace)
     function(path, "_resolve_kda_prefill_backend", namespace)
+    function(path, "_resolve_kda_prefill_conv", namespace)
     layer_type = function(path, "Glm5NextLinearAttention", namespace)
     text = NS(
         linear_head_dim=128,
@@ -906,6 +908,7 @@ def test_glm_real_kda_constructor_registers_l2norm_and_preserves_quant_config(
             second = layer_type(text, config, "layer2")
             assert first.quant_config is second.quant_config is quant
             assert first.kda_prefill_backend == second.kda_prefill_backend == "triton"
+            assert first.kda_prefill_conv == "causal_conv1d"
             assert first.kda_decode_backend == "triton"
             assert first._flashkda_buffer_specs is None
             assert first._checkpoint_exporter.state_len == 3

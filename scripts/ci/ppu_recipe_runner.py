@@ -50,9 +50,10 @@ from ppu_recipe import (  # noqa: E402
 STREAM_PROBE_TIMEOUT_S = 60.0
 STREAM_PROBE_MAX_BYTES = 64 * 1024
 
+# Optional backend probes log caught import exceptions with a traceback. A
+# traceback alone says nothing about whether the serving process is still viable.
 FATAL_RE = re.compile(
-    r"Traceback \(most recent"
-    r"|EngineCore failed"
+    r"EngineCore failed"
     r"|Engine core initialization failed"
     r"|core dumped"
     r"|Failed to infer device type"

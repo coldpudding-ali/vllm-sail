@@ -373,7 +373,7 @@ chips = ["810e", "890p"]
 category = "params"
 reason = "Checks embedding dimensions for two real model configurations using cached JSON metadata."
 keywords = "test_embed_dimensions[model_info0] or test_embed_dimensions[model_info1]"
-config_fixtures = ["vllm-project/multilingual-e5-small", "Snowflake/snowflake-arctic-embed-m-v1.5"]
+config_fixtures = ["vllm/multilingual-e5-small", "Snowflake/snowflake-arctic-embed-m-v1.5"]
 hub_repos = []
 min_tests = 2
 

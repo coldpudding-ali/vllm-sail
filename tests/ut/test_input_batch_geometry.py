@@ -469,10 +469,12 @@ def test_real_streaming_session_mutates_owned_buffers_and_rehashes_kept_output(
     feature = NS(mm_position=Position(0, 1), identifier="session-image")
     update.mm_features = [feature] if update_tokens else []
     queued = object()
+    refreshed = []
     scheduler = NS(
         hash_block_size=2,
         num_waiting_for_streaming_input=3,
-        log_stats=True,
+        collect_stats=True,
+        _refresh_queued_workload=refreshed.append,
         num_sampled_tokens_per_step=1,
         max_model_len=16,
     )
@@ -487,6 +489,7 @@ def test_real_streaming_session_mutates_owned_buffers_and_rehashes_kept_output(
         },
     )
     assert apply(scheduler, session, update) is True
+    assert refreshed == [session]
     expected = [10, 20, 30, 40, 50] + (update_tokens or [])
     assert session.prompt_token_ids is prompt and session._all_token_ids is all_tokens
     assert session._output_token_ids is outputs

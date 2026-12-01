@@ -13,6 +13,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -35,6 +36,43 @@ def _load_module(name: str, path: Path):
 ppu_recipe = _load_module("ppu_recipe", CI_DIR / "ppu_recipe.py")
 ppu_recipe_runner = _load_module("ppu_recipe_runner", CI_DIR / "ppu_recipe_runner.py")
 ppu_e2e_select = _load_module("ppu_e2e_select", CI_DIR / "ppu_e2e_select.py")
+
+
+@pytest.mark.parametrize(
+    "returncode,last_line,error",
+    [
+        (None, "", None),
+        (None, "EngineCore failed to start", "fatal error in vllm serve log"),
+        (1, "", "vllm serve exited with code 1"),
+    ],
+)
+def test_recipe_readiness_after_optional_backend_import_warning(
+    tmp_path, monkeypatch, returncode, last_line, error
+):
+    log = tmp_path / "serve.log"
+    log.write_text(
+        "Module mooncake.ep was found but failed to import\n"
+        "Traceback (most recent call last):\n"
+        "ImportError: Mooncake EP was not built against this torch version.\n"
+        + last_line
+    )
+    proc = SimpleNamespace(poll=lambda: returncode, returncode=returncode)
+    probes = []
+
+    def probe(port, served_name):
+        probes.append((port, served_name))
+        return len(probes) == 2
+
+    monkeypatch.setattr(ppu_recipe_runner, "_probe_ready", probe)
+    monkeypatch.setattr(ppu_recipe_runner.time, "sleep", lambda _: None)
+    kwargs = dict(port=9985, expected_served_name="this-run", timeout=3)
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            ppu_recipe_runner._wait_server_ready(proc, log, **kwargs)
+        assert not probes
+    else:
+        ppu_recipe_runner._wait_server_ready(proc, log, **kwargs)
+        assert probes == [(9985, "this-run")] * 2
 
 
 def _parse_sample_kv_transfer_config(raw: str) -> dict:
