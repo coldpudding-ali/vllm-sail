@@ -1284,6 +1284,27 @@ def is_ppu_15() -> bool:
     return current_platform.is_ppu() and current_platform.is_device_capability((8, 9))
 
 
+# Process-level invariants for the BF16 dense dispatch, resolved once at
+# import time. should_use_deepgemm_for_bf16_linear() runs inside the
+# torch.compile fullgraph capture of the model forward: has_deep_gemm()
+# performs a trial importlib.import_module(), which Dynamo refuses to trace
+# (importlib is a skip directory), and a cold capability probe is equally
+# untraceable. A first evaluation inside the capture region therefore aborts
+# serving with "Attempted to call function marked as skipped" (Aone 89448383).
+# Plain bool constants keep the traced predicate free of graph breaks; both
+# probes fail closed so an early import (platform not yet PPU-aware, no
+# device) only disables the DeepGEMM path, never breaks eager execution.
+try:
+    _BF16_DENSE_DEEPGEMM_AVAILABLE = bool(current_platform.is_ppu() and has_deep_gemm())
+except Exception:
+    _BF16_DENSE_DEEPGEMM_AVAILABLE = False
+
+try:
+    _BF16_DENSE_ANY_N = bool(current_platform.has_device_capability((8, 9)))
+except Exception:
+    _BF16_DENSE_ANY_N = False
+
+
 def should_use_deepgemm_for_bf16_linear(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -1291,18 +1312,26 @@ def should_use_deepgemm_for_bf16_linear(
 ) -> bool:
     """Decide whether an unquantized BF16 dense GEMM should run on DeepGEMM.
 
-    Requires `VLLM_SAIL_DENSE_BF16_DEEPGEMM` and PPU 1.5; DeepGEMM dense
+    Requires `VLLM_SAIL_DENSE_BF16_DEEPGEMM` (explicit opt-in on 810E;
+    default-on on M890+); DeepGEMM dense
     GEMM only supports K-major (nt) operands, so both A `[..., K]` and
     B `[N, K]` must be contiguous BF16.  When *bias* is present the caller
     must fall back to acblas (``F.linear``) to avoid the extra elementwise
     add overhead.  Otherwise (no bias) callers can use DeepGEMM when all
     conditions are satisfied.
 
-    The BF16 dense NT kernel tiles ``N`` in pairs and rejects an odd ``N``
-    at JIT time (``BF16 dense GEMM requires even N``).  Every odd ``N`` --
-    including ``N == 1``, which the kernel does not specialise (e.g. the 1-D
-    Kimi-K3 AttnRes projections) -- is rejected here so it falls back to
-    acblas instead of failing inside the kernel.
+    N constraints follow DeepGEMM-for-sail `bf16_gemm_nt`: 890P+ runs any
+    N (odd N and an optimized N=1 path); otherwise -- and on 810E -- N must
+    be even, with the sole exception of the N=1 GEMV path (K % 8 == 0,
+    16-byte-aligned operands). Anything else falls back to acblas instead of
+    failing inside the JIT kernel.
+
+    Compile-safe by construction: apart from the lazy env read, every check
+    reads either a module-level constant resolved at import time or plain
+    tensor attributes, so fullgraph capture never traces importlib or NVML
+    probes. The odd-N alignment branch is dead code under fullgraph on
+    M890+ (_BF16_DENSE_ANY_N is True); data_ptr() arithmetic is untraceable,
+    so chips without any-N support must stay eager for odd-N GEMV.
     """
     if bias is not None:
         return False
@@ -1310,19 +1339,24 @@ def should_use_deepgemm_for_bf16_linear(
     if not ppu_envs.VLLM_SAIL_DENSE_BF16_DEEPGEMM:
         return False
 
-    if not (current_platform.is_ppu() and has_deep_gemm()):
+    if not _BF16_DENSE_DEEPGEMM_AVAILABLE:
         return False
 
-    # BF16 dense GEMM is only optimized on PPU 1.5 for now; PPU 1.0 will be
-    # enabled once the kernel-side optimization lands.
-    if not is_ppu_15():
+    if weight.dim() != 2:
         return False
+
+    # 890P+ runs any N; everything else needs even N, or the N=1 GEMV path
+    # (K % 8 == 0, 16-byte-aligned x/w).
+    n, k = weight.shape
+    if n % 2 != 0 and not _BF16_DENSE_ANY_N:
+        if n != 1 or k % 8 != 0:
+            return False
+        if x.data_ptr() % 16 != 0 or weight.data_ptr() % 16 != 0:
+            return False
 
     return (
         x.dtype == torch.bfloat16
         and weight.dtype == torch.bfloat16
-        and weight.dim() == 2
-        and weight.shape[0] % 2 == 0
         and x.is_contiguous()
         and weight.is_contiguous()
     )

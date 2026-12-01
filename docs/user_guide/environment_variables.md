@@ -36,9 +36,9 @@ python tools/render_env_docs.py --check
 | --- | --- | --- | --- | --- |
 | `VLLM_SAIL_MOE_BACKEND` | Unset (automatic) | `deepgemm`, `acext`, `triton` | `VLLM_PPU_MOE_BACKEND` | Select the PPU MoE group-GEMM backend instead of automatic selection. |
 | `VLLM_SAIL_DENSE_BACKEND` | Unset (automatic) | `deepgemm`, `acext`, `triton` | `VLLM_PPU_DENSE_BACKEND` | Select the PPU dense-GEMM backend for quantized linear layers. |
-| `VLLM_SAIL_DENSE_BF16_DEEPGEMM` | `0` | `0`, `1` | `VLLM_PPU_DENSE_BF16_DEEPGEMM` | Opt into the Zhenwu M890 BF16 dense DeepGEMM path. |
-| `VLLM_SAIL_DEEPGEMM_MOE_TP_FUSED` | `0` | `0`, `1` | `VLLM_PPU_DEEPGEMM_MOE_TP_FUSED` | Enable the supported fused tensor-parallel DeepGEMM MoE path. |
-| `VLLM_SAIL_DEEPGEMM_MOE_FUSED_ACT_QUANT` | `0` | `0`, `1` | `VLLM_PPU_DEEPGEMM_MOE_FUSED_ACT_QUANT` | Fuse activation and the second MoE GEMM's input quantization into DeepGEMM's SiLU/SiTU kernel for FP8 and MXFP4 experts; BF16 experts, unquantized dense MLPs and shared experts use its values-only epilogue. |
+| `VLLM_SAIL_DENSE_BF16_DEEPGEMM` | `1` on Zhenwu M890 and later (capability >= 8.9), `0` on ZW-810E | `0`, `1` | `VLLM_PPU_DENSE_BF16_DEEPGEMM` | Route K-major BF16 dense GEMMs to DeepGEMM; on by default on Zhenwu M890 and later (capability >= 8.9), opt-in on ZW-810E. |
+| `VLLM_SAIL_DEEPGEMM_MOE_TP_FUSED` | `1` | `0`, `1` | `VLLM_PPU_DEEPGEMM_MOE_TP_FUSED` | Enable the supported fused tensor-parallel DeepGEMM MoE path. |
+| `VLLM_SAIL_DEEPGEMM_MOE_FUSED_ACT_QUANT` | `1` | `0`, `1` | `VLLM_PPU_DEEPGEMM_MOE_FUSED_ACT_QUANT` | Fuse activation and the second MoE GEMM's input quantization into DeepGEMM's SiLU/SiTU kernel for FP8 and MXFP4 experts; BF16 experts, unquantized dense MLPs and shared experts use its values-only epilogue. |
 | `VLLM_SAIL_USE_PLA` | `1` | `0`, `1` | `VLLM_PPU_USE_PLA` | Allow PLA linear-attention paths where available. |
 | `VLLM_SAIL_USE_DEEPSELECT` | `1` | `0`, `1` | `VLLM_PPU_USE_DEEPSELECT` | Allow the SAIL DeepSelect top-k backend for sparse indexers on Zhenwu M890. |
 | `VLLM_SAIL_KIMI_K3_MOE_SEQUENCE_PARALLEL` | `1` | `0`, `1` | `VLLM_PPU_KIMI_K3_MOE_SEQUENCE_PARALLEL` | Shard MoE input tokens across TP ranks for Kimi K3 MegaMoE PP>1 configurations instead of replicating the full sequence on every rank; `0` restores the replicated-token path. |

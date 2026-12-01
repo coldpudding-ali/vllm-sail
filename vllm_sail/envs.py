@@ -35,10 +35,13 @@ if TYPE_CHECKING:
     VLLM_SAIL_STRICT_COMPAT: bool = False
     VLLM_SAIL_FUSED_RMSNORM_QUANT: bool = False
     VLLM_SAIL_USE_OPT_TOKEN_GROUP_QUANT: bool = False
+    # VLLM_SAIL_DENSE_BF16_DEEPGEMM defaults ON on M890 and later
+    # (capability >= 8.9); ZW-810E keeps the legacy opt-in default False.
+    # The two MoE DeepGEMM switches below default ON unconditionally.
     VLLM_SAIL_DENSE_BF16_DEEPGEMM: bool = False
     VLLM_SAIL_USE_PLA: bool = True
-    VLLM_SAIL_DEEPGEMM_MOE_TP_FUSED: bool = False
-    VLLM_SAIL_DEEPGEMM_MOE_FUSED_ACT_QUANT: bool = False
+    VLLM_SAIL_DEEPGEMM_MOE_TP_FUSED: bool = True
+    VLLM_SAIL_DEEPGEMM_MOE_FUSED_ACT_QUANT: bool = True
     VLLM_SAIL_USE_DEEPSELECT: bool = True
     VLLM_SAIL_MOE_BACKEND: str | None = None
     VLLM_SAIL_DENSE_BACKEND: str | None = None
@@ -81,8 +84,8 @@ if TYPE_CHECKING:
     VLLM_PPU_USE_OPT_TOKEN_GROUP_QUANT: bool = False
     VLLM_PPU_DENSE_BF16_DEEPGEMM: bool = False
     VLLM_PPU_USE_PLA: bool = True
-    VLLM_PPU_DEEPGEMM_MOE_TP_FUSED: bool = False
-    VLLM_PPU_DEEPGEMM_MOE_FUSED_ACT_QUANT: bool = False
+    VLLM_PPU_DEEPGEMM_MOE_TP_FUSED: bool = True
+    VLLM_PPU_DEEPGEMM_MOE_FUSED_ACT_QUANT: bool = True
     VLLM_PPU_USE_DEEPSELECT: bool = True
     VLLM_PPU_MOE_BACKEND: str | None = None
     VLLM_PPU_DENSE_BACKEND: str | None = None
@@ -134,14 +137,43 @@ def _read_env(name: str) -> tuple[str, str | None]:
     return name, None
 
 
-def _bool(name: str, default: bool) -> Callable[[], bool]:
-    """Read a boolean env var, falling back to aliases only when unset."""
+def _bool(
+    name: str, default: bool | Callable[[], bool]
+) -> Callable[[], bool]:
+    """Read a boolean env var, falling back to aliases only when unset.
+
+    ``default`` may be a zero-argument callable for hardware-dependent
+    defaults (e.g. "on for M890 and later"); it is resolved lazily on each
+    read, mirroring the lazy environment resolution.
+    """
 
     def _get() -> bool:
         _, raw = _read_env(name)
         if raw is None:
-            return default
+            return default() if callable(default) else default
         return raw.strip().lower() in _TRUTHY
+
+    return _get
+
+
+def _default_on_m890_plus() -> Callable[[], bool]:
+    """Lazily resolve ``True`` on PPU M890 and later (capability >= 8.9).
+
+    The probe imports ``vllm.platforms`` on first read to avoid an import
+    cycle at module import time, and fails closed (``False``) when the
+    platform is unavailable or not a PPU — e.g. ZW-810E (capability 8.0)
+    keeps the previous opt-in behaviour.
+    """
+
+    def _get() -> bool:
+        try:
+            from vllm.platforms import current_platform
+
+            return current_platform.is_ppu() and current_platform.has_device_capability(
+                (8, 9)
+            )
+        except Exception:
+            return False
 
     return _get
 
@@ -249,10 +281,14 @@ def _bool_spec(
     name: str,
     *,
     section: str,
-    default: bool,
+    default: bool | Callable[[], bool],
     description: str,
     extra_aliases: tuple[str, ...] = (),
+    default_display: str | None = None,
 ) -> EnvSpec:
+    """``default`` may be a zero-argument callable for hardware-dependent
+    defaults (see ``_default_on_m890_plus``); pair it with ``default_display``
+    so the rendered docs do not depend on the host."""
     return EnvSpec(
         name=name,
         section=section,
@@ -261,6 +297,7 @@ def _bool_spec(
         description=description,
         getter=_bool(name, default),
         extra_aliases=extra_aliases,
+        default_display=default_display,
     )
 
 
@@ -341,16 +378,26 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         choices=GEMM_BACKENDS,
         description="Select the PPU dense-GEMM backend for quantized linear layers.",
     ),
+    # Default ON for M890 and later (capability >= 8.9); ZW-810E stays
+    # opt-in. The default is resolved lazily per read; ``default_display``
+    # keeps the rendered docs host-independent.
     _bool_spec(
         "VLLM_SAIL_DENSE_BF16_DEEPGEMM",
         section="Backend selection",
-        default=False,
-        description="Opt into the Zhenwu M890 BF16 dense DeepGEMM path.",
+        default=_default_on_m890_plus(),
+        description=(
+            "Route K-major BF16 dense GEMMs to DeepGEMM; on by default on Zhenwu "
+            "M890 and later (capability >= 8.9), opt-in on ZW-810E."
+        ),
+        default_display=(
+            "`1` on Zhenwu M890 and later (capability >= 8.9), `0` on ZW-810E"
+        ),
     ),
+    # Default ON.
     _bool_spec(
         "VLLM_SAIL_DEEPGEMM_MOE_TP_FUSED",
         section="Backend selection",
-        default=False,
+        default=True,
         description="Enable the supported fused tensor-parallel DeepGEMM MoE path.",
     ),
     # Fuse the second GEMM's input quantization into DeepGEMM's activation
@@ -360,10 +407,11 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
     # epilogue also replaces the standalone `vllm::silu_and_mul` /
     # `vllm::situ_and_mul` that unquantized BF16 dense MLPs and shared experts
     # run on, through SiluAndMul / SituAndMul.
+    # Default ON.
     _bool_spec(
         "VLLM_SAIL_DEEPGEMM_MOE_FUSED_ACT_QUANT",
         section="Backend selection",
-        default=False,
+        default=True,
         description=(
             "Fuse activation and the second MoE GEMM's input quantization into "
             "DeepGEMM's SiLU/SiTU kernel for FP8 and MXFP4 experts; BF16 "
