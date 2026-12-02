@@ -142,6 +142,9 @@ class MiniMaxM3SparseSailMSAMetadataBuilder(MiniMaxM3SparseMetadataBuilder):
             output_maxscore=False,
             causal=True,
             use_fp8_kvcache=self.use_fp8_kv,
+            # Select the legacy planner: CSR requires contiguous K and V,
+            # while our paged cache exposes strided views of interleaved K|V.
+            qo_len_uniform_override=bool((qo_lens == qo_lens[0]).all()),
             # Sparse rows attend at most topk_blocks pages, so one KV pass per
             # row needs no split; this also keeps the plan workspace minimal.
             num_kv_splits=1,
