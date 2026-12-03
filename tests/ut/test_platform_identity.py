@@ -115,14 +115,23 @@ def platform_classes(monkeypatch):
     return module.PPUPlatform, NvmlCudaPlatform
 
 
-def test_ppu_identity_exists_before_general_patches(platform_classes, monkeypatch):
-    PPUPlatform, NvmlCudaPlatform = platform_classes
-    monkeypatch.setenv("VLLM_USE_FLASHINFER_SAMPLER", "1")
+@pytest.mark.parametrize("setting", [None, "0", "1"])
+def test_platform_preserves_flashinfer_sampler_setting(
+    platform_classes, monkeypatch, setting
+):
+    PPUPlatform, _ = platform_classes
+    key = "VLLM_USE_FLASHINFER_SAMPLER"
+    if setting is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, setting)
     PPUPlatform()
-    assert os.environ["VLLM_USE_FLASHINFER_SAMPLER"] == "1"
-    monkeypatch.delenv("VLLM_USE_FLASHINFER_SAMPLER")
+    assert os.getenv(key) == setting
+
+
+def test_ppu_identity_exists_before_general_patches(platform_classes):
+    PPUPlatform, NvmlCudaPlatform = platform_classes
     platform = PPUPlatform()
-    assert os.environ["VLLM_USE_FLASHINFER_SAMPLER"] == "0"
     assert platform.is_ppu() is True
     assert PPUPlatform.is_ppu() is True
     assert platform.is_cuda() is True
