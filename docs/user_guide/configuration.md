@@ -243,6 +243,11 @@ CUDA graphs to `PIECEWISE`. Use `VLLM_SAIL_MINIMAX_M3_MSA_INDEXER_TRITON=1` or
 Triton; see
 [MiniMax M3 SAIL MSA variables](environment_variables.md#minimax-m3-sail-msa).
 
+CSR prefill reads vLLM's interleaved paged K/V cache directly. Use an MSA wheel
+built with [MSA-for-sail #21](https://github.com/t-head/MSA-for-sail/pull/21)
+or later. With an older CSR wheel, set
+`VLLM_SAIL_MINIMAX_M3_MSA_ATTEND_TRITON=1` to use Triton for sparse attention.
+
 ### Step-5 DSA
 
 By default on PPU, Step-5 DSA runs upstream's Triton SM90 indexer scorer

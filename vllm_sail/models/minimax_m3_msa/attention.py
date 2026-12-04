@@ -142,27 +142,17 @@ class MiniMaxM3SparseSailMSAMetadataBuilder(MiniMaxM3SparseMetadataBuilder):
             output_maxscore=False,
             causal=True,
             use_fp8_kvcache=self.use_fp8_kv,
-            # Select the legacy planner: CSR requires contiguous K and V,
-            # while our paged cache exposes strided views of interleaved K|V.
-            qo_len_uniform_override=bool((qo_lens == qo_lens[0]).all()),
             # Sparse rows attend at most topk_blocks pages, so one KV pass per
             # row needs no split; this also keeps the plan workspace minimal.
             num_kv_splits=1,
             device=device,
             given_workspace=workspace,
         )
-        has_mixed_prefill, _, batch_size, first_plan, second_plan = plan
+        _, _, batch_size, _, _ = plan
         if batch_size != num_reqs:
             raise RuntimeError(
                 "SAIL sparse attend plan returned an unexpected batch size "
                 f"({batch_size}/{num_reqs})"
-            )
-        # A mixed step is split into decode/prefill sub-plans by the library;
-        # both must be sparse (no max-score tiles).
-        sub_plans = (first_plan, second_plan) if has_mixed_prefill else (first_plan,)
-        if any(int(p["max_k_tiles"]) != -1 for p in sub_plans):
-            raise RuntimeError(
-                "SAIL sparse attend plan unexpectedly allocated max_score tiles"
             )
 
         kv_indices = flat_page_table(block_table, seq_lens, num_reqs)
@@ -266,13 +256,18 @@ class MiniMaxM3SparseSailMSAImpl(MiniMaxM3SparseImpl):
                 # quantise the query at unit scale too.
                 q = q.to(self.kv_cache_fp8_dtype)
         k_cache, v_cache = kv.split(hd, dim=-1)
-        # The cache interleaves K|V in the page's last dim, so the split views
-        # jump by 2*hd between tokens. SAIL's HND layout assumes a packed
-        # in-page stride of head_dim and would silently mis-address them; its
-        # NHD layout reads the token/head strides, and a permuted view is
-        # exactly that layout ([pages, page, heads, hd]).
+        # Both CSR prefill and legacy decode accept these strided NHD views.
+        # Legacy decode requires NHD to honor the interleaved K/V token stride.
         k_cache = k_cache.permute(0, 2, 1, 3)
         v_cache = v_cache.permute(0, 2, 1, 3)
+
+        # CSR applies only sm_scale. K is inserted at unit scale.
+        sm_scale = self.scale * q_scale
+        # MSA #21 caches sm_scale with the CSR workspace on its first use.
+        # Layers share the workspace but can have different FP8 query scales.
+        for subplan in main_md.sail_plan[3:]:
+            if subplan is not None and (cached := subplan.get("_fwd_plan")) is not None:
+                cached.sm_scale = sm_scale
 
         self._ops.fmha_sail(
             q,
@@ -282,11 +277,7 @@ class MiniMaxM3SparseSailMSAImpl(MiniMaxM3SparseImpl):
             kv_indices=main_md.sail_kv_indices,
             kv_block_indexes=topk[:num_tokens],
             out=out,
-            sm_scale=self.scale,
-            # K/V pages are inserted at unit scale, so only the query's
-            # dequantisation scale enters; fmha_sail folds q_scale * k_scale
-            # into the softmax scale.
-            q_scale=q_scale,
+            sm_scale=sm_scale,
             output_o=True,
             output_maxscore=False,
         )
