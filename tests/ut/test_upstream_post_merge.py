@@ -1277,8 +1277,12 @@ def test_review_r2_real_patch_baseline_opaque_fingerprints_pass_redaction_and_di
     post_merge.assert_zero_sensitive_leaks(cursor_text)
     cursor_file.write_text(cursor_text, encoding="utf-8")
 
-    # Simulate a known soft drift recorded in cursor.json followed by an incremental drift on a step5 target!
-    step5_key = next(k for k in real_baseline if "step5" in k.lower())
+    # Exercise a real model symbol that must be redacted, regardless of
+    # which public warmup aliases sort ahead of it in the baseline.
+    step5_key = "vllm.models.step5.common.ops.indexer_norm_rope._indexer_norm_rope"
+    assert step5_key in real_baseline
+    with pytest.raises(post_merge.RedactionViolationError):
+        post_merge.assert_zero_sensitive_leaks(step5_key)
     prev_sources = {**base_sources, step5_key: "soft-drifted-body-v1"}
     prev_opaque = check_patch_drift.evaluate_drift(_to_records(prev_sources), recorded)[
         "opaque_fingerprints"
