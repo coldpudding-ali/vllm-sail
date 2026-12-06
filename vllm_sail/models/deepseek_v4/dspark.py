@@ -85,7 +85,7 @@ def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
     # Without this the draft model runs on uninitialised context-KV weights
     # and the acceptance rate collapses to ~0.
     loaded_confidence_head = False
-    weights = _duplicate_context_wkv_weights(weights, len(self.model.layers))
+    weights = duplicate_context_wkv_weights(weights, len(self.model.layers))
 
     # Detect non-expert scale suffix from actual model parameters.
     # INT8/FP8 channelwise quant registers .weight_scale; FP8 block
@@ -140,7 +140,7 @@ def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
             )
 
         # ``context_wkv_proj`` is a MergedColumnParallelLinear whose shards are
-        # produced by ``_duplicate_context_wkv_weights``; the destination shard
+        # produced by ``duplicate_context_wkv_weights``; the destination shard
         # rides on the tensor as ``loaded_weight.shard_id``. Falling through to
         # the default loader would overwrite every shard with the last one.
         if name.startswith("model.context_wkv_proj."):

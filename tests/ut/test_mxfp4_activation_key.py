@@ -349,7 +349,16 @@ def test_w4a8_checkpoint_method_retains_inherited_activation_state(
         / "vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/compressed_tensors_moe_w4a8_mxfp4.py"
     )
     node = definition(path, "CompressedTensorsW4A8Mxfp4MoEMethod")
-    namespace = {"Mxfp4MoEMethod": Mxfp4MoEMethod}
+    Mxfp4MoEMethod._select_backend = object()
+    Mxfp4MoEMethod.supports_eplb = object()
+
+    class PackedMxfp4MoEMethod(Mxfp4MoEMethod):
+        pass
+
+    namespace = {
+        "Mxfp4MoEMethod": Mxfp4MoEMethod,
+        "PackedMxfp4MoEMethod": PackedMxfp4MoEMethod,
+    }
     module = ast.Module(
         body=[
             ast.ImportFrom(
@@ -361,7 +370,9 @@ def test_w4a8_checkpoint_method_retains_inherited_activation_state(
     )
     exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)
     cls = namespace["CompressedTensorsW4A8Mxfp4MoEMethod"]
-    assert cls.__bases__ == (Mxfp4MoEMethod,)
+    assert cls.__bases__ == (PackedMxfp4MoEMethod,)
+    assert cls._select_backend is Mxfp4MoEMethod._select_backend
+    assert cls.supports_eplb is Mxfp4MoEMethod.supports_eplb
     method = cls(key)
     platform = ModuleType("vllm.platforms")
     platform.current_platform = NS(is_ppu=lambda: ppu)

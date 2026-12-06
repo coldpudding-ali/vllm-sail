@@ -47,7 +47,7 @@ def check_loader(load, kind, shared):
 
     namespace = {
         "make_deepseek_v4_expert_params_mapping": lambda count: [],
-        "_duplicate_context_wkv_weights": lambda weights, count: weights,
+        "duplicate_context_wkv_weights": lambda weights, count: weights,
         "get_spec_layer_idx_from_weight_name": lambda config, name: 0,
         "extract_layer_index": lambda name: 0,
         "default_weight_loader": unexpected_default,

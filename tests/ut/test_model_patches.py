@@ -737,8 +737,8 @@ def test_kimi_k3_low_latency_linear_patch_reaches_by_name_importers(
     patched name from the provider.
     """
     import torch
-
     from vllm.models.kimi_k3.nvidia import dsa, low_latency_gemm, mla
+
     from vllm_sail.patch.utils import PATCH_MARKER, PATCH_REGISTRY, original_of
 
     # Load the patch module in isolation, like the fixture does for models/:
@@ -1784,6 +1784,7 @@ def test_real_mxfp4_oracle_rejects_marlin_compute_and_keeps_auto_fallback(
         moe_backend="marlin" if explicit else "auto",
         is_lora_enabled=False,
         activation_format=fmt.BatchedExperts if batched else fmt.Standard,
+        qat_activation_key=None,
     )
     admission = function(
         upstream_source_root / "vllm/model_executor/layers/fused_moe/modular_kernel.py",
