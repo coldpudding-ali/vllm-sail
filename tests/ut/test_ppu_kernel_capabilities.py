@@ -1371,6 +1371,7 @@ def test_fa_sink_combination_respects_ppu_fa3_and_fp8_gates(
         get_flash_attn_version=lambda **kw: version,
         is_quantized_kv_cache=lambda dtype: dtype == "fp8",
         flash_attn_supports_kv_cache_dtype=lambda *args, **kw: arch == (8, 9),
+        FA4_SM90_FP8_HEAD_SIZES=(64, 96, 128, 192, 256),
     )
     load_patch("vllm_sail/patch/enhancement/attention/flash_attn.py")
     result = Backend.supports_combination(

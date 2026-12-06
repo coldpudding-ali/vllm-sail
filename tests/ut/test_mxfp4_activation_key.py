@@ -42,13 +42,14 @@ def test_ppu_w4a16_conversion_no_longer_reads_removed_marlin_activation_env(
         },
     )
     inputs = tuple(object() for _ in range(7))
-    assert convert("PPU", *inputs) is result
+    activation = object()
+    assert convert("PPU", *inputs, activation=activation) is result
     assert calls[0][0][:8] == ("marlin", *inputs)
     assert calls[0][1] == (
-        {}
+        dict(activation=activation)
         if gpt_oss
         else dict(
-            activation=None,
+            activation=activation,
             use_separated_a4w4=False,
             activation_key=None,
         )
