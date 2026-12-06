@@ -199,6 +199,38 @@ def test_real_per_tensor_config_refills_derived_storage(
         assert second.gemm1_alpha == alpha and second.gemm1_beta == beta
 
 
+@pytest.mark.upstream_source
+@pytest.mark.parametrize("block_shape", [None, [128, 128]])
+def test_fp8_expert_preparation_preserves_channelwise_and_converts_blocks(
+    modules, upstream_source_root, block_shape
+):
+    oracle = upstream_source_root / "vllm/model_executor/layers/fused_moe/oracle/fp8.py"
+    convert = function(oracle, "convert_to_fp8_moe_kernel_format", {})
+    prepare = function(
+        "vllm_sail/model_executor/layers/fused_moe/deep_gemm_utils.py",
+        "prepare_ppu_fp8_weights",
+        {},
+    )
+    weights = tuple(object() for _ in range(4))
+    converted = tuple(object() for _ in range(4))
+    calls = []
+
+    def convert_blocks(*args):
+        calls.append(args)
+        return converted
+
+    modules(
+        "vllm.model_executor.layers.quantization.utils.fp8_utils",
+        prepare_fp8_moe_layer_for_deepgemm=convert_blocks,
+    )
+    layer = NS(weight_block_size=block_shape)
+    result = convert(NS(prepare_fp8_weights=prepare), layer, *weights, None, None)
+    if block_shape is None:
+        assert result == weights and not calls
+    else:
+        assert result is converted and calls == [(*weights, tuple(block_shape))]
+
+
 @pytest.mark.requires_runtime
 @pytest.mark.upstream_source
 @pytest.mark.parametrize(

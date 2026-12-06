@@ -1059,6 +1059,9 @@ def test_fa_selection_and_fp8_contract(
         "vllm.v1.attention.backends.fa_utils",
         get_flash_attn_version=old,
         flash_attn_supports_kv_cache_dtype=old,
+        get_kv_quant_mode=lambda dtype: dtype,
+        KVQuantMode=types.SimpleNamespace(FP8_PER_TENSOR="fp8_e4m3"),
+        FA4_SM90_FP8_HEAD_SIZES=(64, 96, 128, 192, 256),
         current_platform=platform,
         envs=types.SimpleNamespace(VLLM_BATCH_INVARIANT=False),
         logger=types.SimpleNamespace(
