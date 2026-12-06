@@ -94,11 +94,21 @@ min_tests = 1
 [[entry]]
 id = "request_input_bounds"
 path = "tests/test_request_input_bounds.py"
+mode = "adapted"
+chips = ["cpu", "810e", "890p"]
+category = "params"
+reason = "Run all request bounds cases. The V3.2 small-chat assertion predates #64493 and expects no final generation marker while using the new default. Remove this xfail when upstream makes the flag explicit."
+xfail = ["tests.test_request_input_bounds::test_encode_messages_preserves_small_chat_prompt[deepseek_v32]"]
+min_tests = 95
+
+[[entry]]
+id = "deepseek_v32_generation_controls"
+path = "tests/renderers/test_deepseek_v32.py"
 mode = "direct"
 chips = ["cpu", "810e", "890p"]
 category = "params"
-reason = "Request input bound checks on CPU tensors; no kernel numerics."
-min_tests = 1
+reason = "Verify the pinned tokenizer's generation prefix and final-message continuation, including the renderer-to-chat-request path."
+min_tests = 7
 
 [[entry]]
 id = "version"
@@ -216,8 +226,8 @@ path = "tests/v1/worker/test_gpu_sampler_flags.py"
 mode = "direct"
 chips = ["810e", "890p"]
 category = "sample"
-reason = "Construct the active V2 sampler and verify per-request top-k, top-p, penalties, custom processor and slot reuse behavior on device."
-min_tests = 16
+reason = "Construct the active V2 sampler and verify per-request top-k, top-p, penalties, custom processor and slot reuse behavior on device. Upstream #66792 removed the has_topp_only_rows flag; triton_topk_topp checks actual mixed-row filtering."
+min_tests = 15
 
 [[entry]]
 id = "openai_tool_calls_serialization"
@@ -486,14 +496,15 @@ path = "tests/v1/sample/test_topk_topp_sampler.py"
 mode = "adapted"
 chips = ["810e", "890p"]
 category = "sample"
-reason = "Checks Triton sampling with noncontiguous logits and fully masked rows."
+reason = "Checks Triton sampling with noncontiguous logits, fully masked rows, and mixed top-k/top-p grammar rows."
 nodeids = [
     "tests/v1/sample/test_topk_topp_sampler.py::TestTritonTopkTopp::test_noncontiguous_logits_match_contiguous[topk_only]",
     "tests/v1/sample/test_topk_topp_sampler.py::TestTritonTopkTopp::test_noncontiguous_logits_match_contiguous[topp_only]",
     "tests/v1/sample/test_topk_topp_sampler.py::TestTritonTopkTopp::test_noncontiguous_logits_match_contiguous[topk_and_topp]",
     "tests/v1/sample/test_topk_topp_sampler.py::TestTritonTopkTopp::test_all_neginf_logits",
+    "tests/v1/sample/test_topk_topp_sampler.py::TestTritonTopkTopp::test_mixed_batch_grammar_rows_get_topp",
 ]
-min_tests = 4
+min_tests = 5
 
 [[entry]]
 id = "flash_attention_paged_varlen"

@@ -647,6 +647,15 @@ class UpstreamRunner:
                 Path(self._view.name) / "tests",
                 ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache"),
             )
+            # The pinned KV-cache wire-format test resolves this Rust fixture
+            # relative to the copied test file. Keep package imports isolated.
+            vector = Path(
+                "rust/src/engine-core-client/src/tests/kv_event_batch_vector.json"
+            )
+            if (self.root / vector).is_file():
+                destination = Path(self._view.name) / vector
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(self.root / vector, destination)
         return Path(self._view.name)
 
     def close(self) -> None:

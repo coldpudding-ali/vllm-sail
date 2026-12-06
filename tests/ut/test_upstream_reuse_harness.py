@@ -770,6 +770,9 @@ def test_strict_runtime_view_cannot_shadow_installed_packages(upstream, monkeypa
     (upstream / "vllm/__init__.py").write_text(
         "raise RuntimeError('source package imported')"
     )
+    vector = Path("rust/src/engine-core-client/src/tests/kv_event_batch_vector.json")
+    (upstream / vector).parent.mkdir(parents=True)
+    (upstream / vector).write_bytes(b'{"blocks":[1]}')
     monkeypatch.setenv("PYTHONPATH", str(upstream))
     runner = UpstreamRunner(upstream, strict=True, execution_target="890p")
     entry = make_entry(
@@ -779,6 +782,7 @@ def test_strict_runtime_view_cannot_shadow_installed_packages(upstream, monkeypa
         root = runner.runtime_root()
         assert (root / entry.path).is_file()
         assert not (root / "vllm").exists()
+        assert (root / vector).read_bytes() == (upstream / vector).read_bytes()
         env = runner.build_env(entry)
         assert env["PYTHONPATH"] == str(root)
         assert env["VLLM_UPSTREAM_REUSE_TARGET"] == "890p"
