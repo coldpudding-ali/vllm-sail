@@ -49,6 +49,10 @@ from vllm_sail.patch.enhancement import linear_quant_target  # noqa: F401
 
 triton_warmup.install()
 deep_gemm_int8_profiling_warmup.install()
+# The V2 runner caches kernel providers at import. Install after import_gates.
+from vllm_sail.patch.bugfix import warmup_active_seqs
+
+warmup_active_seqs.install()
 fused_moe_ppu.install()
 mega_moe.install()
 mxfp4.install()

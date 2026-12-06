@@ -6,7 +6,8 @@ tiers:
   fast_sanity:
     pr_default: false
     dummy_weights: true
-    layer_override: auto
+    # DSpark consumes five target hidden states from across the full model.
+    layer_override: null
     fallback_full_layers: true
     cache: enabled
     preset: decode
