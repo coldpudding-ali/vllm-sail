@@ -140,7 +140,9 @@ def qsa_fa3_sparse_attention(
     query: torch.Tensor,
     kv_cache: torch.Tensor,
     *,
-    logical_indices: torch.Tensor,
+    block_indices: torch.Tensor,
+    positions: torch.Tensor,
+    compress_ratio: int,
     block_table: torch.Tensor,
     token_to_req: torch.Tensor,
     output: torch.Tensor,
@@ -155,7 +157,9 @@ def qsa_fa3_sparse_attention(
         query: ``(num_tokens, num_heads, head_size)`` bf16.
         kv_cache: ``(num_blocks, num_kv_heads, block_size, 2 * head_size)``, the
             owner's packed main cache. Split, not copied.
-        logical_indices: Expanded request-relative token positions, padded with -1.
+        block_indices: Selected compressed block IDs per query, padded with -1.
+        positions: Request-relative query positions.
+        compress_ratio: Number of tokens in each compressed block.
         block_table: ``(num_requests, max_blocks_per_request)`` int32.
         token_to_req: ``(num_tokens,)`` int32.
         output: ``(num_tokens, num_heads, head_size)`` bf16, written in place.
@@ -166,6 +170,8 @@ def qsa_fa3_sparse_attention(
         scale: softmax scale.
         workspace: shared scratch, at least ``num_tokens`` rows wide.
     """
+    from vllm.models.qwen4_exp.nvidia.qsa_hisparse import expand_qsa_block_indices
+
     from vllm_sail.attention.flash_attn._qsa import flash_attn_qsa_varlen_func
     from vllm_sail.models.qwen4_exp.ops.qsa_fa3 import qsa_fa3_prepare_page_table
     from vllm_sail.models.qwen4_exp.ops.qsa_gate import qsa_apply_output_gate
@@ -175,10 +181,8 @@ def qsa_fa3_sparse_attention(
         return
     assert num_tokens <= workspace.max_tokens, (num_tokens, workspace.max_tokens)
 
-    assert logical_indices.shape[1] == workspace.selection_width, (
-        f"QSA selection width {logical_indices.shape[1]} does not match the FA3 "
-        f"workspace's {workspace.selection_width}"
-    )
+    logical_indices = workspace.logical_indices[:num_tokens]
+    expand_qsa_block_indices(block_indices, positions, compress_ratio, logical_indices)
 
     page_table, seqused_k, cu_seqlens_q = workspace.views(num_tokens)
     key_cache, value_cache = kv_cache.transpose(1, 2).split(head_size, dim=-1)

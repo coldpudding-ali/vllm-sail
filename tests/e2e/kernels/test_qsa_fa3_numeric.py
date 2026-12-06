@@ -289,9 +289,9 @@ def test_padding_never_reaches_the_softmax(width, num_kv_heads, num_heads):
 # Triton kernel on the same inputs. Two requests so the block table is exercised
 # and token_to_req is not constant.
 PATH_CASES = [
-    pytest.param(1, 12, 64, False, id="tp2-w64-decode"),
-    pytest.param(1, 12, 64, True, id="tp2-w64-prefill"),
-    pytest.param(2, 24, 64, False, id="tp1-w64-decode"),
+    pytest.param(1, 12, 67, False, id="tp2-w67-decode"),
+    pytest.param(1, 12, 67, True, id="tp2-w67-prefill"),
+    pytest.param(2, 24, 67, False, id="tp1-w67-decode"),
     pytest.param(2, 24, 2051, False, id="tp1-w2051-decode"),
 ]
 
@@ -300,9 +300,8 @@ PATH_CASES = [
 def test_path_matches_the_triton_kernel(num_kv_heads, num_heads, width, use_prefill):
     """FA3 and Triton must agree on a real paged cache and block table.
 
-    Covers the logical-to-absolute translation, the packed buffer's trailing
-    count column being dropped rather than read as an index, and the output gate's
-    rounding order -- none of which the kernel-level cases above touch.
+    Covers compressed-block expansion, the open group's causal tail, paged
+    addressing across requests, and the output gate's rounding order.
     """
     num_requests = 2
     rows_per_request = 3
@@ -329,16 +328,39 @@ def test_path_matches_the_triton_kernel(num_kv_heads, num_heads, width, use_pref
     token_to_req = torch.arange(num_tokens, dtype=torch.int32, device=DEVICE)
     token_to_req = torch.div(token_to_req, rows_per_request, rounding_mode="floor")
 
-    # Scattered, unsorted selections with a per-row usable prefix, then -1 padding
-    # and the count column the owner's expand kernel would have written. Each row
-    # gets a different prefix length so a row-independent bound cannot pass.
-    packed_indices = torch.full((num_tokens, width + 1), -1, dtype=torch.int32)
-    for token in range(num_tokens):
-        used = max(1, min(width, seq_len) - token)
-        pick = torch.randperm(seq_len, generator=generator)[:used]
-        packed_indices[token, :used] = pick.to(torch.int32)
-        packed_indices[token, width] = used
-    packed_indices = packed_indices.to(DEVICE)
+    compress_ratio = 4
+    block_topk = (width - compress_ratio + 1) // compress_ratio
+    block_indices = torch.full((num_tokens, block_topk), -1, dtype=torch.int32)
+    positions = [
+        0,
+        compress_ratio - 1,
+        width // 2,
+        seq_len - 3,
+        seq_len - 2,
+        seq_len - 1,
+    ]
+    absolute = torch.full((num_tokens, width), -1, dtype=torch.int32)
+    used_list = []
+    host_table = block_table.cpu()
+    for row, position in enumerate(positions):
+        complete, tail = divmod(position + 1, compress_ratio)
+        selected = torch.randperm(complete, generator=generator)[:block_topk]
+        block_indices[row, : len(selected)] = selected.to(torch.int32)
+        logical = [
+            int(block) * compress_ratio + offset
+            for block in selected
+            for offset in range(compress_ratio)
+        ]
+        logical.extend(
+            range(complete * compress_ratio, complete * compress_ratio + tail)
+        )
+        used_list.append(len(logical))
+        request_pages = host_table[row // rows_per_request]
+        for col, token in enumerate(logical):
+            page, offset = divmod(token, PAGE_SIZE)
+            absolute[row, col] = request_pages[page] * PAGE_SIZE + offset
+    block_indices = block_indices.to(DEVICE)
+    query_positions = torch.tensor(positions, device=DEVICE, dtype=torch.int64)
 
     q = torch.randn(
         num_tokens,
@@ -362,13 +384,14 @@ def test_path_matches_the_triton_kernel(num_kv_heads, num_heads, width, use_pref
         q,
         key_cache,
         value_cache,
-        packed_indices[:, :-1],
+        block_indices,
         block_table,
         token_to_req,
         use_prefill,
         triton_out,
         output_gate=gate,
-        valid_counts=packed_indices[:, -1],
+        positions=query_positions,
+        compress_ratio=compress_ratio,
     )
 
     workspace = make_qsa_fa3_workspace(num_tokens, width, DEVICE)
@@ -376,7 +399,9 @@ def test_path_matches_the_triton_kernel(num_kv_heads, num_heads, width, use_pref
     qsa_fa3_sparse_attention(
         q,
         packed,
-        logical_indices=packed_indices[:, :-1],
+        block_indices=block_indices,
+        positions=query_positions,
+        compress_ratio=compress_ratio,
         block_table=block_table,
         token_to_req=token_to_req,
         output=fa3_out,
@@ -387,19 +412,6 @@ def test_path_matches_the_triton_kernel(num_kv_heads, num_heads, width, use_pref
     )
     torch.cuda.synchronize()
 
-    # The golden settles which of the two is wrong when they disagree.
-    absolute = torch.full((num_tokens, width), -1, dtype=torch.int32)
-    used_list = []
-    for token in range(num_tokens):
-        request = int(token_to_req[token])
-        logical = packed_indices[token, :width].cpu()
-        used = int(packed_indices[token, width])
-        used_list.append(used)
-        page_rank = torch.div(logical[:used], PAGE_SIZE, rounding_mode="floor")
-        absolute[token, :used] = (
-            block_table.cpu()[request, page_rank.long()] * PAGE_SIZE
-            + logical[:used] % PAGE_SIZE
-        )
     golden = _golden(
         q, key_pool, value_pool, absolute.to(DEVICE), used_list, HEAD_DIM**-0.5
     )
