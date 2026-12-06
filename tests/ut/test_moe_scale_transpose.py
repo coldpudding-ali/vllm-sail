@@ -267,26 +267,17 @@ def test_humming_delegation_stages_canonical_parameters_and_preserves_loader_ali
     enum_name = "Fp8MoeBackend" if kind == "fp8" else "Mxfp4MoeBackend"
     backend = function(oracle, enum_name, {"Enum": Enum})
     if kind == "fp8":
-        original_namespace = {
-            "torch": torch,
-            "Fp8MoeBackend": backend,
-            "move_parameter": move,
-            "set_kernel_parameter": set_kernel,
-        }
-        function(oracle, "_humming_fp8_weight_schema", original_namespace)
-        original = function(
-            oracle, "convert_to_fp8_moe_kernel_format", original_namespace
+        experts = oracle.parent.parent / "experts/fused_humming_moe.py"
+        namespace = {"torch": torch}
+        function(experts, "_humming_fp8_weight_schema", namespace)
+        prepare = function(experts, "HummingExpertsBase.prepare_fp8_weights", namespace)
+        experts_cls = NS(prepare_fp8_weights=prepare)
+        modules(
+            "vllm.model_executor.utils",
+            move_parameter=move,
+            set_kernel_parameter=set_kernel,
         )
-        adapt = function(
-            "vllm_sail/registry/moe_backends/fp8.py",
-            "convert_to_fp8_moe_kernel_format",
-            {
-                "_upstream_convert": original,
-                "Fp8MoeBackend": NS(
-                    PPU_DEEPGEMM=object(), BATCHED_PPU_DEEPGEMM=object()
-                ),
-            },
-        )
+        adapt = function(oracle, "convert_to_fp8_moe_kernel_format", {})
     else:
         original = function(
             oracle,
@@ -308,7 +299,7 @@ def test_humming_delegation_stages_canonical_parameters_and_preserves_loader_ali
         canonical[:] = [torch.full(shape, float(multiplier)) for shape in shapes]
         if kind == "fp8":
             inputs = canonical[4:] if with_inputs else [None, None]
-            result = adapt(backend.HUMMING, layer, *canonical[:4], *inputs)
+            result = adapt(experts_cls, layer, *canonical[:4], *inputs)
         else:
             result = adapt(
                 backend.HUMMING, layer, *canonical[:4], activation_key=activation

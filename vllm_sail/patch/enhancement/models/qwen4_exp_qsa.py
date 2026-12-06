@@ -244,10 +244,16 @@ def impl_forward(
     if num_tokens == 0:
         return output
 
+    from vllm.models.qwen4_exp.nvidia.qsa_hisparse import expand_qsa_block_indices
+
+    logical_indices = self._sail_qsa_fa3_workspace.logical_indices[:num_tokens]
+    expand_qsa_block_indices(
+        block_indices[:num_tokens], positions[:num_tokens], layer.indexer.compress_ratio, logical_indices
+    )
     qsa_fa3_sparse_attention(
         query[:num_tokens],
         kv_cache,
-        packed_indices=layer.topk_indices_buffer[:num_tokens],
+        logical_indices=logical_indices,
         block_table=attn_metadata.block_table,
         token_to_req=token_to_req[:num_tokens],
         output=output[:num_tokens],

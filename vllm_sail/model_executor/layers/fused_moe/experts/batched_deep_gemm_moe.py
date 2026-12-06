@@ -33,6 +33,9 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.math_utils import cdiv, round_up
 
+from vllm_sail.model_executor.layers.fused_moe.deep_gemm_utils import (
+    prepare_ppu_fp8_weights,
+)
 from vllm_sail.model_executor.layers.quantization.utils.mxfp4_utils import (
     downcast_to_mxfp4,
 )
@@ -158,7 +161,6 @@ def _check_masked_act_quant_inputs(
         )
 
 
-
 def scales_shape_stride_dtype(
     E: int, T: int, G: int, quant_scale_fmt: DeepGemmQuantScaleFMT
 ) -> tuple[tuple[int, ...], tuple[int, ...], torch.dtype]:
@@ -217,7 +219,6 @@ def _silu_mul_quant_deep_gemm(
 ):
     # 3D grid: (G, token_parallel_blocks, E)
     # axis-0 = group index, axis-1 = token block index, axis-2 = expert
-    G = H // GROUP_SIZE
     SITU_INV_BETA: tl.constexpr = 1.0 / SITU_BETA
     SITU_LINEAR_INV_BETA: tl.constexpr = (
         1.0 / SITU_LINEAR_BETA if SITU_LINEAR_BETA > 0 else 0.0
@@ -971,6 +972,8 @@ def silu_mul_mxfp4_quant_masked(
 
 
 class PPUBatchedDeepGemmExperts(mk.FusedMoEExpertsModular):
+    prepare_fp8_weights = staticmethod(prepare_ppu_fp8_weights)
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,

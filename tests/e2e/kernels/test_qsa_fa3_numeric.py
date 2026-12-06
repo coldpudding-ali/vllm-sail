@@ -362,12 +362,13 @@ def test_path_matches_the_triton_kernel(num_kv_heads, num_heads, width, use_pref
         q,
         key_cache,
         value_cache,
-        packed_indices,
+        packed_indices[:, :-1],
         block_table,
         token_to_req,
         use_prefill,
         triton_out,
         output_gate=gate,
+        valid_counts=packed_indices[:, -1],
     )
 
     workspace = make_qsa_fa3_workspace(num_tokens, width, DEVICE)
@@ -375,7 +376,7 @@ def test_path_matches_the_triton_kernel(num_kv_heads, num_heads, width, use_pref
     qsa_fa3_sparse_attention(
         q,
         packed,
-        packed_indices=packed_indices,
+        logical_indices=packed_indices[:, :-1],
         block_table=block_table,
         token_to_req=token_to_req,
         output=fa3_out,

@@ -259,27 +259,13 @@ def profiling_pkg(fake_vllm: SimpleNamespace, monkeypatch: pytest.MonkeyPatch):
     return module
 
 
-@contextmanager
-def _install_profiling(
-    profiling_pkg,
-    nvtx_stub: dict[str, list],
-    monkeypatch: pytest.MonkeyPatch,
-    fake_vllm: SimpleNamespace,
-    *,
-    dp_scope_first: bool,
-):
+@pytest.fixture
+def installed(profiling_pkg, nvtx_stub, monkeypatch, fake_vllm):
     """Run install() with the gate on and return the faked targets."""
     monkeypatch.setenv("VLLM_PPU_NVTX_PROFILE", "1")
     saved_registry = PATCH_REGISTRY[:]
     PATCH_REGISTRY.clear()
     try:
-        if dp_scope_first:
-            from vllm_sail.patch.bugfix import dp_idle_mtp_dummy_batch
-
-            dp_idle_mtp_dummy_batch._install_execute_model_scope()
-            fake_vllm.originals[
-                "vllm.v1.worker.gpu.model_runner.GPUModelRunner.execute_model"
-            ] = fake_vllm.GPUModelRunnerV2.execute_model
         registry_before = len(PATCH_REGISTRY)
         profiling_pkg.install()
         yield SimpleNamespace(
@@ -290,23 +276,6 @@ def _install_profiling(
         )
     finally:
         PATCH_REGISTRY[:] = saved_registry
-
-
-@pytest.fixture(params=[False, True], ids=["plain", "dp-scope-first"])
-def installed(profiling_pkg, nvtx_stub, monkeypatch, fake_vllm, request):
-    with _install_profiling(
-        profiling_pkg, nvtx_stub, monkeypatch, fake_vllm, dp_scope_first=request.param
-    ) as targets:
-        yield targets
-
-
-@pytest.fixture
-def installed_with_dp_scope(profiling_pkg, nvtx_stub, monkeypatch, fake_vllm):
-    # Use a separate fixture instead of overriding the parametrized fixture.
-    with _install_profiling(
-        profiling_pkg, nvtx_stub, monkeypatch, fake_vllm, dp_scope_first=True
-    ) as targets:
-        yield targets
 
 
 def _records_for(targets) -> dict[str, Any]:
@@ -500,38 +469,6 @@ def test_v2_execute_model_forwards_dummy_runs_unprofiled(
     assert recording_nvtx.iters == []
     # Memory profiling and CUDA-graph capture must not consume iteration numbers.
     assert not hasattr(runner, "iteration")
-
-
-@pytest.mark.parametrize("dummy_run", [False, True])
-@pytest.mark.parametrize("raises", [False, True])
-def test_v2_profiling_preserves_dp_scope(
-    installed_with_dp_scope, monkeypatch, dummy_run, raises
-) -> None:
-    from vllm_sail.patch.bugfix import dp_idle_mtp_dummy_batch as dp
-
-    recording_nvtx = _record_nvtx(monkeypatch)
-    runner = installed_with_dp_scope.fakes.GPUModelRunnerV2()
-
-    def execute():
-        assert dp._get_uniform_token_count() is None
-        dp._set_uniform_token_count(3)
-        if raises:
-            raise ValueError("model failed")
-        return "done"
-
-    runner.execute_callback = execute
-    dp._set_uniform_token_count(32)
-    try:
-        if raises:
-            with pytest.raises(ValueError, match="model failed"):
-                runner.execute_model(_sched_output(), dummy_run=dummy_run)
-        else:
-            assert runner.execute_model(_sched_output(), dummy_run=dummy_run) == "done"
-        assert dp._get_uniform_token_count() is None
-        expected_ranges = 0 if dummy_run else 2
-        assert len(recording_nvtx.pushes) == len(recording_nvtx.pops) == expected_ranges
-    finally:
-        dp._set_uniform_token_count(None)
 
 
 def test_v2_sample_wraps_sampler_range(installed, recording_nvtx) -> None:
@@ -763,7 +700,6 @@ def test_real_engine_steps_keep_aborts_after_wait_and_close_ranges(
     """Execute full real step with boundary doubles only for executor, scheduler, and diagnostics."""
     from collections import deque
     from concurrent.futures import Future
-    from contextlib import contextmanager
     from typing import cast
 
     from tests.support.source import function

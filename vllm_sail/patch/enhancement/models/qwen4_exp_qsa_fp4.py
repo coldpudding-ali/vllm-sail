@@ -40,9 +40,11 @@ path: that is a misconfigured wheel, not an unsupported chip.
 
 from __future__ import annotations
 
+import math
+
 import torch
-from vllm.config import get_current_vllm_config
-from vllm.models.qwen4_exp.common.qsa_indexer import _QSAIndexerCache
+from vllm.config import get_current_vllm_config_or_none
+from vllm.models.qwen4_exp.common.qsa_indexer import QSAIndexerBackend, _QSAIndexerCache
 from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer as _qsa_indexer_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_prepare as _qsa_prepare_ops
 from vllm.v1.attention.backend import MultipleOf
@@ -70,6 +72,7 @@ from vllm_sail.models.qwen4_exp.ops.qsa_prepare_fp4 import (
 from vllm_sail.patch.utils import patch
 from vllm_sail.utils.deep_gemm import is_ppu_15
 
+_upstream_block_sizes = QSAIndexerBackend.get_supported_kernel_block_sizes
 _upstream_qsa_prepare = _qsa_prepare_ops.qsa_prepare
 _upstream_select_paged_decode = _qsa_indexer_ops.qsa_select_paged_decode
 _upstream_select_paged_prefill = _qsa_indexer_ops.qsa_select_paged_prefill
@@ -145,37 +148,32 @@ def __init__(
         "One framework block of the compressed cache is one FP4 page, and "
         "DeepGEMM's paged kernel tiles KV in 64-row compute blocks, so it takes a "
         "page row count that is a multiple of 64. With compress_ratio groups per "
-        "row that makes the block size a multiple of 64 * compress_ratio; "
-        "upstream declares no constraint for this backend and inherits "
-        "MultipleOf(1)."
+        "row that makes the block size a multiple of 64 * compress_ratio, "
+        "in addition to the raw ring and compression group alignment."
     ),
     remove_when=(
         "upstream's FP4-capable indexer backends declare their page-derived "
         "kernel block size through get_supported_kernel_block_sizes."
     ),
-    allow_missing=True,
 )
-# An additive class patch installs the replacement verbatim, so upstream's
-# staticmethod descriptor has to be redeclared here.
-@staticmethod
-def get_supported_kernel_block_sizes(
-    kv_cache_spec: KVCacheSpec | None = None,
-) -> list[int | MultipleOf]:
+def get_supported_kernel_block_sizes(cls, kv_cache_spec: KVCacheSpec | None = None) -> list[int | MultipleOf]:
+    upstream = _upstream_block_sizes(kv_cache_spec)
     if not is_ppu_15():
-        return [MultipleOf(1)]
+        return upstream
     if kv_cache_spec is not None and not isinstance(kv_cache_spec, MLAAttentionSpec):
         # The raw key ring is bf16 and never reaches an FP4 kernel.
-        return [MultipleOf(1)]
+        return upstream
     if kv_cache_spec is not None:
         tokens_per_state = int(kv_cache_spec.tokens_per_state)
     else:
         # The platform's hybrid mamba alignment queries before any spec exists.
         # Answering MultipleOf(1) there hides the FP4 page contract, so it picks
         # a block (e.g. 832) that select_common_block_size later rejects.
-        tokens_per_state = int(
-            get_current_vllm_config().model_config.hf_text_config.indexer_compress_ratio
-        )
-    return [MultipleOf(MXFP4_PAGE_ROWS_GRANULARITY * tokens_per_state)]
+        config = get_current_vllm_config_or_none()
+        if config is None:
+            return upstream
+        tokens_per_state = int(config.model_config.hf_text_config.indexer_compress_ratio)
+    return [MultipleOf(math.lcm(upstream[0].base, MXFP4_PAGE_ROWS_GRANULARITY * tokens_per_state))]
 
 
 @patch(

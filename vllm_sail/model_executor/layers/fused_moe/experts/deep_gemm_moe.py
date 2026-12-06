@@ -49,6 +49,7 @@ from vllm_sail.model_executor.layers.fused_moe.deep_gemm_utils import (
     compute_aligned_M,
     deepgemm_moe_permute,
     deepgemm_unpermute_and_reduce,
+    prepare_ppu_fp8_weights,
 )
 from vllm_sail.model_executor.layers.quantization.utils.mxfp4_utils import (
     downcast_to_mxfp4,
@@ -241,6 +242,8 @@ def _fused_act_quant_available() -> bool:
 
 class PPUDeepGemmExperts(mk.FusedMoEExpertsModular):
     """DeepGemm-based fused MoE expert implementation."""
+
+    prepare_fp8_weights = staticmethod(prepare_ppu_fp8_weights)
 
     def __init__(self, moe_config: FusedMoEConfig, quant_config: FusedMoEQuantConfig):
         super().__init__(moe_config=moe_config, quant_config=quant_config)
@@ -1184,6 +1187,7 @@ class PPUDeepGemmExpertsMXFP4(mk.FusedMoEExpertsModular):
             output=output,
         )
 
+
 class PPUDeepGemmExpertsMXFP4W4A8(mk.FusedMoEExpertsModular):
     """PPU DeepGEMM fused MoE experts for MXFP4 weights with FP8 activations.
 
@@ -1282,9 +1286,7 @@ class PPUDeepGemmExpertsMXFP4W4A8(mk.FusedMoEExpertsModular):
         activation: MoEActivation,
     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
         # Per-token activations: no M-block alignment requirement.
-        M_sum = compute_aligned_M(
-            M, topk, local_num_experts, 1, expert_tokens_meta
-        )
+        M_sum = compute_aligned_M(M, topk, local_num_experts, 1, expert_tokens_meta)
         activation_out_dim = self.adjust_N_for_activation(N, activation)
         workspace1 = (M_sum, max(activation_out_dim, K))
         workspace2 = (M_sum, max(N, K))
@@ -1416,9 +1418,7 @@ class PPUDeepGemmExpertsMXFP4W4A8(mk.FusedMoEExpertsModular):
             )
         else:
             # ── nopad path: deepgemm_moe_permute + GEMM1 nopad ──
-            a1q_perm = _resize_cache(
-                workspace13.view(dtype=a1q.dtype), (M_sum, K)
-            )
+            a1q_perm = _resize_cache(workspace13.view(dtype=a1q.dtype), (M_sum, K))
             a1q, a1q_scale, expert_ids, inv_perm, expert_num_tokens = (
                 deepgemm_moe_permute(
                     aq=a1q,

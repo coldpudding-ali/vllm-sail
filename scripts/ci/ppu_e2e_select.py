@@ -115,7 +115,6 @@ _DP_EP_FILES = frozenset(
         "vllm_sail/model_executor/layers/fused_moe/experts/batched_deep_gemm_moe.py",
         "vllm_sail/patch/enhancement/deepep.py",
         "vllm_sail/patch/enhancement/residual/all2all_deepep_shrink.py",
-        "vllm_sail/patch/bugfix/dp_idle_mtp_dummy_batch.py",
         "csrc/plugin/libtorch_stable/moe/ep_scatter_kernels.hg",
     }
 )

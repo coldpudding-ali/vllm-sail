@@ -377,6 +377,8 @@ def install() -> None:
         a1_scale: torch.Tensor | None = None,
         a2_scale: torch.Tensor | None = None,
         layer=None,
+        moe_config=None,
+        activation_key=None,
     ):
         if mxfp4_backend in _ppu_backends("w4a16") + _ppu_backends("w4a16mma"):
             mxfp4_backend = oracle.Mxfp4MoeBackend.MARLIN
@@ -428,6 +430,8 @@ def install() -> None:
             a1_scale=a1_scale,
             a2_scale=a2_scale,
             layer=layer,
+            moe_config=moe_config,
+            activation_key=activation_key,
         )
 
     def _convert_ppu_weights(
@@ -603,6 +607,7 @@ def install() -> None:
         w13_input_scale: torch.Tensor | None = None,
         w2_input_scale: torch.Tensor | None = None,
         _cache_permute_indices: dict | None = None,
+        activation=None,
     ):
         if mxfp4_backend in _ppu_backends("w4a16"):
             mxfp4_backend = oracle.Mxfp4MoeBackend.MARLIN
@@ -654,6 +659,7 @@ def install() -> None:
             w13_input_scale,
             w2_input_scale,
             _cache_permute_indices,
+            activation=activation,
         )
 
     @patch(

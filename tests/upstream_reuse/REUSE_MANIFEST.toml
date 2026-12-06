@@ -521,3 +521,17 @@ nodeids = [
     "tests/kernels/quantization/test_fp8_quant.py::test_dynamic_per_tensor_fp8_quant_all_zero[dtype0]",
 ]
 min_tests = 3
+
+[[entry]]
+id = "dp-idle-mtp"
+path = "tests/v1/worker/test_gpu_input_batch_v2.py"
+mode = "adapted"
+chips = ["810e", "890p"]
+category = "core"
+reason = "Exercise upstream's idle DP uniform MTP geometry and padded profiling context on the pinned runtime."
+nodeids = [
+    "tests/v1/worker/test_gpu_input_batch_v2.py::test_dummy_batch_preserves_dp_agreement[4-4]",
+    "tests/v1/worker/test_gpu_input_batch_v2.py::test_dummy_batch_preserves_dp_agreement[8-3]",
+    "tests/v1/worker/test_gpu_input_batch_v2.py::test_dummy_profile_context_preserves_padded_rows",
+]
+min_tests = 3

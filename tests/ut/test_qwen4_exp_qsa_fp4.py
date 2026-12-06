@@ -574,10 +574,15 @@ def test_kernel_block_sizes_follow_the_fp4_page(qsa_fp4_patch):
                 hf_text_config=SimpleNamespace(indexer_compress_ratio=4)
             )
         )
-        with mock.patch.object(
-            qsa_fp4_patch, "get_current_vllm_config", lambda: config
+        with (
+            mock.patch.object(
+                qsa_fp4_patch, "get_current_vllm_config_or_none", lambda: config
+            ),
+            mock.patch.object(
+                qsa_fp4_patch, "_upstream_block_sizes", return_value=[MultipleOf(512)]
+            ),
         ):
-            assert block_sizes(None) == [MultipleOf(64 * 4)]
+            assert block_sizes(None) == [MultipleOf(512)]
     with _gate(qsa_fp4_patch, False):
         assert block_sizes(compressed) == [MultipleOf(1)]
 

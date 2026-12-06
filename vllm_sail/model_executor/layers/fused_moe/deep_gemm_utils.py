@@ -18,6 +18,22 @@ from vllm_sail.utils.deep_gemm import get_mk_alignment_for_contiguous_layout
 logger = init_logger(__name__)
 
 
+def prepare_ppu_fp8_weights(
+    layer, w13, w2, w13_scale, w2_scale, w13_input_scale, w2_input_scale
+):
+    """Keep channelwise weights in place and prepare block scales for DeepGEMM."""
+    block_shape = getattr(layer, "weight_block_size", None)
+    if block_shape is None:
+        return w13, w2, w13_scale, w2_scale
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        prepare_fp8_moe_layer_for_deepgemm,
+    )
+
+    return prepare_fp8_moe_layer_for_deepgemm(
+        w13, w2, w13_scale, w2_scale, tuple(block_shape)
+    )
+
+
 def expert_num_tokens_round_up_and_sum(
     expert_num_tokens: torch.Tensor, alignment: int
 ) -> int:

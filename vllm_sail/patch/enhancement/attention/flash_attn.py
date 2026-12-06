@@ -60,8 +60,12 @@ def supports_combination(
             has_sinks=has_sink,
         )
     ):
+        head_sizes = ", ".join(map(str, FA4_SM90_FP8_HEAD_SIZES))
         # PPU MODIFICATION: begin
-        return "FP8 KV requires FA3 (SM90/PPU sm_89), equal-d512 FA4 (SM90), or FA4 (SM100)."
+        return (
+            f"FP8 KV requires FA3 (SM90/PPU sm_89), FA4 with equal head sizes {head_sizes} "
+            "or 512 (SM90), or FA4 (SM100)."
+        )
         # PPU MODIFICATION: end
     if (
         use_mm_prefix

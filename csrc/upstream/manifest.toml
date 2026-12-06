@@ -18,7 +18,7 @@ schema = 1
 
 # The exact upstream vLLM ref the corpus is translated from. Bumping this means
 # re-running tools/port_upstream_kernels.py and reviewing the diff.
-upstream_ref = "baf1dbedbdfdd45ef1f77740c7a9752b520998c0"
+upstream_ref = "7f302bd2a97bb2d2ad904207a5729c855963070f"
 
 # Compiled tiers, in the order CMake receives them. `x` must never appear here.
 # Must stay above [tiers]: a bare key after a table header belongs to that table.
@@ -145,12 +145,21 @@ _moe_C_stable_libtorch = "_upstream_moe_C"
 "void cp_async_wait_group() {\n#if defined(COMPATIBLE_ARCH)" = "void cp_async_wait_group() {\n#if defined(__HGGCCC__)\n  __syncwarp();\n#elif defined(COMPATIBLE_ARCH)"
 
 [overlay.replace_text."csrc/fused_qknorm_rope_kernel.cu"]
+"#ifndef USE_ROCM\n  hggcLaunchConfig_t config;" = "#if !defined(USE_ROCM) && !defined(__HGGCCC__)\n  hggcLaunchConfig_t config;"
 "  // Select token_heads_per_warp: forced value if >0, else auto-select." = "  if (num_tokens == 0) return;\n\n  // Select token_heads_per_warp: forced value if >0, else auto-select."
+
+[overlay.replace_text."csrc/gdn/fused_gdn_decode_16bit_kernel.cu"]
+"  if (prefetch_l2 &&" = "#if !defined(__HGGCCC__)\n  if (prefetch_l2 &&"
+"  }\n#if defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900" = "  }\n#endif\n#if defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900"
+"  if (enable_pdl) {" = "#if !defined(__HGGCCC__)\n  if (enable_pdl) {"
+"  kernel<<<grid, kThreads, smem_bytes, stream>>>" = "#endif\n  kernel<<<grid, kThreads, smem_bytes, stream>>>"
 
 # Map GDN's PTX copies and group completion to the SAIL SDK pipeline on HGGC.
 # wait_all includes committing outstanding copies before waiting for all groups.
 # Keep upstream's double buffer, block barriers and CUDA PTX branch unchanged.
 [overlay.replace_text."csrc/gdn/fused_gdn_decode_kernel.cu"]
+"  hggcLaunchAttribute attributes[2]{};" = "#if defined(__HGGCCC__)\n  // 810E and M890 select SplitV=1 and use ordinary stream ordering.\n  kernel<<<grid, kThreads, token_smem_bytes, stream>>>(args...);\n  return hggcGetLastError();\n#else\n  hggcLaunchAttribute attributes[2]{};"
+"  return hggcLaunchKernelEx(&config, kernel, args...);" = "  return hggcLaunchKernelEx(&config, kernel, args...);\n#endif"
 "#include <hggc_runtime.h>" = "#include <hggc_runtime.h>\n#if defined(__HGGCCC__)\n#include <hggc_pipeline_primitives.h>\n#endif"
 "  const uint32_t smem_addr =" = "#if defined(__HGGCCC__)\n  __pipeline_memcpy_async(smem_ptr, gmem_ptr, 16);\n#else\n  const uint32_t smem_addr ="
 "               : \"r\"(smem_addr), \"l\"(gmem_ptr));" = "               : \"r\"(smem_addr), \"l\"(gmem_ptr));\n#endif"
