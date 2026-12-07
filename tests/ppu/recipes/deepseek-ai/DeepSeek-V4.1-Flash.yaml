@@ -84,6 +84,10 @@ variants:
     extra_args:
       - --kv-cache-dtype
       - fp8
+      - --max-model-len
+      - "16384"
+      - --max-num-seqs
+      - "16"
     extra_env: {}
 hardware_overrides:
   zhenwu_m890:
@@ -115,6 +119,21 @@ presets:
       - "128"
       - --compilation-config
       - '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":768}'
+  decode_nographs:
+    hardware: zhenwu_810e
+    variants:
+      - w8a8_int8
+    select:
+      features:
+        spec_decoding: false
+    args:
+      - --enforce-eager
+      - --kv-cache-dtype
+      - auto
+      - --max-model-len
+      - "16384"
+      - --max-num-seqs
+      - "16"
   decode_ep:
     hardware: zhenwu_m890
     topology:
@@ -146,5 +165,6 @@ notes: >-
   Default serving configuration aligns with the P0 single-node 8-card Zhenwu M890
   performance baseline (TP8, block size 128, Engram CPU offload, and DeepSeek
   V4.1 tokenizer/reasoning/tool-call parsers). Static catalog entries cover
-  single-node prefill/decode slots, 2-node DP16+EP decode_ep, and the Zhenwu
-  810E w8a8_int8 variant. Prefix caching is controlled by the test policy.
+  single-node prefill/decode slots and 2-node DP16+EP decode_ep. The Zhenwu
+  810E W8A8 INT8 decode_nographs preset uses eager execution at TP8.
+  Prefix caching is controlled by the test policy.

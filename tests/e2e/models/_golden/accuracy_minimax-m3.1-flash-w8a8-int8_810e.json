@@ -1,0 +1,38 @@
+{
+  "schema_version": 2,
+  "model": "minimax-m3.1-flash-w8a8-int8",
+  "chip": "810e",
+  "checkpoint": "T-HEAD/MiniMax-M3.1-Flash-W8A8-INT8",
+  "checkpoint_tail": "T-HEAD/MiniMax-M3.1-Flash-W8A8-INT8",
+  "benchmark": "gsm8k",
+  "evalscope_version": "1.14.1",
+  "dataset": {
+    "subset_list": [
+      "main"
+    ],
+    "few_shot_num": 4,
+    "few_shot_random": false,
+    "filters": {
+      "remove_until": "</think>"
+    },
+    "num_expected": 1319
+  },
+  "serving": {
+    "ppu_count": 8,
+    "config_digest": "064b03b3db06a55fdff2f4ff5a89b8d846c3f14b383d9f0de9d4cf8368a177fb",
+    "preset": "prefill",
+    "variant": "w8a8_int8"
+  },
+  "generation": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "max_tokens": 10240
+  },
+  "score": 0.9704,
+  "score_num": 1280,
+  "tolerance": {
+    "mode": "band",
+    "abs": 0.02
+  },
+  "measured_at": "2026-12-06T15:03:16+00:00"
+}

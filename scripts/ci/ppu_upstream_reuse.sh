@@ -117,6 +117,8 @@ PY
 
 cp -a "${ROOT_DIR}/tests" "${WORK_DIR}/tests"
 cp "${ROOT_DIR}/pyproject.toml" "${WORK_DIR}/pyproject.toml"
+# The harness tests also check the manifest and its offline config fixtures.
+python -m pytest tests/ut/test_upstream_reuse_harness.py -q
 python -m pytest tests/upstream_reuse -q -rs -m upstream_source \
     --require-upstream-source --strict-upstream-reuse \
     --upstream-reuse-target=890p --upstream-reuse-report-dir=/artifacts/reuse \

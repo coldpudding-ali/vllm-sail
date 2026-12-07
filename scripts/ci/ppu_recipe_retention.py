@@ -15,6 +15,7 @@ OPTIONAL_FILES = (
     "runtime-image-digest.txt",
     "runtime-fingerprint.json",
     "results/gsm8k_per_question.jsonl",
+    "results/gsm8k.pending-review.json",
     "results/vllm_serve_fast_2l.log",
     "results/vllm_serve_fast_full.log",
     "results/vllm_serve_model_sanity.log",
@@ -58,13 +59,8 @@ def _recipe_sources(source_dir: Path, tier: str, partial: bool):
         yield source_dir / name, name in required
 
 
-def _pin_ut_sources(source_dir: Path, log_dir: Path, job_name: str, run_attempt: str):
-    _check_dir_mode(source_dir, 0o700)
+def _cluster_logs(log_dir: Path, job_name: str, run_attempt: str, *, monitor: bool):
     _check_dir_mode(log_dir, 0o700)
-    worker_logs = [source_dir / name for name in PIN_UT_WORKER_LOGS]
-    for log in worker_logs:
-        yield log, False
-
     setup = log_dir / "_setup"
     if os.path.lexists(setup):
         _check_dir_mode(setup, 0o700)
@@ -88,7 +84,7 @@ def _pin_ut_sources(source_dir: Path, log_dir: Path, job_name: str, run_attempt:
         for name in PIN_UT_CLUSTER_LOGS:
             yield job_dir / name, False
         # Recovered worker logs omit the artifact transport records in monitor.log.
-        if not any(log.exists() for log in worker_logs):
+        if monitor:
             yield job_dir / "monitor.log", False
 
 
@@ -139,15 +135,34 @@ def retain(environ) -> None:
     source_dir = Path(environ["PPU_CI_ARTIFACT_DIR"])
     pin_ut = index["tier"] == "pin_ut"
     if pin_ut:
-        sources = _pin_ut_sources(
-            source_dir,
-            Path(environ["LOG_DIR"]),
-            environ.get("JOB_NAME", ""),
-            run_attempt,
+        _check_dir_mode(source_dir, 0o700)
+        worker_logs = [source_dir / name for name in PIN_UT_WORKER_LOGS]
+        sources = [(log, False) for log in worker_logs]
+        sources.extend(
+            _cluster_logs(
+                Path(environ["LOG_DIR"]),
+                environ.get("JOB_NAME", ""),
+                run_attempt,
+                monitor=not any(log.exists() for log in worker_logs),
+            )
         )
     else:
         partial = environ.get("RECIPE_OUTCOME") in ("failure", "cancelled")
-        sources = _recipe_sources(source_dir, index["tier"], partial)
+        sources = list(_recipe_sources(source_dir, index["tier"], partial))
+        if (
+            partial
+            and environ.get("LOG_DIR")
+            and not (source_dir / "launcher.log").exists()
+        ):
+            sources = [(path, False) for path, _ in sources]
+            sources.extend(
+                _cluster_logs(
+                    Path(environ["LOG_DIR"]),
+                    environ.get("JOB_NAME", ""),
+                    run_attempt,
+                    monitor=True,
+                )
+            )
     with tempfile.TemporaryDirectory(prefix=".staging-", dir=parent) as staging_dir:
         staging = Path(staging_dir)
         published = staging / index["model_key"]
@@ -164,7 +179,7 @@ def retain(environ) -> None:
             if not stat.S_ISREG(mode):
                 raise ValueError("expected a regular output file")
             copied = published / name
-            if pin_ut and name == "monitor.log":
+            if name == "monitor.log":
                 with source.open("rb") as monitor, copied.open("wb") as output:
                     for line in monitor:
                         if ARTIFACT_FRAME.match(line):
@@ -186,7 +201,7 @@ def retain(environ) -> None:
                 for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                     digest.update(chunk)
             files[name] = digest.hexdigest()
-        if pin_ut and not files:
+        if (pin_ut or environ.get("LOG_DIR")) and not files:
             raise ValueError("no pin UT failure logs available")
         index_path = published / "index.json"
         index_path.write_text(

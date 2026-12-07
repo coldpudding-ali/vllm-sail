@@ -30,7 +30,7 @@ jobs:
   cpu-unit-tests:
     name: CPU UT (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -55,13 +55,20 @@ jobs:
           version = subprocess.check_output(["cmake", "--version"], text=True).split()[2]
           assert tuple(map(int, version.split(".")[:2])) >= (3, 26), version
           PY
-      - name: Run bare CPU unit tests
+      - name: Run bare CPU unit tests (with coverage)
+        if: matrix.python-version == '3.11'
         run: >-
           python -m pytest tests/ut -q -rs
           -m "not upstream_source and not requires_runtime and not ppu and not cap80 and not cap89"
           --cov=vllm_sail --cov-branch --cov-report=term-missing
           --cov-report=xml
+      - name: Run bare CPU unit tests
+        if: matrix.python-version != '3.11'
+        run: >-
+          python -m pytest tests/ut -q -rs
+          -m "not upstream_source and not requires_runtime and not ppu and not cap80 and not cap89"
       - name: Upload coverage
+        if: matrix.python-version == '3.11'
         uses: codecov/codecov-action@v5
         with:
           files: coverage.xml

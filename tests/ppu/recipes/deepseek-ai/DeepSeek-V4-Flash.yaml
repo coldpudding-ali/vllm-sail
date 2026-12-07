@@ -82,6 +82,15 @@ presets:
       features:
         spec_decoding: false
     args: []
+  decode_nographs:
+    hardware: zhenwu_810e
+    variants:
+      - w8a8_int8
+    select:
+      features:
+        spec_decoding: false
+    args:
+      - --enforce-eager
   decode: &single_node_decode
     remove_args:
       - --tensor-parallel-size
@@ -121,6 +130,6 @@ notes: >-
   The M890 MXFP4 baseline and dp_ep_low_latency preset back the existing TP8
   and single-node DP8+EP policies. The prefill and decode slots expose the TP8
   path without speculative decoding and the DP8+EP path with DSpark. The
-  810E W8A8 INT8 variant follows the existing eight-card legacy layouts and
-  is catalog-only. Multi-node EP and disaggregated PD require separate
-  model-specific validation.
+  810E W8A8 INT8 variant uses the TP8 decode_nographs preset for Fast Sanity
+  and the TP8 prefill preset for Nightly. Multi-node EP and disaggregated PD
+  require separate model-specific validation.

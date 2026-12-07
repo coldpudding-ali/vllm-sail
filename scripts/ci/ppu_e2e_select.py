@@ -1,30 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Build smoke and accuracy matrices from the checked-in model catalog.
-
-Catalog entries are partitioned by ``category``. Missing categories retain the
-legacy ``smoke`` meaning. A requested subset is validated against the complete
-catalog, then each output contains only entries belonging to its own category.
-
-Usage:
-    ppu_e2e_select.py [MODELS]
-
-``MODELS`` is a comma-separated list of catalog keys. An empty value selects all
-models in each category. Unknown keys are rejected so a typo fails fast. The
-script emits ``matrix=<json>`` for smoke and ``accuracy_matrix=<json>`` for the
-GSM8K accuracy workflow.
+"""Build the PR smoke matrix from catalog keys (blank selects all smoke models).
 
 ``--recipes [SLUGS] [TIER]`` emits all runnable policies for the requested
 tier as ``recipe_matrix=<json>``, preserving the default-branch workflow
 contract. For Fast Sanity, ``--pr-default`` selects the core PR policies and
 ``--changed-files-file PATH`` opts into path-based PR selection. Shared DP/EP
 implementation changes also select derived policies running DP with EP enabled.
-Explicit slugs select those policies; ``--include-all`` disables PR pruning. On
-scheduled Nightly, ``scheduled_legacy_accuracy_cases`` drops the legacy accuracy
-cases that a policy claims through its ``replaces_legacy_cases`` list; every
-claim must match the legacy case's checkpoint, golden key, board, device count,
-and TP/DP/EP layout, and a mismatch fails the selection instead of silently
-keeping both runs.
+Explicit slugs select those policies; ``--include-all`` disables PR pruning.
 """
 
 import json
@@ -37,6 +20,7 @@ REPO_ROOT = CI_DIR.parents[1]
 CATALOG = CI_DIR / "ppu_e2e_models.json"
 SINGLE_NODE_MAX_DEVICES_BY_HARDWARE = {
     "zhenwu_m890": 8,
+    "zhenwu_810e": 16,
 }
 NEUTRAL_COMPANION_PREFIXES = (
     "docs/",
@@ -91,7 +75,6 @@ NEUTRAL_COMPANION_FILES = frozenset(
         "tests/ut/test_perf_baseline_cv.py",
         "tests/ut/test_ppu_ci_command.py",
         "tests/ut/test_ppu_ci_workflows.py",
-        "tests/ut/test_ppu_nightly_legacy_summary.py",
         "tests/ut/test_ppu_notify_summary.py",
         "tests/ut/test_ppu_ops_pipeline.py",
         "tests/ut/test_ppu_ops_runner.py",
@@ -240,46 +223,6 @@ def build_matrix(catalog: list, models: str) -> dict:
     return {"include": include}
 
 
-def build_accuracy_matrix(catalog: list, models: str) -> dict:
-    """Return the evaluator matrix for accuracy catalog entries only.
-
-    Two identifiers travel with every entry:
-
-    * ``case_id`` — the catalog ``key``. Several cases may point at the same
-      checkpoint with different serve arguments; this is what the job name,
-      the artifact and the serve log are labelled with.
-    * ``model_key`` — the evaluator's model-config key, which also keys the
-      golden file. Cases sharing a checkpoint share this value and therefore
-      compare against one golden.
-    """
-    include = []
-    for entry in _select(catalog, models, "accuracy"):
-        case_id = entry["key"]
-        model_key = entry.get("model_key")
-        if not model_key:
-            raise ValueError(
-                f"accuracy catalog entry {case_id!r} is missing 'model_key'"
-            )
-        include.append(
-            {
-                "case_id": case_id,
-                "model_key": model_key,
-                # The container wrapper resolves this id against the offline HF
-                # cache to mount the weights; the evaluator keys the rest of
-                # its configuration off model_key instead.
-                "model_id": entry["model_id"],
-                "board": entry["board"],
-                "ppu_count": int(entry["ppu_count"]),
-                # Empty (or absent) means "use the evaluator's built-in argv".
-                "server_cmd": entry.get("server_cmd") or [],
-                # Extra environment for the server process only; merged over
-                # the inherited environment by the evaluator.
-                "server_env": entry.get("server_env") or {},
-            }
-        )
-    return {"include": include}
-
-
 def _resolve_repo_file(
     repo_root: Path, rel_path: Path, *, allow_missing: bool = False
 ) -> Path:
@@ -338,19 +281,14 @@ def _recipe_entries(
         raise ValueError(
             f"unknown recipe policy key(s): {', '.join(unknown)}; available: {available}"
         )
-    eff_max_devices = (
-        max_devices
-        if max_devices is not None
-        else (
-            SINGLE_NODE_MAX_DEVICES_BY_HARDWARE.get(hardware)
-            if hardware is not None
-            else None
-        )
-    )
     selected_keys = requested if requested else list(by_slug)
     for slug in selected_keys:
         pol_path = _resolve_repo_file(active_root, policy_rel_dir / by_slug[slug].name)
         pol_doc = ppu_recipe._load_yaml(pol_path)
+        if tier == "fast_sanity" and active_root.resolve() != REPO_ROOT.resolve():
+            # The trusted selector reads policy data from older PR checkouts.
+            # Ignore retired scheduling metadata, not other unknown keys.
+            pol_doc.pop("replaces_legacy_cases", None)
         if isinstance(pol_doc, dict) and isinstance(pol_doc.get("recipe"), str):
             _resolve_repo_file(active_root, Path(pol_doc["recipe"]))
         ppu_recipe.validate_policy_structure(
@@ -361,8 +299,21 @@ def _recipe_entries(
                 raise ValueError(f"recipe policy {slug!r} has no tier {tier!r}")
             continue
         rec_path = _resolve_repo_file(active_root, Path(pol_doc["recipe"]))
-        resolved = ppu_recipe.resolve_recipe(
-            rec_path, policy_path=pol_path, base_dir=active_root, tier=tier
+        rec_doc = ppu_recipe._load_yaml(rec_path)
+        ppu_recipe.validate_serving_recipe_structure(
+            rec_doc, context=str(rec_path), validate_expansions=False
+        )
+        resolved = ppu_recipe._resolve_recipe_from_doc(
+            rec_doc,
+            recipe_label=str(rec_path),
+            policy=pol_doc,
+            policy_label=str(pol_path),
+            tier=tier,
+        )
+        eff_max_devices = (
+            max_devices
+            if max_devices is not None
+            else SINGLE_NODE_MAX_DEVICES_BY_HARDWARE.get(resolved["hardware"])
         )
         incompat_reason = ppu_recipe.check_single_node_sanity_compatibility(
             resolved, hardware=hardware, max_devices=eff_max_devices
@@ -377,6 +328,7 @@ def _recipe_entries(
                 "policy_path": pol_path.relative_to(active_root).as_posix(),
                 "recipe_path": rec_path.relative_to(active_root).as_posix(),
                 "variant": resolved["variant"],
+                "hardware": resolved["hardware"],
                 "model_id": resolved["hf_model_id"],
                 "golden_model_key": resolved["golden_model_key"],
                 "ppu_count": int(resolved["ppu_count"]),
@@ -387,7 +339,6 @@ def _recipe_entries(
                     else {}
                 ),
             },
-            pol_doc.get("replaces_legacy_cases", []),
             resolved,
         )
 
@@ -533,7 +484,7 @@ def build_recipe_matrix(
     )
     prune_for_pr = pr_default or changed_files is not None
     if models.strip() or tier != "fast_sanity" or include_all or not prune_for_pr:
-        return {"include": [entry for entry, _, _ in runnable]}
+        return {"include": [entry for entry, _ in runnable]}
 
     import ppu_recipe
 
@@ -541,7 +492,7 @@ def build_recipe_matrix(
     dp_ep_changed = not _DP_EP_FILES.isdisjoint(substantive)
 
     include = []
-    for entry, _, resolved in runnable:
+    for entry, resolved in runnable:
         pol_path = _resolve_repo_file(active_root, Path(entry["policy_path"]))
         pol_doc = ppu_recipe._load_yaml(pol_path)
         is_pr_default = pol_doc["tiers"]["fast_sanity"].get("pr_default", True)
@@ -570,63 +521,11 @@ def build_recipe_matrix(
     return {"include": include}
 
 
-def _parallelism(flags: list) -> tuple:
-    from ppu_recipe import _parse_flag_entries
-
-    values = {name: value for name, value, _ in _parse_flag_entries(flags)}
-    return (
-        int(values.get("--tensor-parallel-size", "1") or ""),
-        int(values.get("--data-parallel-size", "1") or ""),
-        "--enable-expert-parallel" in values,
-    )
-
-
-def scheduled_legacy_accuracy_cases(selected: list) -> list:
-    """Keep legacy cases not covered by the scheduled default Recipe matrix."""
-    catalog = build_accuracy_matrix(json.loads(CATALOG.read_text()), "")["include"]
-    by_case = {entry["case_id"]: entry for entry in catalog}
-    replacements = {}
-    for recipe, case_ids, resolved in _recipe_entries("", "model_sanity"):
-        slug = recipe["key"]
-        for case_id in case_ids:
-            if case_id in replacements:
-                raise ValueError(
-                    f"legacy accuracy case {case_id!r} is claimed by "
-                    f"{replacements[case_id]!r} and {slug!r}"
-                )
-            if case_id not in by_case:
-                raise ValueError(
-                    f"recipe policy {slug!r} claims unknown legacy accuracy case {case_id!r}"
-                )
-            legacy = by_case[case_id]
-            # The evaluator uses the case's device count as TP when no command is supplied.
-            command = legacy["server_cmd"]
-            legacy_parallelism = (
-                _parallelism(command[3:])
-                if command
-                else (legacy["ppu_count"], 1, False)
-            )
-            if not (
-                resolved["hardware"] == "zhenwu_m890"
-                and legacy["board"] == "ZW-M890P"
-                and legacy["model_id"] == recipe["model_id"]
-                and legacy["model_key"] == recipe["golden_model_key"]
-                and legacy["ppu_count"] == recipe["ppu_count"]
-                and legacy_parallelism == _parallelism(resolved["flags"])
-            ):
-                raise ValueError(
-                    f"recipe policy {slug!r} does not match legacy accuracy case {case_id!r}"
-                )
-            replacements[case_id] = slug
-    return [
-        entry["case_id"] for entry in selected if entry["case_id"] not in replacements
-    ]
-
-
 def main(argv: list) -> int:
     if argv and argv[0] == "--recipes":
         include_all = False
         pr_default = False
+        hardware = "zhenwu_m890"
         changed_files = None
         repo_root = None
         positionals = []
@@ -639,6 +538,17 @@ def main(argv: list) -> int:
             elif token == "--pr-default":
                 pr_default = True
                 idx += 1
+            elif token == "--hardware":
+                if idx + 1 >= len(argv):
+                    raise ValueError("--hardware requires a hardware target or 'all'")
+                target = argv[idx + 1]
+                if (
+                    target != "all"
+                    and target not in SINGLE_NODE_MAX_DEVICES_BY_HARDWARE
+                ):
+                    raise ValueError(f"unknown hardware target: {target!r}")
+                hardware = None if target == "all" else target
+                idx += 2
             elif token == "--changed-files-file":
                 if idx + 1 >= len(argv):
                     raise ValueError("--changed-files-file requires a file path")
@@ -663,6 +573,7 @@ def main(argv: list) -> int:
         recipe_matrix = build_recipe_matrix(
             models,
             tier=tier,
+            hardware=hardware,
             changed_files=changed_files,
             include_all=include_all,
             pr_default=pr_default,
@@ -673,9 +584,7 @@ def main(argv: list) -> int:
     models = argv[0] if argv else ""
     catalog = json.loads(CATALOG.read_text())
     matrix = build_matrix(catalog, models)
-    accuracy_matrix = build_accuracy_matrix(catalog, models)
     print(f"matrix={json.dumps(matrix, separators=(',', ':'))}")
-    print(f"accuracy_matrix={json.dumps(accuracy_matrix, separators=(',', ':'))}")
     return 0
 
 

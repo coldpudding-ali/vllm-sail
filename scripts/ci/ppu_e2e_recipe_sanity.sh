@@ -37,7 +37,6 @@ PPU_CI_QUEUE_S="${PPU_CI_QUEUE_S:-0}"
 mkdir -p "${RESULTS_DIR}"
 RESULTS_DIR="$(cd -- "${RESULTS_DIR}" && pwd)"
 rm -f -- "${RESULTS_DIR}/provenance.json" "${RESULTS_DIR}/runtime-fingerprint.json"
-unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY || true
 
 export PPU_RECIPE_PHASE_FILE="${RESULTS_DIR}/recipe-phase.txt"
 record_phase() {
@@ -222,19 +221,25 @@ if [[ "${SKIP_WHEEL_INSTALL}" == "false" ]]; then
         ppu_ci_install_wheel_dependency transformers ''
     if [[ "${TIER}" == "model_sanity" ]]; then
         PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
-            python -m pip install "evalscope==1.14.1"
+            ppu_ci_pip_install_online "evalscope==1.14.1"
         python -c 'from evalscope import TaskConfig, run_task'
     fi
 elif [[ "${TIER}" == "model_sanity" ]]; then
     if ! python -c 'from evalscope import TaskConfig, run_task' >/dev/null 2>&1; then
+        # shellcheck source=scripts/ci/ppu_ci_deps.sh
+        source "${CI_SCRIPT_DIR}/ppu_ci_deps.sh"
         PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
-            python -m pip install "evalscope==1.14.1"
+            ppu_ci_pip_install_online "evalscope==1.14.1"
         python -c 'from evalscope import TaskConfig, run_task'
     fi
 fi
 
 python "${CI_SCRIPT_DIR}/ppu_image_stack.py" verify \
     --sdk /usr/local/PPU_SDK --output "${image_stack}"
+
+# Clear cluster/runner HTTP(S) proxies after online dependency installation so
+# local vLLM serve probes and EvalScope loopback traffic never traverse a proxy.
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY || true
 
 cd /tmp
 unset PYTHONPATH
@@ -313,14 +318,49 @@ if provenance_path.is_file() and not provenance_path.is_symlink():
 PY
 
 record_phase model_cache_check
+assets_map=""
 if [[ "${TIER}" == "light_perf" && "${PPU_LIGHT_PERF_CAPTURE_BASELINE:-false}" == "true" && -n "${PPU_LIGHT_PERF_LOCAL_CHECKPOINT:-}" ]]; then
     test -r "${PPU_LIGHT_PERF_LOCAL_CHECKPOINT}/config.json"
 else
-    python - "${MODEL_ID}" <<'PY'
+    assets_map="$(mktemp "${TMPDIR:-/tmp}/ppu-recipe-assets.XXXXXX")"
+    trap 'rm -f -- "${assets_map}"' EXIT
+    python - "${MODEL_ID}" "${TIER}" "${CI_SCRIPT_DIR}/ppu_recipe_810e_checkpoints.json" "${assets_map}" <<'PY'
+import json
+import os
 import sys
-from huggingface_hub import snapshot_download
+from pathlib import Path
 
-snapshot_download(repo_id=sys.argv[1], local_files_only=True)
+from huggingface_hub import snapshot_download
+from huggingface_hub.errors import LocalEntryNotFoundError
+
+model_id, tier, catalog_path, output_path = sys.argv[1:]
+try:
+    snapshot_download(repo_id=model_id, local_files_only=True)
+except LocalEntryNotFoundError:
+    if os.environ.get("PPU_CI_RECIPE_HARDWARE") != "zhenwu_810e" or tier == "light_perf":
+        raise
+    catalog = json.loads(Path(catalog_path).read_text(encoding="utf-8"))
+    entry = catalog.get(model_id)
+    if entry is None:
+        raise
+    root = (Path(os.environ["HF_HOME"]).parent / "checkpoints").resolve()
+    if "path" in entry:
+        candidates = [root / entry["path"]]
+    else:
+        namespace = root / "LLM" / model_id.split("/", 1)[0]
+        candidates = namespace.glob(f"*/{entry['checkpoint_name']}")
+    checkpoints = {candidate.resolve() for candidate in candidates}
+    checkpoints = {
+        path for path in checkpoints
+        if root in path.parents and path.is_dir() and (path / "config.json").is_file()
+        and os.access(path / "config.json", os.R_OK)
+    }
+    if len(checkpoints) != 1:
+        raise SystemExit(f"Expected one offline checkpoint for {model_id}") from None
+    (checkpoint,) = checkpoints
+    Path(output_path).write_text(
+        json.dumps({entry["asset"]: str(checkpoint)}), encoding="utf-8"
+    )
 PY
 fi
 
@@ -328,6 +368,10 @@ record_phase recipe_validation
 python "${ROOT_DIR}/scripts/ci/ppu_recipe.py" validate --all --require-vllm-parser
 
 if [[ "${TIER}" == "light_perf" ]]; then
+    if [[ -n "${assets_map}" ]]; then
+        rm -f -- "${assets_map}"
+        trap - EXIT
+    fi
     record_phase light_perf_measurement
     capture_args=()
     if [[ "${PPU_LIGHT_PERF_CAPTURE_BASELINE:-false}" == "true" ]]; then
@@ -352,6 +396,9 @@ runner_args=(
     --vllm-parser required
     --queue-s "${PPU_CI_QUEUE_S}"
 )
+if [[ -n "${assets_map}" && -s "${assets_map}" ]]; then
+    runner_args+=(--assets-map "${assets_map}")
+fi
 if [[ -n "${VARIANT}" ]]; then
     runner_args+=(--variant "${VARIANT}")
 fi

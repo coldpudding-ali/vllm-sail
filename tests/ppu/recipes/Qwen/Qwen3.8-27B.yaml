@@ -50,6 +50,13 @@ hardware_overrides:
       - --compilation-config
       - '{"cudagraph_mode": "PIECEWISE"}'
     extra_env: {}
+presets:
+  prefill:
+    hardware: zhenwu_810e
+    variants: [default]
+    args:
+      - --max-num-seqs
+      - "32"
 notes: >-
   Portable BF16 serving recipe across Zhenwu M890 (TP2 fast_sanity baseline,
   plus 1-card TP1 post-merge probe variant) and Zhenwu 810E (TP1,

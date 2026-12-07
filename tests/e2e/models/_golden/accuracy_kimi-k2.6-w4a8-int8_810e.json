@@ -1,0 +1,38 @@
+{
+  "schema_version": 2,
+  "model": "kimi-k2.6-w4a8-int8",
+  "chip": "810e",
+  "checkpoint": "T-HEAD/Kimi-K2.6-MoE-Quant-W-INT4-PerChannel-A-INT8-PerToken",
+  "checkpoint_tail": "T-HEAD/Kimi-K2.6-MoE-Quant-W-INT4-PerChannel-A-INT8-PerToken",
+  "benchmark": "gsm8k",
+  "evalscope_version": "1.14.1",
+  "dataset": {
+    "subset_list": [
+      "main"
+    ],
+    "few_shot_num": 4,
+    "few_shot_random": false,
+    "filters": {
+      "remove_until": "</think>"
+    },
+    "num_expected": 1319
+  },
+  "serving": {
+    "ppu_count": 16,
+    "config_digest": "1988ee831dd1ddea96316b28aa6aab9950df907723e6c86911a1db3f644a7e57",
+    "preset": "prefill",
+    "variant": "w4a8_int8"
+  },
+  "generation": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "max_tokens": 10240
+  },
+  "score": 0.9757,
+  "score_num": 1287,
+  "tolerance": {
+    "mode": "band",
+    "abs": 0.02
+  },
+  "measured_at": "2026-12-06T15:57:11+00:00"
+}

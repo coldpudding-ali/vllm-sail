@@ -2,7 +2,6 @@ schema_version: ppu-test-policy/v1
 model_id: Qwen/Qwen3.8-Flash-Next
 recipe: tests/ppu/recipes/Qwen/Qwen3.8-Flash-Next.yaml
 hardware: zhenwu_m890
-replaces_legacy_cases: [qwen3.8-flash-next-dp-ep]
 accuracy_gate:
   method: golden_band
   golden_band_abs: 0.02

@@ -3,9 +3,20 @@
 """Validate and export the single-source PPU CI runtime image configuration."""
 
 import argparse
+import base64
+import hashlib
 import json
+import os
 import re
+import sys
+from contextlib import contextmanager
 from pathlib import Path
+from urllib.request import (
+    HTTPRedirectHandler,
+    ProxyHandler,
+    Request,
+    build_opener,
+)
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().with_name("ppu_ci_images.json")
 MAX_REPO_LENGTH = 255
@@ -16,6 +27,27 @@ _SINGLE_HOST_RE = re.compile(rf"^{_DOMAIN_LABEL_RE}$")
 _PORT_RE = re.compile(r"^[1-9][0-9]{0,4}$")
 _TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
 _DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_MANIFEST_TYPES = (
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+)
+_MAX_MANIFEST_BYTES = 8 * 1024 * 1024
+
+
+class _ImageStageError(ValueError):
+    """Public diagnostics must never contain exception text or image references."""
+
+
+@contextmanager
+def _stage(name):
+    try:
+        yield
+    except _ImageStageError:
+        raise
+    except Exception:
+        raise _ImageStageError(name) from None
 
 
 def _validate_registry_host(host_port: str) -> None:
@@ -93,16 +125,147 @@ def load_ci_images(path: Path = DEFAULT_CONFIG_PATH) -> dict:
     return {"schema": 1, "runtime_image": runtime_image}
 
 
+def _image_repo(image: str) -> str:
+    return image.split("@", 1)[0] if "@" in image else image.rsplit(":", 1)[0]
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError("Registry redirects are not allowed")
+
+
+def resolve_manifest_digest(repo: str, tag: str) -> str:
+    """Verify an HTTPS registry manifest, without Docker, redirects or proxies.
+
+    The caller must first authorize the repository against trusted config.
+    GET (not HEAD) binds the one required digest header to the actual bytes.
+    TLS verification remains enabled; authentication failures fail closed.
+    """
+    _validate_repo(repo)
+    if not _TAG_RE.fullmatch(tag) or ".." in tag:
+        raise ValueError("Invalid runtime image tag")
+    host, path = repo.split("/", 1)
+    request = Request(
+        f"https://{host}/v2/{path}/manifests/{tag}",
+        headers={"Accept": ", ".join(_MANIFEST_TYPES), "Accept-Encoding": "identity"},
+        method="GET",
+    )
+    # Optional read-only registry grant, bound to an exact repository by the
+    # operator (independent of the workflow checkout). Never forward on redirect.
+    grant = os.environ.get("PPU_CI_MANIFEST_PULL_AUTH", "")
+    if grant:
+        record = json.loads(grant)
+        if record["repo"] != repo or not all(
+            isinstance(record[k], str) and record[k] for k in ("username", "password")
+        ):
+            raise ValueError("Invalid repository-bound manifest grant")
+        auth = base64.b64encode(
+            (record["username"] + ":" + record["password"]).encode()
+        ).decode("ascii")
+        request.add_unredirected_header("Authorization", "Basic " + auth)
+    opener = build_opener(ProxyHandler({}), _NoRedirect())
+    with opener.open(request, timeout=30) as response:
+        if response.status != 200 or response.geturl() != request.full_url:
+            raise ValueError("Invalid registry response")
+        digests = response.headers.get_all("Docker-Content-Digest", [])
+        if len(digests) != 1 or not _DIGEST_RE.fullmatch(digests[0]):
+            raise ValueError("Invalid registry digest")
+        if response.headers.get_content_type() not in _MANIFEST_TYPES:
+            raise ValueError("Unsupported registry manifest")
+        if response.headers.get("Content-Encoding", "identity") != "identity":
+            raise ValueError("Encoded registry manifest")
+        body = response.read(_MAX_MANIFEST_BYTES + 1)
+        if not body or len(body) > _MAX_MANIFEST_BYTES:
+            raise ValueError("Invalid registry manifest size")
+        digest = "sha256:" + hashlib.sha256(body).hexdigest()
+        if digest != digests[0]:
+            raise ValueError("Registry digest mismatch")
+        return digest
+
+
+def select_recipe_image(config: dict, environ=None) -> dict:
+    """Select a digest, resolving mutable tags against the trusted repository.
+
+    As in the host workflow, main uses checked-in config and the release can
+    use its runner-specific default. A repository override is only relevant
+    to an explicit tag or digest; neither can expand the repository allowlist.
+    """
+    env = os.environ if environ is None else environ
+    version = env.get("PPU_CI_RUNTIME_VERSION", "")
+    if version not in ("", "main", "v0.34.0"):
+        raise ValueError("Unsupported runtime version")
+    trusted_image = validate_runtime_image(config["runtime_image"])
+    allowed_repo = _image_repo(trusted_image)
+    suffix = "_V034" if version == "v0.34.0" else ""
+    image = (env.get("PPU_CI_RUNTIME_IMAGE_V034") if suffix else None) or trusted_image
+    image = validate_runtime_image(image)
+    repo = _image_repo(image)
+    tag = env.get("PPU_CI_RUNTIME_IMAGE_TAG", "")
+    digest = env.get("PPU_CI_RUNTIME_IMAGE_DIGEST", "")
+    override_repo = (
+        env.get("PPU_CI_RUNTIME_IMAGE_REPO" + suffix, "") if tag or digest else ""
+    )
+    if override_repo:
+        _validate_repo(override_repo)
+    if repo != allowed_repo or (override_repo and override_repo != allowed_repo):
+        raise ValueError("Runtime image repository is not allowed")
+    if tag and (not _TAG_RE.fullmatch(tag) or ".." in tag):
+        raise ValueError("Invalid runtime image tag")
+    if digest and not _DIGEST_RE.fullmatch(digest):
+        raise ValueError("Invalid runtime image digest")
+    if not tag and not digest:
+        if "@" in image:
+            digest = image.split("@", 1)[1]
+        else:
+            tag = image.rsplit(":", 1)[1]
+            # The default is already verified by the Nightly scheduler and its
+            # run receipt. A changed reference cannot reuse this offline lock.
+            with _stage("default-lock"):
+                lock = json.loads(
+                    Path(__file__)
+                    .with_name("ppu_recipe_default_image.lock.json")
+                    .read_text()
+                )
+                if (
+                    image == trusted_image
+                    and tag == lock["tag"]
+                    and hashlib.sha256(image.encode()).hexdigest()
+                    == lock["reference_sha256"]
+                ):
+                    digest = lock["digest"]
+                    if not _DIGEST_RE.fullmatch(digest):
+                        raise ValueError("Invalid default image lock")
+    if not digest:
+        with _stage("registry-manifest"):
+            digest = resolve_manifest_digest(override_repo or repo, tag)
+    return {"image": f"{override_repo or repo}@{digest}", "digest": "@" + digest}
+
+
 def _append_kv(target: Path, key: str, value: str) -> None:
     if "\n" in value or "\r" in value or "\0" in value:
         raise ValueError(f"Refusing multiline value for {key}")
-    with target.open("a", encoding="utf-8") as handle:
+    with _stage("output-write"), target.open("a", encoding="utf-8") as handle:
         handle.write(f"{key}={value}\n")
 
 
-def main(argv=None) -> int:
-    """CLI entrypoint for GitHub Actions and local validation."""
-    parser = argparse.ArgumentParser(description=__doc__)
+class _SafeArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError("Invalid image selection arguments")
+
+
+def _main(argv=None) -> int:
+    parser = _SafeArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--recipe-image",
+        action="store_true",
+        help="Select a recipe image and append masked image and digest step outputs",
+    )
+    modes.add_argument(
+        "--resolve-image",
+        action="store_true",
+        help="Append only an immutable image_digest for cross-job use",
+    )
     parser.add_argument(
         "--config",
         type=Path,
@@ -113,7 +276,7 @@ def main(argv=None) -> int:
         "--github-output",
         type=Path,
         default=None,
-        help="Append runtime_image=<ref> to a GITHUB_OUTPUT file",
+        help="Append image selection outputs to a GITHUB_OUTPUT file",
     )
     parser.add_argument(
         "--github-env",
@@ -128,8 +291,30 @@ def main(argv=None) -> int:
     )
     args = parser.parse_args(argv)
 
-    config = load_ci_images(args.config)
+    with _stage("trusted-config"):
+        config = load_ci_images(args.config)
+    if args.recipe_image or args.resolve_image:
+        if (
+            args.github_output is None
+            or args.github_env is not None
+            or args.print_runtime_image
+        ):
+            raise ValueError("Image selection requires only a step output file")
+        with _stage("reference-policy"):
+            selected = select_recipe_image(config)
+        if args.resolve_image:
+            if not selected["digest"]:
+                raise ValueError("An immutable runtime digest is required")
+            # Full private references must never become cross-job outputs.
+            _append_kv(args.github_output, "image_digest", selected["digest"][1:])
+        else:
+            print(f"::add-mask::{selected['image']}", flush=True)
+            _append_kv(args.github_output, "image", selected["image"])
+            _append_kv(args.github_output, "digest", selected["digest"])
+        return 0
     runtime_image = str(config["runtime_image"])
+    if args.github_output is not None or args.github_env is not None:
+        print(f"::add-mask::{runtime_image}", flush=True)
     if args.github_output is not None:
         _append_kv(args.github_output, "runtime_image", runtime_image)
     if args.github_env is not None:
@@ -137,6 +322,18 @@ def main(argv=None) -> int:
     if args.print_runtime_image:
         print(runtime_image)
     return 0
+
+
+def main(argv=None) -> int:
+    """Fail closed without logging private references, paths or exception text."""
+    try:
+        return _main(argv)
+    except _ImageStageError as exc:
+        print(f"::error::Runtime image selection failed ({exc}).", file=sys.stderr)
+        return 2
+    except Exception:
+        print("::error::Runtime image selection failed.", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

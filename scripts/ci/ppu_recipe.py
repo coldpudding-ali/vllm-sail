@@ -74,6 +74,7 @@ POLICY_TIERS = frozenset(
 SUPPORTED_HARDWARE = frozenset({"zhenwu_m890", "zhenwu_810e"})
 SINGLE_NODE_MAX_DEVICES_BY_HARDWARE: dict[str, int] = {
     "zhenwu_m890": 8,
+    "zhenwu_810e": 16,
 }
 _M890_PRECISION_RE = re.compile(
     r"^(?:(?:mx)?fp4(?:_fp8)?|fp8(?:_[a-z0-9]+)?|w4a4_mxfp4|w8a8_fp8)$"
@@ -449,7 +450,7 @@ _SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "credential",
         re.compile(
-            r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9_]{8,}|github_pat_|AKIA[0-9A-Z]{8,}|QODER_PAT\b"
+            r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{8,}|github_pat_|AKIA[0-9A-Z]{8,}|QODER_PAT\b"
         ),
     ),
     (
@@ -4952,7 +4953,6 @@ def validate_policy_structure(
             "measurement",
             "accuracy_gate",
             "eval_defaults",
-            "replaces_legacy_cases",
             "stages",
             "tiers",
         },
@@ -5027,21 +5027,6 @@ def validate_policy_structure(
             allowed=POLICY_TIERS,
             context=f"{context}.tiers",
         )
-    if "replaces_legacy_cases" in policy:
-        cases = policy["replaces_legacy_cases"]
-        if (
-            not isinstance(cases, list)
-            or not cases
-            or any(not isinstance(case, str) or not case.strip() for case in cases)
-            or len(set(cases)) != len(cases)
-        ):
-            raise ValidationError(
-                f"{context}.replaces_legacy_cases must be a nonempty list of unique case IDs"
-            )
-        if "model_sanity" not in tiers:
-            raise ValidationError(
-                f"{context}.replaces_legacy_cases requires tiers.model_sanity"
-            )
     if tiers:
         if "light_perf" in tiers:
             light_perf_context = f"{context}.tiers.light_perf"
@@ -5777,20 +5762,6 @@ def _format_model_sanity_stages(policy_doc: dict[str, Any]) -> str:
     return ", ".join(items) if items else _md_code("none")
 
 
-def _legacy_serve_flags(server_cmd: list[str]) -> list[str]:
-    if not server_cmd:
-        return []
-    first_flag = next(
-        (idx for idx, tok in enumerate(server_cmd) if str(tok).startswith("--")),
-        len(server_cmd),
-    )
-    entries = _parse_flag_entries([str(tok) for tok in server_cmd[first_flag:]])
-    filtered = _remove_flag_entries(
-        entries, ["--served-model-name", "--host", "--port"]
-    )
-    return _render_entries(filtered)
-
-
 def _render_md_table(headers: list[str], rows: list[list[str]]) -> list[str]:
     lines = [
         "| " + " | ".join(_md_cell(h) for h in headers) + " |",
@@ -5844,8 +5815,8 @@ def model_sanity_has_accuracy_golden(
     if repo_root not in sys.path:
         sys.path.insert(0, repo_root)
     accuracy = importlib.import_module("tests.e2e.models._accuracy_gate")
-    # The model_sanity selector and runner currently target M890.
-    golden = accuracy.golden_filename(resolved["golden_model_key"], "890p")
+    chip = {"zhenwu_m890": "890p", "zhenwu_810e": "810e"}[resolved["hardware"]]
+    golden = accuracy.golden_filename(resolved["golden_model_key"], chip)
     return (REPO_ROOT / "tests" / "e2e" / "models" / "_golden" / golden).is_file()
 
 
@@ -5934,9 +5905,10 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
     ).as_posix()
 
     gate_tiers_by_key: dict[tuple[str, str, str, str | None], set[str]] = {}
+    hard_gated_810e_policies: set[str] = set()
 
     fast_rows: list[list[str]] = []
-    for entry, _replaces, resolved in select._recipe_entries("", "fast_sanity"):
+    for entry, resolved in select._recipe_entries("", "fast_sanity", hardware=None):
         pol_doc = _load_yaml(REPO_ROOT / entry["policy_path"])
         gate_key = (
             entry["recipe_path"],
@@ -5950,6 +5922,8 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
             else "PR on-change"
         )
         gate_tiers_by_key.setdefault(gate_key, set()).update(("fast_sanity", pr_mode))
+        if pr_mode == "PR core" and resolved["hardware"] == "zhenwu_810e":
+            hard_gated_810e_policies.add(entry["key"])
         fast_rows.append(
             [
                 _md_link(entry["key"], entry["policy_path"], base_dir=doc_dir),
@@ -5967,7 +5941,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         )
 
     nightly_rows: list[list[str]] = []
-    for entry, replaces, resolved in select._recipe_entries("", "model_sanity"):
+    for entry, resolved in select._recipe_entries("", "model_sanity", hardware=None):
         pol_doc = _load_yaml(REPO_ROOT / entry["policy_path"])
         gate_key = (
             entry["recipe_path"],
@@ -5979,11 +5953,8 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         gates.add("model_sanity")
         if model_sanity_has_accuracy_golden(pol_doc, resolved):
             gates.add("nightly_golden")
-        replaces_text = (
-            ", ".join(_md_code(case_id) for case_id in replaces)
-            if replaces
-            else _md_code("none")
-        )
+            if resolved["hardware"] == "zhenwu_810e":
+                hard_gated_810e_policies.add(entry["key"])
         nightly_rows.append(
             [
                 _md_link(entry["key"], entry["policy_path"], base_dir=doc_dir),
@@ -5996,7 +5967,6 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                 _format_preset(resolved),
                 _format_features(resolved),
                 _format_model_sanity_stages(pol_doc),
-                replaces_text,
                 _format_flags_and_env(resolved["flags"], resolved["server_env"]),
             ]
         )
@@ -6043,36 +6013,13 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                     ]
                 )
 
-    catalog = json.loads(select.CATALOG.read_text(encoding="utf-8"))
-    acc_entries = select.build_accuracy_matrix(catalog, "")["include"]
-    remaining_ids = set(select.scheduled_legacy_accuracy_cases(acc_entries))
-    legacy_rows: list[list[str]] = []
-    for item in sorted(
-        (e for e in acc_entries if e["case_id"] in remaining_ids),
-        key=lambda e: e["case_id"],
-    ):
-        legacy_flags = _legacy_serve_flags(item.get("server_cmd") or [])
-        legacy_env = item.get("server_env") or {}
-        if legacy_flags or legacy_env:
-            serve_config = _format_flags_and_env(legacy_flags, legacy_env)
-        else:
-            serve_config = "built-in evaluator defaults"
-        legacy_rows.append(
-            [
-                _md_code(item["case_id"]),
-                f"{_md_code(item['board'])} / {item['ppu_count']}",
-                _md_code(item["model_id"]),
-                serve_config,
-            ]
-        )
-
     lines = [
         "<!-- Generated by `python3 scripts/ci/ppu_recipe.py render-matrix --output tests/ppu/README.md`. Do not edit manually. -->",
         "",
         "# PPU Recipe CI Matrix",
         "",
         "This document uses the GitHub Actions selector with `tests/ppu/recipes/`,",
-        "`tests/ppu/policy/models/`, `tests/e2e/models/_golden/`, and `scripts/ci/ppu_e2e_models.json`.",
+        "`tests/ppu/policy/models/`, and `tests/e2e/models/_golden/`.",
         f"For recipe/preset authoring rules, hardware-precision bindings, and CI gate admission criteria, see [AUTHORING.md]({authoring_rel}).",
         "",
         "## CI Coverage Summary",
@@ -6084,9 +6031,18 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         "- **Hard-gated** counts each combination once if it has PR core or a Nightly with a committed accuracy golden. An on-change combination contributes when it also has one of those gates.",
         "- **Static only** counts combinations with catalog validation only.",
         "",
-        "These counts describe configured Recipe CI. Legacy accuracy cases appear below.",
+        "These counts describe configured Recipe CI.",
         "",
         *_render_ci_coverage_summary(catalog_gates),
+        *(
+            [
+                "",
+                f"Zhenwu 810E has **{len(hard_gated_810e_policies)} hard-gated policies** "
+                "when counting each policy once, even if its PR and Nightly presets differ.",
+            ]
+            if hard_gated_810e_policies
+            else []
+        ),
         "",
         "## Configuration Resolution Rules",
         "",
@@ -6132,7 +6088,6 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                     "Preset",
                     "Features",
                     "Stages",
-                    "Replaces legacy",
                     "Effective serve flags",
                 ],
                 nightly_rows,
@@ -6169,28 +6124,6 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         )
     else:
         lines.append("_None._")
-
-    lines.extend(
-        [
-            "",
-            "## Nightly CI — Remaining Legacy Accuracy Cases",
-            "",
-            "These entries in `scripts/ci/ppu_e2e_models.json` still run in scheduled Nightly",
-            "until replaced by a model policy's `replaces_legacy_cases` declaration.",
-            "",
-        ]
-    )
-    if legacy_rows:
-        lines.extend(
-            _render_md_table(
-                ["Case ID", "Board / Cards", "Model ID", "Serve config"],
-                legacy_rows,
-            )
-        )
-    else:
-        lines.append(
-            "_None — all scheduled Nightly accuracy cases have migrated to recipes._"
-        )
 
     rendered = "\n".join(lines) + "\n"
     redact_and_verify_public_payload(rendered, allow_loopback=True)
@@ -6588,7 +6521,7 @@ def render_resolved_diff_markdown(
                 "",
                 "- [ ] **Preserved capabilities & intentional command diff**: Required serving capabilities (topology/parallelism, quantization/KV dtype, tool-call & reasoning parsers, speculative decoding) are preserved, and every `base -> head` change above is intentional.",
                 "- [ ] **Behavioral assertion beyond HTTP 200**: Verified non-empty generation (`content` or `reasoning_content`), complete SSE `[DONE]` framing, and/or bounded GSM8K accuracy.",
-                "- [ ] **Legacy deduplication & verification links**: Updated `replaces_legacy_cases`, ran `ppu_recipe.py validate --all` + `render-matrix --check`, and linked verification evidence.",
+                "- [ ] **Recipe gates & verification links**: Ran `ppu_recipe.py validate --all` + `render-matrix --check`, preserved the Recipe accuracy golden and sampling contract, and linked verification evidence.",
             ]
         )
 

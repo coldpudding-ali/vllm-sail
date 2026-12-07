@@ -479,7 +479,6 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
         "_ppu-upstream-reuse.yaml",
     }
     bare_metal_leaf_workflows = {
-        "_ppu-accuracy-tests.yaml",
         "_ppu-kernel-perf.yaml",
     }
     k8s_leaf_scripts = set()
@@ -495,6 +494,24 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
             if step.get("name") == "Set the CI runtime image"
         )
         if name in trusted_checkout_workflows:
+            if name == "_ppu-recipe-model-sanity.yaml":
+                assert set_image["id"] == "runtime-image"
+                assert (
+                    'python3 -I "$TRUSTED_DIR/scripts/ci/ppu_ci_images.py" --recipe-image'
+                    in set_image["run"]
+                )
+                assert (
+                    set_image["env"]["TRUSTED_DIR"]
+                    == "${{ steps.runtime.outputs.trusted }}"
+                )
+                assert any(
+                    s.get("with", {}).get("ref") == "${{ github.sha }}"
+                    and s["with"].get("path")
+                    == "${{ steps.runtime.outputs.trusted_rel }}"
+                    and s["with"].get("persist-credentials") is False
+                    for s in job_with_image["steps"]
+                )
+                continue
             assert set_image["if"] == "github.event_name != 'pull_request'"
             trusted_checkout = next(
                 step
@@ -546,7 +563,16 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
     )
     assert "secrets" not in build_job
     for job in ("pin-unit-tests", "model-tests", "recipe-sanity"):
-        assert "image" not in pipeline["jobs"][job]["with"]
+        assert not {"image", "runtime_image"} & pipeline["jobs"][job]["with"].keys()
+    fast_inputs = yaml.safe_load(
+        (WORKFLOW.parent / "_ppu-recipe-fast-sanity.yaml").read_text()
+    )[True]["workflow_call"]["inputs"]
+    assert fast_inputs["hardware"] == {
+        "description": "Hardware target for the recipe matrix",
+        "type": "string",
+        "default": "zhenwu_m890",
+    }
+    assert not {"tier", "runtime_image", "skip_wheel_build"} & fast_inputs.keys()
     for name in (
         "_ppu-pin-ut.yaml",
         "_ppu-model-tests.yaml",
@@ -821,18 +847,20 @@ def test_cpu_and_pin_ut_use_complementary_full_directory_selections():
     unit_tests = yaml.safe_load((WORKFLOW.parent / "ut.yaml").read_text())
     assert set(unit_tests["jobs"]) == {"cpu-unit-tests"}
     cpu = unit_tests["jobs"]["cpu-unit-tests"]
-    command = next(
+    commands = [
         shlex.split(step["run"])
         for step in cpu["steps"]
         if "pytest" in step.get("run", "")
-    )
-    assert command[:7] == ["python", "-m", "pytest", "tests/ut", "-q", "-rs", "-m"]
-    assert command[7] == (
-        "not upstream_source and not requires_runtime and not ppu "
-        "and not cap80 and not cap89"
-    )
+    ]
+    assert len(commands) == 2
     narrowing = {"-m", "-k", "--deselect", "--ignore", "--ignore-glob"}
-    assert not [arg for arg in command[8:] if arg.split("=")[0] in narrowing]
+    for command in commands:
+        assert command[:7] == ["python", "-m", "pytest", "tests/ut", "-q", "-rs", "-m"]
+        assert command[7] == (
+            "not upstream_source and not requires_runtime and not ppu "
+            "and not cap80 and not cap89"
+        )
+        assert not [arg for arg in command[8:] if arg.split("=")[0] in narrowing]
     pin = (ROOT / "scripts/ci/ppu_pin_ut.sh").read_text()
     assert '-m "upstream_source or requires_runtime or ppu or cap80 or cap89"' in pin
     assert "--require-upstream-source" in pin

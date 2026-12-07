@@ -1,0 +1,23 @@
+schema_version: ppu-test-policy/v1
+model_id: deepseek-ai/DeepSeek-V4.1-Flash
+recipe: tests/ppu/recipes/deepseek-ai/DeepSeek-V4.1-Flash.yaml
+hardware: zhenwu_810e
+variant: w8a8_int8
+accuracy_gate:
+  method: golden_band
+  golden_band_abs: 0.02
+  golden_source: framework_repo
+  save_per_question: true
+tiers:
+  fast_sanity:
+    preset: decode_nographs
+    dummy_weights: true
+    layer_override: auto
+    fallback_full_layers: true
+    cache: enabled
+    probe:
+      prompt: "Compute 6 * 7 and reply with the integer only."
+      max_tokens: 16
+      temperature: 0.0
+  # 810E Nightly model_sanity is deferred while EngineCore startup and GSM8K
+  # instability are investigated separately.

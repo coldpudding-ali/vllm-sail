@@ -1054,10 +1054,9 @@ def test_nightly_joins_reusable_jobs_and_public_recipe_summaries(tmp_path, monke
         "GITHUB_RUN_ID": "123",
         "NOTIFY_SELECT_RESULT": "success",
         "NOTIFY_BUILD_RESULT": "success",
-        "NOTIFY_LEGACY_RESULT": "skipped",
         "NOTIFY_RECIPE_RESULT": "failure",
-        "NOTIFY_LEGACY_MATRIX": "",
-        "NOTIFY_RECIPE_MATRIX": '{"include":[{"key":"atlas"},{"key":"borealis"}]}',
+        "NOTIFY_RECIPE_MATRIX": '{"include":[{"key":"atlas"}]}',
+        "NOTIFY_RECIPE_810E_MATRIX": '{"include":[{"key":"borealis"}]}',
     }.items():
         monkeypatch.setenv(key, value)
 
@@ -1081,7 +1080,9 @@ def test_nightly_joins_reusable_jobs_and_public_recipe_summaries(tmp_path, monke
     prefix = "Recipe model sanity & micro-E2E / Model sanity & micro-E2E "
     jobs = {
         prefix + "atlas": notify.JobExecution("success", 1, 101, 1800),
-        prefix + "borealis": notify.JobExecution("failure", 2, 202, 30),
+        "Recipe model sanity & micro-E2E (810E) / Model sanity & micro-E2E borealis": (
+            notify.JobExecution("failure", 2, 202, 30)
+        ),
     }
     with patch.object(nightly, "run_jobs", return_value=(jobs, 60)):
         report = nightly.collect(tmp_path)
@@ -1118,39 +1119,6 @@ def test_nightly_joins_reusable_jobs_and_public_recipe_summaries(tmp_path, monke
         "runtime_setup",
         "runtime_setup",
     ]
-
-
-def test_nightly_legacy_matrix_uses_only_public_artifact(tmp_path, monkeypatch):
-    import ppu_notify_nightly as nightly
-
-    for key, value in {
-        "GITHUB_REPOSITORY": "example/framework",
-        "GITHUB_RUN_ID": "123",
-        "NOTIFY_SELECT_RESULT": "success",
-        "NOTIFY_BUILD_RESULT": "success",
-        "NOTIFY_LEGACY_RESULT": "failure",
-        "NOTIFY_RECIPE_RESULT": "skipped",
-        "NOTIFY_LEGACY_MATRIX": '{"include":[{"model":"atlas"}]}',
-        "NOTIFY_RECIPE_MATRIX": "",
-    }.items():
-        monkeypatch.setenv(key, value)
-    artifact = tmp_path / "ppu-nightly-legacy-atlas-123-2"
-    artifact.mkdir()
-    (artifact / "summary.json").write_text(
-        json.dumps(
-            {
-                "status": "fail",
-                "failure_reason": "server_startup_failed",
-                "gsm8k": {"gate": "not_available"},
-            }
-        )
-    )
-    jobs = {
-        "Accuracy atlas / Accuracy atlas": notify.JobExecution("failure", 2, 456, 30)
-    }
-    with patch.object(nightly, "run_jobs", return_value=(jobs, 45)):
-        report = nightly.collect(tmp_path)
-    assert report["results"][0]["phase"] == "startup"
 
 
 if __name__ == "__main__":

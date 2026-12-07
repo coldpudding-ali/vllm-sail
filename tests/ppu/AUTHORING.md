@@ -15,6 +15,9 @@ CI matrix and full serving preset catalog, see [README.md](README.md).
 
 Every serving parameter belongs in exactly one place: the model's recipe YAML.
 Every CI execution and dataset switch belongs in `tests/ppu/policy/`.
+Accuracy CI selects Recipe policies with `recipe:<slug1,slug2>` or `recipe:all`;
+a blank selection means `recipe:all`. Policies do not declare legacy case replacements.
+Recipe accuracy gates continue to use the shared goldens in `tests/e2e/models/_golden/`.
 Repository-wide validation rejects any `schema_version: ppu-serving/v1` file
 created outside `tests/ppu/recipes/**/*.yaml`.
 
@@ -116,26 +119,27 @@ CI runners. Promotion follows three tiers:
    Every compatible `variant x preset` must pass `ppu_recipe.py validate --all`,
    pass real `vllm serve` argparse checks in PPU pin-UT, and appear automatically in
    `tests/ppu/README.md` under `## Registered Serving Presets (Benchmark & Disagg Catalog)`.
-2. **Tier 2 — PR `fast_sanity` (Selective single-node Zhenwu M890 execution)**
+2. **Tier 2 — PR `fast_sanity` (Selective single-node execution)**
    Create or update a `tests/ppu/policy/models/<slug>.yaml` `fast_sanity` entry only
    when **both** conditions hold:
-   - Hardware is `zhenwu_m890`, `topology.kind == "single_node"` (`nodes == 1`),
+   - Hardware is `zhenwu_m890` or `zhenwu_810e`, `topology.kind == "single_node"` (`nodes == 1`),
      `frontend_mode == "http"` (at least one TCP OpenAI HTTP API server), and the
-     target `hf_model_id` snapshot is confirmed present in the runner offline HF
-     cache; and
+     target checkpoint is available in the runner offline HF cache or through
+     a matching 810E CI checkpoint mapping; and
    - The preset covers a distinct operator, parallelism, or feature execution path
      (for example, TP4 without MTP `prefill` vs TP8 with MTP `decode`, or single-node
      DP+EP).
    The single-node CI selector (`scripts/ci/ppu_e2e_select.py`) automatically skips
-   `nodes > 1`, `pd_disagg`, oversized policies exceeding the single-node 8-card
-   Zhenwu M890 runner limit, and unattached / non-M890 (`zhenwu_810e`) entries. Keep
-   `zhenwu_810e` variants catalog-only until 810E storage and runners are ready, and
-   keep `multi_node_ep` / `pd_disagg` static-only until multi-node K8s CI is onboarded.
+   `nodes > 1`, `pd_disagg`, and policies exceeding the single-node limits of 8
+   devices on Zhenwu M890 or 16 on Zhenwu 810E. Keep variants catalog-only until
+   the matching checkpoint is available to CI.
 3. **Tier 3 — Nightly `model_sanity` (One GSM8K gate per ready mainline precision)**
    Maintain one full-dataset GSM8K + micro-E2E `model_sanity` policy per ready
    mainline checkpoint (quantized or `bf16`, with a reviewed golden under
-   `tests/e2e/models/_golden/`). Do **not** duplicate Nightly GSM8K runs for
-   serving-parameter tuning presets.
+   `tests/e2e/models/_golden/`). An 810E trial without a reviewed golden can
+   produce a candidate from a successful full-dataset evaluation, but the
+   accuracy gate stays failing until a human reviews and promotes it. Do **not**
+   duplicate Nightly GSM8K runs for serving-parameter tuning presets.
 
 ## 6. Reference Exemplar & Local Verification
 
@@ -161,7 +165,7 @@ python3 scripts/ci/ppu_recipe.py render-matrix --check
 python3 scripts/ci/ppu_recipe.py diff --base-ref origin/main
 
 # 5. Run CPU unit tests covering recipes, selector, and workflows
-python3 -m pytest tests/ut/test_ppu_recipe.py tests/ut/test_e2e_ppu_pipeline.py -q
+python3 -m pytest tests/ut/test_ppu_recipe.py tests/ut/test_ppu_recipe_light_perf.py tests/ut/test_e2e_ppu_pipeline.py -q
 ```
 
 Before requesting review, complete the 3-item **Model Recipe Sign-off** checklist

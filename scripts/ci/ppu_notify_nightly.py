@@ -54,17 +54,18 @@ def runtime_failure_phase(reason):
     return "unknown"
 
 
-def evidence(root, model, prefix, run_id, attempt):
-    report = json_file(root / f"{prefix}-{model}-{run_id}-{attempt}" / "summary.json")
-    if prefix == "ppu-recipe-model_sanity" and report.get("model_key") != model:
+def evidence(root, model, run_id, attempt):
+    report = json_file(
+        root / f"ppu-recipe-model_sanity-{model}-{run_id}-{attempt}" / "summary.json"
+    )
+    if report.get("model_key") != model:
         raise ValueError("Recipe model mismatch")
     status, reason = report["status"], report["failure_reason"]
     gsm8k = report["gsm8k"]
     if not isinstance(gsm8k, dict):
         raise ValueError("Invalid public GSM8K summary")
     if status == "pass" and (
-        gsm8k.get("gate") != "pass"
-        or (prefix == "ppu-recipe-model_sanity" and report.get("micro_e2e") != "pass")
+        gsm8k.get("gate") != "pass" or report.get("micro_e2e") != "pass"
     ):
         raise ValueError("Missing passing gate evidence")
 
@@ -114,20 +115,25 @@ def light_perf_evidence(root, run_id, attempt):
 
 def collect(root):
     _, _, _, run_id = public_context()
-    legacy = keys("NOTIFY_LEGACY_MATRIX", "model")
     recipe = keys("NOTIFY_RECIPE_MATRIX", "key")
-    legacy_jobs = {f"Accuracy {key} / Accuracy {key}": key for key in legacy}
+    recipe_810e = keys("NOTIFY_RECIPE_810E_MATRIX", "key")
     recipe_jobs = {
         f"Recipe model sanity & micro-E2E / Model sanity & micro-E2E {key}": key
         for key in recipe
     }
+    recipe_jobs.update(
+        {
+            f"Recipe model sanity & micro-E2E (810E) / Model sanity & micro-E2E {key}": key
+            for key in recipe_810e
+        }
+    )
     light_perf = os.environ.get("NOTIFY_LIGHT_PERF_SELECTED") == "true"
     light_perf_job = (
         "Lightweight Performance Regression / Light perf deepseek-v4.1-flash"
     )
     light_perf_key = "deepseek-v4.1-flash-light-perf"
-    selected_keys = legacy + recipe + ([light_perf_key] if light_perf else [])
-    expected_jobs = set(legacy_jobs) | set(recipe_jobs)
+    selected_keys = recipe + recipe_810e + ([light_perf_key] if light_perf else [])
+    expected_jobs = set(recipe_jobs)
     if light_perf:
         expected_jobs.add(light_perf_job)
     jobs, elapsed = run_jobs(expected_jobs)
@@ -145,18 +151,10 @@ def collect(root):
         ]
     else:
         results = []
-        for selected, prefix in (
-            (legacy_jobs, "ppu-nightly-legacy"),
-            (recipe_jobs, "ppu-recipe-model_sanity"),
-        ):
-            for name, key in selected.items():
-                results.append(
-                    model_result(
-                        key,
-                        jobs.get(name),
-                        partial(evidence, root, key, prefix, run_id),
-                    )
-                )
+        for name, key in recipe_jobs.items():
+            results.append(
+                model_result(key, jobs.get(name), partial(evidence, root, key, run_id))
+            )
         if light_perf:
             results.append(
                 model_result(
@@ -168,8 +166,7 @@ def collect(root):
         if not results:
             results.append(failure("model-matrix", "selection"))
         if all(row["status"] == "pass" for row in results) and (
-            os.environ["NOTIFY_LEGACY_RESULT"] == "failure"
-            or os.environ["NOTIFY_RECIPE_RESULT"] == "failure"
+            os.environ["NOTIFY_RECIPE_RESULT"] == "failure"
         ):
             results.append(failure("model-matrix", "matrix"))
     return {"elapsed_s": elapsed, "results": results}

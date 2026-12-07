@@ -21,6 +21,10 @@ on:
         description: Comma-separated recipe policy slugs (blank = all)
         type: string
         default: ""
+      hardware:
+        description: Hardware target for the recipe matrix
+        type: string
+        default: zhenwu_m890
       recipe_matrix:
         description: Pre-resolved recipe matrix JSON from runtime preflight (blank resolves in prepare)
         type: string
@@ -40,7 +44,7 @@ permissions:
 cache-mode: none
 
 concurrency:
-  group: recipe-fast-sanity-${{ github.ref }}-${{ inputs.pr_mode && github.run_id || inputs.build_run_id }}-${{ inputs.models }}
+  group: recipe-fast-sanity-${{ github.ref }}-${{ inputs.pr_mode && github.run_id || inputs.build_run_id }}-${{ inputs.models }}-${{ inputs.hardware }}
   cancel-in-progress: false
 
 jobs:
@@ -78,10 +82,12 @@ jobs:
         id: select
         env:
           MODELS: ${{ inputs.models }}
+          HARDWARE: ${{ inputs.hardware }}
           TIER: fast_sanity
           PR_MODE: ${{ inputs.pr_mode }}
           BUILD_RUN_ID: ${{ inputs.build_run_id }}
         run: |
+          case "${HARDWARE:-zhenwu_m890}" in zhenwu_m890|zhenwu_810e) ;; *) exit 2 ;; esac
           if [[ "$PR_MODE" == true ]]; then
             test "$TIER" = fast_sanity
           else
@@ -95,7 +101,7 @@ jobs:
                grep -Fq -- '--pr-default' scripts/ci/ppu_e2e_select.py; then
             extra_args+=(--pr-default)
           fi
-          python3 scripts/ci/ppu_e2e_select.py --recipes "${MODELS}" "${TIER}" ${extra_args[@]+"${extra_args[@]}"} >> "$GITHUB_OUTPUT"
+          python3 scripts/ci/ppu_e2e_select.py --recipes "${MODELS}" "${TIER}" --hardware "${HARDWARE:-zhenwu_m890}" ${extra_args[@]+"${extra_args[@]}"} >> "$GITHUB_OUTPUT"
           printf 'ready_epoch=%s\n' "$(date +%s)" >> "$GITHUB_OUTPUT"
 
   sanity:
@@ -113,7 +119,7 @@ jobs:
       image: ghcr.io/actions/actions-runner:latest
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: ${{ inputs.hardware == 'zhenwu_810e' && 4 || (inputs.pr_mode && 4 || 6) }}
       matrix:
         model: ${{ fromJson(inputs.recipe_matrix || needs.prepare.outputs.matrix || '{"include":[]}').include }}
     defaults:
@@ -349,12 +355,13 @@ jobs:
           RECIPE_PATH: ${{ matrix.model.recipe_path }}
           POLICY_PATH: ${{ matrix.model.policy_path }}
           TIER: fast_sanity
+          PPU_CI_RECIPE_HARDWARE: ${{ inputs.hardware }}
           PPU_CI_QUEUE_S: ${{ steps.runtime.outputs.queue_s }}
         with:
           namespace: ppu-sched
           nnodes: 0
           nproc_per_node: ${{ matrix.model.ppu_count }}
-          node_selector: board-type=ZW-M890P
+          node_selector: board-type=${{ inputs.hardware == 'zhenwu_810e' && 'OAM-810E' || 'ZW-M890P' }}
           image: ${{ steps.runtime-image.outputs.image }}
           timeout_minutes: 60
           execution_timeout_minutes: 45
@@ -735,6 +742,8 @@ jobs:
           PPU_CI_ARTIFACT_DIR: ${{ steps.runtime.outputs.artifacts }}
           TIER: fast_sanity
           MODEL_KEY: ${{ matrix.model.key }}
+          LOG_DIR: ${{ steps.runtime.outputs.log_dir }}
+          JOB_NAME: ${{ steps.recipe.outputs.job_name }}
           RECIPE_OUTCOME: ${{ steps.recipe.outcome }}
         run: |
           umask 077

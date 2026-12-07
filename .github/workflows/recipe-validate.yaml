@@ -10,7 +10,6 @@ on:
       - "**/*.yml"
       - "tests/ppu/**"
       - "tests/e2e/models/**"
-      - "scripts/ci/ppu_e2e_models.json"
       - "scripts/ci/ppu_recipe.py"
       - "tests/ut/test_ppu_recipe.py"
 
@@ -52,14 +51,14 @@ jobs:
             --include-signoff-hint >> "$GITHUB_STEP_SUMMARY"
 
           changed_model_paths="$(git diff --name-only "${BASE_SHA}...HEAD" -- \
-            tests/ppu/recipes tests/ppu/policy tests/e2e/models scripts/ci/ppu_e2e_models.json)"
+            tests/ppu/recipes tests/ppu/policy tests/e2e/models)"
           if [ -n "$changed_model_paths" ]; then
             echo "::notice title=Model Recipe Sign-off Checklist::Model recipe/policy/E2E paths changed. Complete the 3-item Model Recipe Sign-off checklist in .github/pull_request_template.md (see tests/ppu/AUTHORING.md)."
             if ! grep -qE '^tests/ppu/(recipes|policy)/' <<< "$changed_model_paths"; then
               {
                 echo "### Model Recipe Sign-off Reminder"
                 echo ""
-                echo "Legacy model paths changed without \`tests/ppu/\` updates. Complete the 3-item Model Recipe Sign-off checklist in \`.github/pull_request_template.md\` and see \`tests/ppu/AUTHORING.md\`."
+                echo "Model E2E paths changed without \`tests/ppu/\` updates. Complete the 3-item Model Recipe Sign-off checklist in \`.github/pull_request_template.md\` and see \`tests/ppu/AUTHORING.md\`."
               } >> "$GITHUB_STEP_SUMMARY"
             fi
           fi

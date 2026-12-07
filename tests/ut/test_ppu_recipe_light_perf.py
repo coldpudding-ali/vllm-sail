@@ -502,7 +502,7 @@ def test_light_perf_timeout_or_cancellation_stops_launcher(
         ("", True, False, False, False),
         ("", True, True, False, True),
         ("recipe:deepseek-v4.1-flash", False, False, False, False),
-        ("deepseek-v4-int8", False, False, False, False),
+        ("recipe:all", False, False, False, False),
         ("", False, False, True, False),
     ],
 )
@@ -530,20 +530,56 @@ def test_nightly_selection(
     values = dict(line.split("=", 1) for line in output.read_text().splitlines())
     assert (values.get("run_light_perf") == "true") is light_perf
     if models.startswith("light_perf:"):
-        assert not values.get("matrix") and not values.get("run_recipe")
+        assert not values.get("matrix") and values.get("run_recipe") != "true"
+        assert values.get("run_recipe_810e") != "true"
         assert values["full_run"] == "false"
     elif models.startswith("recipe:"):
-        assert not values["matrix"]
-        assert values["recipe_models"] == "deepseek-v4.1-flash"
-        assert (
-            json.loads(values["recipe_matrix"])["include"][0]["key"]
-            == "deepseek-v4.1-flash"
-        )
-    elif models:
-        assert json.loads(values["matrix"]) == {"include": [{"model": models}]}
-        assert not values.get("recipe_matrix")
+        assert "matrix" not in values
+        if models == "recipe:all":
+            assert values["recipe_models"] == ""
+            assert values["full_run"] == "true"
+            assert json.loads(values["recipe_matrix"])["include"]
+        else:
+            assert values["recipe_models"] == "deepseek-v4.1-flash"
+            assert (
+                json.loads(values["recipe_matrix"])["include"][0]["key"]
+                == "deepseek-v4.1-flash"
+            )
     else:
+        assert "matrix" not in values
+        assert values["recipe_models"] == ""
+        assert values["run_recipe"] == "true"
+        assert values["full_run"] == "true"
         assert json.loads(values["recipe_matrix"])["include"]
+
+
+def test_nightly_rejects_unprefixed_model_key(tmp_path):
+    flow = yaml.safe_load(
+        (ROOT / ".github/workflows/ppu-accuracy-nightly.yaml").read_text()
+    )
+    step = next(s for s in flow["jobs"]["select"]["steps"] if s.get("id") == "select")
+    script = step["run"].split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+    output = tmp_path / "output"
+    selection = subprocess.run(
+        [sys.executable, "-B", "-c", script],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "TARGET_SHA": "b" * 40,
+            "GITHUB_OUTPUT": str(output),
+            "MODELS": "deepseek-v4-int8",
+            "SKIP_WHEEL_BUILD": "false",
+            "RECIPE_PUBLIC_ENABLED": "true",
+            "SCHEDULED_RECIPE_ENABLED": "false",
+            "SCHEDULED_LIGHT_PERF_ENABLED": "false",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert selection.returncode != 0
+    assert "recipe:" in selection.stderr
+    assert "unprefixed model keys" in selection.stderr
+    assert not output.exists()
 
 
 @pytest.mark.parametrize("scheduled", [False, True])
@@ -552,7 +588,6 @@ def test_nightly_rejects_light_perf_when_target_has_no_policy_tier(tmp_path, sch
     policy = yaml.safe_load(POLICY.read_text())
     # Simulate an earlier checkout that contains the serving recipe and its fast tier.
     policy["tiers"] = {"fast_sanity": policy["tiers"]["fast_sanity"]}
-    policy.pop("replaces_legacy_cases", None)
     for path in (
         CI_DIR / "ppu_recipe.py",
         CI_DIR / "ppu_e2e_select.py",

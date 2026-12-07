@@ -48,10 +48,33 @@ variants:
     precision: fp8
     extra_args: []
     extra_env: {}
+  w8a8_int8:
+    precision: w8a8_int8
+    hardware: zhenwu_810e
+    topology:
+      kind: single_node
+      nodes: 1
+      devices_per_node: 16
+    assets:
+      model: step-5-preview-w8a8-int8
+      tokenizer: step-5-preview-w8a8-int8
+    hf_model_id: T-HEAD/Step-5-Preview-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken
+    golden_model_key: step-5-preview-w8a8-int8
+    served_name: step-5-preview-w8a8-int8
+    extra_args:
+      - --tensor-parallel-size
+      - "16"
+    extra_env: {}
 hardware_overrides:
   zhenwu_m890:
     extra_args: []
     extra_env: {}
+presets:
+  prefill:
+    hardware: zhenwu_810e
+    variants:
+      - w8a8_int8
+    args: []
 notes: >-
   Default serving configuration aligns with the single-node 8-card Zhenwu M890
   FP8 baseline (TP8, 16K context window, and Step-5 tool-call/reasoning

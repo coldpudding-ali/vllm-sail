@@ -31,18 +31,41 @@ model:
     - "3600"
     - --cpu-distributed-timeout-seconds
     - "3600"
-  base_env:
-    DG_USE_MOE_DYNAMIC_TILE: "1"
-    HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+  base_env: {}
 variants:
   default:
     precision: mxfp4
     extra_args: []
+    extra_env:
+      DG_USE_MOE_DYNAMIC_TILE: "1"
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+  w4a8_int8:
+    precision: w4a8_int8
+    hardware: zhenwu_810e
+    topology:
+      kind: single_node
+      nodes: 1
+      devices_per_node: 16
+    assets:
+      model: kimi-k2.6-w4a8-int8
+      tokenizer: kimi-k2.6-w4a8-int8
+    hf_model_id: T-HEAD/Kimi-K2.6-MoE-Quant-W-INT4-PerChannel-A-INT8-PerToken
+    golden_model_key: kimi-k2.6-w4a8-int8
+    served_name: kimi-k2.6-w4a8-int8
+    extra_args:
+      - --tensor-parallel-size
+      - "16"
     extra_env: {}
 hardware_overrides:
   zhenwu_m890:
     extra_args: []
     extra_env: {}
+presets:
+  prefill:
+    hardware: zhenwu_810e
+    variants:
+      - w4a8_int8
+    args: []
 notes: >-
   Serving parameters follow the checked-in kimi-k2.6-mxfp4-tp8 catalog entry
   (TP8 on 8 Zhenwu M890 cards). The DG_USE_MOE_DYNAMIC_TILE and

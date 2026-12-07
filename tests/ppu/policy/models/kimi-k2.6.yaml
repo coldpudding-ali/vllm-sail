@@ -2,7 +2,6 @@ schema_version: ppu-test-policy/v1
 model_id: moonshotai/Kimi-K2.6
 recipe: tests/ppu/recipes/moonshotai/Kimi-K2.6.yaml
 hardware: zhenwu_m890
-replaces_legacy_cases: [kimi-k2.6-mxfp4-tp8]
 accuracy_gate:
   method: golden_band
   golden_band_abs: 0.02

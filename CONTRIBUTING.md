@@ -93,7 +93,7 @@ Post one of these exact commands as a new PR comment:
 
 | Command | Behavior |
 | --- | --- |
-| `/ci run` | Run the bare CPU UT matrix, build wheels, and run the remaining runtime/source UT and Recipe Fast Sanity for the current head. |
+| `/ci run` | Test the current PR head using the CI lanes selected from the PR diff. |
 | `/ci run --allow-stale` | Run even when the PR is behind its base branch; no automatic merge is performed. |
 | `/ci retry` | Retry failed jobs in the latest run for the current head, falling back to a full rerun if GitHub rejects the partial rerun. |
 | `/ci cancel` | Request cancellation of active PPU CI runs for this PR, including older heads. |
@@ -120,6 +120,16 @@ Source-marked, runtime-dependent and device-marked UT run only in pin-UT with
 the exact upstream source prepared. The two selections do not overlap and
 jointly cover the UT directory. CPU tests still run when non-impacting changes
 skip the PPU stages, and also support main/master pushes and manual dispatch.
+
+For PRs targeting the default branch, a complete diff limited to
+`tests/upstream_reuse/REUSE_MANIFEST.toml` and JSON fixtures under
+`tests/upstream_reuse/config_fixtures/` runs only the upstream reuse test lane.
+That lane checks the harness and runs strict upstream reuse on M890 with
+verified wheels. The PR head must use the same reuse launcher as the
+default-branch executor. A different or unverifiable launcher keeps the regular
+CI selection. A missing or incomplete diff uses the full PR CI path.
+`ready-run-all-tests` requests the full path and all runnable Fast Sanity policies.
+
 Manually dispatch PPU ops tests (`ppu-ops-tests.yaml`) in GitHub Actions for
 operator tests. Dispatch PPU debug (`ppu-debug.yaml`) to rerun pin UT and/or
 model tests on existing builds.
@@ -158,9 +168,9 @@ compiles from source.
 
 The PR Fast Sanity lane runs when `PPU_RECIPE_PUBLIC_ENABLED` is unset or set to
 `true`. Setting it to `false` disables the lane. The PPU CI gate still requires
-Fast Sanity to pass whenever device checks are required and the checkout
-supports Recipe. Pre-Recipe checkouts use the full-weight model smoke as their
-required model check. Manual runs of that smoke are available through
+Fast Sanity to pass when selected and the checkout supports Recipe. Pre-Recipe
+checkouts use the full-weight model smoke when the model lane is selected.
+Manual runs of that smoke are available through
 `ppu-debug.yaml`. While the
 `ci-preview` label remains present, each matching push starts a new preview and
 cancels the older preview for the same PR. Removing the label cancels an active
@@ -177,7 +187,7 @@ under that resource trust model.
 
 Repository administrators must require the `PPU CI` commit status from GitHub
 Actions instead of the individual source, PPU build, pin UT, smoke and gate
-job checks. The unified status requires every source and PPU stage
+job checks. The unified status requires every selected source and PPU stage
 to succeed. Coordinate this ruleset change with the switch to on-demand CI,
 after verifying the commands on the default branch.
 
@@ -188,18 +198,19 @@ Repository writers can request real-weight Nightly accuracy coverage on a PR:
 - Single case: `/ci run nightly <case>`
 - Multiple cases: `/ci run nightly <case1>,<case2>` (comma- or space-separated)
 - Full Recipe Nightly matrix: `/ci run nightly all` (runs all Recipe
-  `model_sanity` policies, matching scheduled Nightly; legacy accuracy cases
-  remain available by explicit case ID)
+  `model_sanity` policies, matching scheduled Recipe Nightly)
 
-Use a Recipe policy slug with a `model_sanity` tier (for example, `glm-5.3`) or
-an exact legacy accuracy case ID (for example, `deepseek-v4-int8-dp-ep`).
+Use a Recipe policy slug with a `model_sanity` tier (for example, `glm-5.3`).
+Legacy accuracy case IDs are retired from PR Nightly and are rejected. Both
+explicit requests and `all` require `PPU_RECIPE_PUBLIC_ENABLED=true`; there is
+no legacy fallback when Recipe is disabled or selection fails.
 Posting `/ci run nightly` returns usage help and links to the
 [Nightly case matrix](tests/ppu/README.md) without dispatching a run. A
 different configuration of the same model may have a different case ID.
 
 The Nightly workflow runs from the default branch and pins the PR head, case
 selection and the same run's wheels to that commit. Multiple cases execute
-serially across legacy and Recipe lanes. It reports the case results and
+through the Recipe Model Sanity lane. It reports the case results and
 Actions link on the PR, with published accuracy and failure details when
 available. It is a separate on-demand run outside the required `PPU CI` status.
 Use GitHub Actions to cancel or rerun it.
@@ -215,7 +226,9 @@ version. Set `PPU_NIGHTLY_SCHEDULE_DISABLED=true` to turn off cron dispatches.
 Use `gh workflow run ppu-accuracy-nightly.yaml --ref <branch>` to select the
 workflow and runtime version. For a prebuilt image, pass `skip_wheel_build=true`
 and an `image_tag` or `image_digest` using `-f`. Select an older source revision
-from the same version with `target_ref`.
+from the same version with `target_ref`. On `main`, an empty `models` input
+selects `recipe:all` in both wheel modes. Use `recipe:<slug1,slug2>` for a
+subset of `model_sanity` policies; unprefixed catalog keys are not accepted.
 
 Runner configuration uses `PPU_CI_RUNTIME_IMAGE` for `main` and
 `PPU_CI_RUNTIME_IMAGE_V034` for `v0.34.0`. Overrides target the configured

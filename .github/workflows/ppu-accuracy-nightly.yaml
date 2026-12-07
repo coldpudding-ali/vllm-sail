@@ -1,55 +1,15 @@
 name: PPU accuracy nightly
 
-# Nightly GSM8K accuracy regression for the model-precision E2E gate
-# (CI plan category 3). Accuracy stays outside the per-PR gate: this entry
-# point builds wheels for the triggering commit and runs the legacy and Recipe
-# accuracy lanes without scheduling the migrated cases twice.
-#
-#   build    -- after validating model selection, call ppu-build-and-test.yaml
-#               with skip_device_tests so the pin-UT and Fast Sanity
-#               lanes stay with the per-PR gate instead of competing for the
-#               same 8-ppu-m890p hosts the accuracy lane needs.
-#               Resolving "the newest successful build" instead does not work:
-#               ppu-build-and-test.yaml exposes no workflow_dispatch entry, and
-#               the runs its workflow_call produces belong to the caller, so
-#               the only rows it lists are pull_request previews. Picking the
-#               newest of those pinned this lane to a preview from days ago,
-#               whose checkout predates every fix merged since.
-#   select   -- on schedule, run Recipe model_sanity only when enabled (skipping
-#               scheduled legacy accuracy cases). Manual runs keep their legacy
-#               or explicit recipe: selection.
-#   accuracy -- one reusable call per legacy model (manual workflow_dispatch,
-#               or scheduled fallback when PPU_RECIPE_PUBLIC_ENABLED != 'true').
-#               A single model already needs all eight devices and
-#               ppu_runtime_container.sh takes an exclusive flock on the runner,
-#               so max-parallel stays at 1.
-#   recipe   -- runs on schedule when PPU_RECIPE_PUBLIC_ENABLED == 'true', or on
-#               its own via workflow_dispatch with the recipe: prefix.
-#
-# What the lane gates on
-#   * the reviewed golden under tests/e2e/models/_golden when one exists
-#     (score inside the checkpoint's band);
-#   * score >= threshold (0.9) for a checkpoint that has no golden yet.
-#     ppu_e2e_accuracy.sh seeds the read-only golden directory into the
-#     writable results tree before evaluating, and a model without a golden
-#     only reports "created" and uploads a *.pending-review.json artifact for
-#     a human to promote into the repository.
-#
-# Chip coverage: the lane runs on the self-hosted 8-ppu-m890p runner and uses
-# whatever devices that host exposes, so deepseek-v4-int8 (catalog board
-# OAM-810E) exercises the ZW-M890P int8 path here and its golden is bound to
-# that chip. A true 810E lane needs the ppu-scheduler-action route the kernel
-# and perf lanes use, which the local Docker wrapper cannot provide.
-#
-# Schedule: 16:00 UTC = 00:00 CST. The accuracy cases are long, so the window
-# starts at midnight CST ahead of the 18:30 UTC upstream-reuse and 20:00 UTC
-# perf lanes; the run does not wait for them.
+# Run Recipe model_sanity against the selected commit and its wheels (or an
+# explicitly selected prebuilt image). Lightweight performance is opt-in.
+# Recipe jobs request their board and device count from the cluster; a missing
+# golden is not a passing gate.
 
 on:
   workflow_dispatch:
     inputs:
       models:
-        description: "Comma-separated legacy catalog keys (blank = all legacy when building wheels, or all Recipe model_sanity when skip_wheel_build=true), recipe:<slug1,slug2>, recipe:all, or light_perf:deepseek-v4.1-flash"
+        description: "Recipe model_sanity: recipe:all (default), recipe:<slug1,slug2>, or light_perf:deepseek-v4.1-flash"
         required: false
         default: ""
         type: string
@@ -104,9 +64,8 @@ concurrency:
   # re-entrant runs of the same version. Workflow-level concurrency cannot read
   # env.*, so evaluate the same version rule directly from github/inputs.
   # Disabled cron ticks route to a per-run group so they do not wait on a queue,
-  # and manual workflow_dispatch runs on non-official branches (ref_type == 'branch')
-  # without a target_ref override route to a branch-scoped dev group so they do not
-  # occupy the official Nightly queues or collide with tag dispatches.
+  # and manual branch dispatches without a target override queue by branch,
+  # including releases other than v0.34.0.
   # Note: GitHub Actions workflow-level expressions compare strings case-insensitively;
   # exact case-sensitive branch enforcement for notifications is applied in
   # jobs.notify-summary's configured step.
@@ -116,7 +75,7 @@ concurrency:
     ((github.event_name == 'workflow_dispatch' &&
     github.ref_type == 'branch' &&
     github.ref != 'refs/heads/main' &&
-    !startsWith(github.ref, 'refs/heads/releases/') &&
+    github.ref != 'refs/heads/releases/v0.34.0' &&
     inputs.target_ref == '') &&
     format('accuracy-nightly-dev-{0}', github.ref_name) ||
     ((inputs.target_ref == 'releases/v0.34.0' ||
@@ -165,10 +124,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
-      matrix: ${{ steps.select.outputs.matrix }}
       recipe_models: ${{ steps.select.outputs.recipe_models }}
       recipe_matrix: ${{ steps.select.outputs.recipe_matrix }}
       run_recipe: ${{ steps.select.outputs.run_recipe }}
+      recipe_810e_models: ${{ steps.select.outputs.recipe_810e_models }}
+      recipe_810e_matrix: ${{ steps.select.outputs.recipe_810e_matrix }}
+      run_recipe_810e: ${{ steps.select.outputs.run_recipe_810e }}
       full_run: ${{ steps.select.outputs.full_run }}
       run_light_perf: ${{ steps.select.outputs.run_light_perf }}
       target_sha: ${{ steps.select.outputs.target_sha }}
@@ -292,34 +253,13 @@ jobs:
           ref: ${{ steps.verify_target.outputs.target_sha }}
           persist-credentials: false
 
-      - name: Check Recipe selector requirements
-        id: recipe-dependencies
-        if: vars.PPU_RECIPE_PUBLIC_ENABLED == 'true'
-        env:
-          MODELS: ${{ inputs.models }}
-          SCHEDULED: ${{ github.event_name == 'schedule' }}
-          SKIP_WHEEL_BUILD: ${{ inputs.skip_wheel_build }}
-        run: |
-          python3 - <<'PYTHON'
-          import os
-
-          models = os.environ["MODELS"].strip()
-          if (
-              os.environ["SCHEDULED"] == "true"
-              or models.startswith(("recipe:", "light_perf:"))
-              or (os.environ["SKIP_WHEEL_BUILD"] == "true" and not models)
-          ):
-              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-                  output.write("required=true\n")
-          PYTHON
-
       - uses: actions/setup-python@v5
-        if: steps.recipe-dependencies.outputs.required == 'true'
+        if: vars.PPU_RECIPE_PUBLIC_ENABLED == 'true'
         with:
           python-version: "3.12"
 
       - name: Install Recipe selector dependency
-        if: steps.recipe-dependencies.outputs.required == 'true'
+        if: vars.PPU_RECIPE_PUBLIC_ENABLED == 'true'
         run: python -m pip install --no-cache-dir PyYAML==6.0.3
 
       - name: Select accuracy models
@@ -359,6 +299,21 @@ jobs:
           output = Path(os.environ["GITHUB_OUTPUT"])
           light_perf_model = "deepseek-v4.1-flash"
 
+          def write_recipe_matrices(handle, matrix, *, explicit=False):
+              by_hardware = {"zhenwu_m890": [], "zhenwu_810e": []}
+              for entry in matrix["include"]:
+                  by_hardware[entry.get("hardware", "zhenwu_m890")].append(entry)
+              # Overlap the two longest full-weight evaluations first.
+              long_evaluations = {"minimax-m3-810e", "minimax-m3.1-flash-810e"}
+              by_hardware["zhenwu_810e"].sort(key=lambda entry: entry["key"] not in long_evaluations)
+              for hardware, suffix in (("zhenwu_m890", ""), ("zhenwu_810e", "_810e")):
+                  entries = by_hardware[hardware]
+                  models = ",".join(entry["key"] for entry in entries) if explicit or suffix else ""
+                  lane = json.dumps({"include": entries}, separators=(",", ":"))
+                  handle.write(f"recipe{suffix}_models={models}\n")
+                  handle.write(f"recipe{suffix}_matrix={lane}\n")
+                  handle.write(f"run_recipe{suffix}={str(bool(entries)).lower()}\n")
+
           def validate_light_perf_policy():
               try:
                   select.build_recipe_matrix(light_perf_model, "light_perf")
@@ -375,6 +330,7 @@ jobs:
                   handle.write(f"target_sha={target_sha}\n")
                   handle.write(f"full_run={full_run}\n")
                   handle.write("run_light_perf=true\n")
+                  write_recipe_matrices(handle, {"include": []})
               sys.exit(0)
 
           if (
@@ -385,83 +341,27 @@ jobs:
               with output.open("a", encoding="utf-8") as handle:
                   handle.write("run_light_perf=true\n")
 
-          if requested == "recipe:all" or (skip_wheel_build and requested == ""):
-              if os.environ["RECIPE_PUBLIC_ENABLED"] != "true":
-                  sys.exit("Recipe accuracy is disabled: PPU_RECIPE_PUBLIC_ENABLED must be true")
-              try:
-                  recipe_matrix = select.build_recipe_matrix("", "model_sanity")
-              except ValueError as error:
-                  sys.exit(str(error))
-              with output.open("a", encoding="utf-8") as handle:
-                  handle.write(f"target_sha={target_sha}\n")
-                  handle.write(f"full_run={full_run}\n")
-                  handle.write("matrix=\n")
-                  handle.write("recipe_models=\n")
-                  handle.write(f"recipe_matrix={json.dumps(recipe_matrix)}\n")
-                  handle.write("run_recipe=true\n")
-              sys.exit(0)
-
-          if requested.startswith("recipe:"):
-              if os.environ["RECIPE_PUBLIC_ENABLED"] != "true":
-                  sys.exit("Recipe accuracy is disabled: PPU_RECIPE_PUBLIC_ENABLED must be true")
-              slugs = [slug.strip() for slug in requested.removeprefix("recipe:").split(",")]
-              if any(not slug for slug in slugs) or len(slugs) != len(set(slugs)):
-                  sys.exit("Specify one or more distinct, nonempty Recipe policy slugs")
-              models = ",".join(slugs)
-              try:
-                  recipe_matrix = select.build_recipe_matrix(models, "model_sanity")
-              except ValueError as error:
-                  sys.exit(str(error))
-              with output.open("a", encoding="utf-8") as handle:
-                  handle.write(f"target_sha={target_sha}\n")
-                  handle.write(f"full_run={full_run}\n")
-                  handle.write("matrix=\n")
-                  handle.write(f"recipe_models={models}\n")
-                  handle.write(f"recipe_matrix={json.dumps(recipe_matrix)}\n")
-                  handle.write("run_recipe=true\n")
-              sys.exit(0)
-
-          if requested and not any(key.strip() for key in requested.split(",")):
-              sys.exit("Specify one or more nonempty legacy model keys")
-
-          catalog = json.loads(select.CATALOG.read_text())
-          scheduled_recipes = os.environ["SCHEDULED_RECIPE_ENABLED"] == "true"
+          if not requested:
+              requested = "recipe:all"
+          if not requested.startswith("recipe:"):
+              sys.exit("Use recipe:<slug1,slug2> or recipe:all instead of unprefixed model keys")
+          if os.environ["RECIPE_PUBLIC_ENABLED"] != "true" and os.environ["SCHEDULED_RECIPE_ENABLED"] != "true":
+              sys.exit("Recipe accuracy is disabled: PPU_RECIPE_PUBLIC_ENABLED must be true")
+          slugs = [slug.strip() for slug in requested.removeprefix("recipe:").split(",")]
+          if (any(not slug for slug in slugs) or len(slugs) != len(set(slugs))
+                  or ("all" in slugs and requested != "recipe:all")):
+              sys.exit("Specify recipe:all or one or more distinct, nonempty Recipe policy slugs")
+          models = "" if requested == "recipe:all" else ",".join(slugs)
           try:
-              selected = select.build_accuracy_matrix(catalog, requested)["include"]
-              if scheduled_recipes:
-                  # Keep validating replaces_legacy_cases policy declarations,
-                  # but disable scheduled legacy accuracy so Nightly runs
-                  # Recipe model_sanity only. Manual workflow_dispatch retains
-                  # legacy access.
-                  select.scheduled_legacy_accuracy_cases(selected)
-                  recipe_matrix = select.build_recipe_matrix("", "model_sanity")
-                  with output.open("a", encoding="utf-8") as handle:
-                      handle.write(f"recipe_matrix={json.dumps(recipe_matrix)}\n")
-                  legacy_cases = []
-              else:
-                  # Use catalog case IDs as keys to distinguish serving variants.
-                  legacy_cases = [entry["case_id"] for entry in selected]
+              recipe_matrix = select.build_recipe_matrix(models, "model_sanity", hardware=None)
           except ValueError as error:
               sys.exit(str(error))
-          if not legacy_cases and not scheduled_recipes:
-              sys.exit(f"no accuracy model selected by MODELS={requested!r}")
-
-          if legacy_cases:
-              include = [{"model": case_id} for case_id in legacy_cases]
-              matrix = json.dumps({"include": include}, separators=(",", ":"))
-              print(f"accuracy matrix: {matrix}")
-              with output.open("a", encoding="utf-8") as handle:
-                  handle.write(f"target_sha={target_sha}\n")
-                  handle.write(f"full_run={full_run}\n")
-                  handle.write(f"matrix={matrix}\n")
-                  handle.write("run_recipe=false\n")
-          else:
-              print("accuracy matrix: skipped (scheduled legacy nightly disabled)")
-              with output.open("a", encoding="utf-8") as handle:
-                  handle.write(f"target_sha={target_sha}\n")
-                  handle.write(f"full_run={full_run}\n")
-                  handle.write("matrix=\n")
-                  handle.write("run_recipe=true\n")
+          if not recipe_matrix["include"]:
+              sys.exit("No runnable Recipe model_sanity policies")
+          with output.open("a", encoding="utf-8") as handle:
+              handle.write(f"target_sha={target_sha}\n")
+              handle.write(f"full_run={full_run}\n")
+              write_recipe_matrices(handle, recipe_matrix, explicit=requested != "recipe:all")
           PY
 
   resolve-image:
@@ -470,8 +370,13 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.select.result == 'success' &&
       inputs.image_tag != '' && inputs.image_digest == '' }}
-    runs-on: 8-ppu-m890p
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
     timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
     env:
       GIT_CONFIG_NOSYSTEM: "1"
     outputs:
@@ -498,6 +403,11 @@ jobs:
           path: ${{ steps.workspace.outputs.trusted_rel }}
           persist-credentials: false
 
+      - name: Provision image selection tools
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
       - name: Set the CI runtime image
         if: github.event_name != 'pull_request'
         shell: bash
@@ -505,27 +415,33 @@ jobs:
           EXPECTED_SHA: ${{ github.sha }}
           TRUSTED_DIR: ${{ steps.workspace.outputs.trusted }}
         run: |
-          test "$(git -c safe.directory="$TRUSTED_DIR" -C "$TRUSTED_DIR" rev-parse HEAD)" = "$EXPECTED_SHA"
-          python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_ci_images.py" --github-env "$GITHUB_ENV"
+          if ! test "$(git -c safe.directory="$TRUSTED_DIR" -C "$TRUSTED_DIR" rev-parse HEAD 2>/dev/null)" = "$EXPECTED_SHA"; then
+            echo "::error::Trusted image configuration verification failed." >&2
+            exit 1
+          fi
+          if [[ -z "${PPU_CI_RUNTIME_IMAGE:-}" ]]; then
+            if ! python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_ci_images.py" --github-env "$GITHUB_ENV" 2>/dev/null; then
+              echo "::error::Runtime image selection failed." >&2
+              exit 1
+            fi
+          fi
 
       - name: Resolve tag to immutable digest once
         id: resolve
         env:
+          PPU_CI_MANIFEST_PULL_AUTH: ${{ secrets.PPU_CI_MANIFEST_PULL_AUTH }}
           TRUSTED_DIR: ${{ steps.workspace.outputs.trusted }}
           PPU_CI_RUNTIME_VERSION: ${{ needs.select.outputs.version }}
+          PPU_CI_RUNTIME_IMAGE_REPO: ""
+          PPU_CI_RUNTIME_IMAGE_REPO_V034: ""
           PPU_CI_RUNTIME_IMAGE_TAG: ${{ inputs.image_tag }}
+          PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ inputs.image_digest }}
         run: |
-          digest_file="$(mktemp "${RUNNER_TEMP}/ppu-runtime-digest.XXXXXX")"
-          image_id="$(PPU_CI_RUNTIME_DIGEST_OUT="$digest_file" bash "${TRUSTED_DIR}/scripts/ci/ppu_runtime_image.sh")"
-          [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
-          raw_digest="$(<"$digest_file")"
-          rm -f -- "$digest_file"
-          digest="${raw_digest#@}"
-          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "Failed to resolve immutable runtime image digest." >&2
+          if ! python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_ci_images.py" \
+              --resolve-image --github-output "$GITHUB_OUTPUT" 2>/dev/null; then
+            echo "::error::Runtime image selection failed." >&2
             exit 1
           fi
-          printf 'image_digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
 
       - name: Clean up isolated checkout directories
         if: always() && steps.workspace.outcome == 'success'
@@ -538,7 +454,7 @@ jobs:
           for rel in "${TRUSTED_REL:-}"; do
             [[ -n "$rel" ]] || continue
             if [[ ! "$rel" =~ ^\.ppu-[a-z0-9-]+-[0-9]+-[0-9]+$ ]]; then
-              echo "::warning::Skipping unexpected checkout path: $rel" >&2
+              echo "::warning::Skipping unexpected checkout path." >&2
               continue
             fi
             target="${GITHUB_WORKSPACE}/${rel}"
@@ -550,57 +466,22 @@ jobs:
             fi
           done
 
-  accuracy:
-    name: Accuracy ${{ matrix.model }}
-    needs: [build, select, resolve-image]
-    if: >-
-      ${{ !cancelled() && needs.select.result == 'success' &&
-      needs.select.outputs.matrix != '' &&
-      (needs.resolve-image.result == 'success' || needs.resolve-image.result == 'skipped') &&
-      (needs.build.result == 'success' ||
-      (inputs.skip_wheel_build == true && needs.build.result == 'skipped')) }}
-    permissions:
-      contents: read
-      actions: read
-    strategy:
-      fail-fast: false
-      # Every model needs all eight devices and the runtime wrapper holds an
-      # exclusive flock on the runner, so a second concurrent lane aborts.
-      max-parallel: 1
-      matrix: ${{ fromJson(needs.select.outputs.matrix) }}
-    uses: ./.github/workflows/_ppu-accuracy-tests.yaml
-    with:
-      pr_mode: false
-      # Reuse the exact SAIL commit the wheels were built from; the wrapper
-      # refuses a checkout that disagrees with the wheel manifest.
-      pr_head_sha: ${{ needs.select.outputs.target_sha }}
-      wheel_source_sha: ${{ !inputs.skip_wheel_build && needs.select.outputs.target_sha || '' }}
-      # _ppu-build.yaml names the artifact after the run that uploaded it,
-      # which for a workflow_call is this nightly run.
-      build_run_id: ${{ !inputs.skip_wheel_build && github.run_id || '' }}
-      models: ${{ matrix.model }}
-      runtime_version: ${{ needs.select.outputs.version }}
-      publish_nightly_summary: true
-      image_tag: ${{ inputs.image_tag }}
-      image_digest: ${{ needs.resolve-image.outputs.image_digest || inputs.image_digest }}
-      skip_wheel_build: ${{ inputs.skip_wheel_build == true }}
-
   recipe-model-sanity:
     name: Recipe model sanity & micro-E2E
-    needs: [build, select, resolve-image, accuracy]
+    needs: [build, select, resolve-image]
     if: >-
       ${{ !cancelled() && vars.PPU_RECIPE_PUBLIC_ENABLED == 'true' &&
       needs.select.result == 'success' &&
       (needs.resolve-image.result == 'success' || needs.resolve-image.result == 'skipped') &&
       (needs.build.result == 'success' ||
       (inputs.skip_wheel_build == true && needs.build.result == 'skipped')) &&
-      (github.event_name == 'schedule' ||
-      needs.select.outputs.recipe_models != '' ||
-      needs.select.outputs.run_recipe == 'true') }}
+      needs.select.outputs.run_recipe == 'true' }}
     permissions:
       contents: read
       actions: read
     uses: ./.github/workflows/_ppu-recipe-model-sanity.yaml
+    secrets:
+      PPU_CI_MANIFEST_PULL_AUTH: ${{ secrets.PPU_CI_MANIFEST_PULL_AUTH }}
     with:
       pr_mode: false
       pr_head_sha: ${{ needs.select.outputs.target_sha }}
@@ -612,14 +493,44 @@ jobs:
       image_digest: ${{ needs.resolve-image.outputs.image_digest || inputs.image_digest }}
       skip_wheel_build: ${{ inputs.skip_wheel_build == true }}
 
+  recipe-model-sanity-810e:
+    name: Recipe model sanity & micro-E2E (810E)
+    needs: [build, select, resolve-image]
+    if: >-
+      ${{ !cancelled() && vars.PPU_RECIPE_PUBLIC_ENABLED == 'true' &&
+      needs.select.result == 'success' &&
+      (needs.resolve-image.result == 'success' || needs.resolve-image.result == 'skipped') &&
+      (needs.build.result == 'success' ||
+      (inputs.skip_wheel_build == true && needs.build.result == 'skipped')) &&
+      needs.select.outputs.run_recipe_810e == 'true' }}
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/_ppu-recipe-model-sanity.yaml
+    secrets:
+      PPU_CI_MANIFEST_PULL_AUTH: ${{ secrets.PPU_CI_MANIFEST_PULL_AUTH }}
+    with:
+      pr_mode: false
+      pr_head_sha: ${{ needs.select.outputs.target_sha }}
+      wheel_source_sha: ${{ !inputs.skip_wheel_build && needs.select.outputs.target_sha || '' }}
+      build_run_id: ${{ !inputs.skip_wheel_build && github.run_id || '' }}
+      hardware: zhenwu_810e
+      models: ${{ needs.select.outputs.recipe_810e_models }}
+      runtime_version: ${{ needs.select.outputs.version }}
+      image_tag: ${{ inputs.image_tag }}
+      image_digest: ${{ needs.resolve-image.outputs.image_digest || inputs.image_digest }}
+      skip_wheel_build: ${{ inputs.skip_wheel_build == true }}
+
   recipe-light-perf:
     name: Lightweight Performance Regression
-    needs: [build, select, resolve-image, accuracy, recipe-model-sanity]
+    needs: [build, select, resolve-image, recipe-model-sanity]
     if: >-
       ${{ !cancelled() && needs.select.outputs.run_light_perf == 'true' &&
       needs.build.result == 'success' &&
       (needs.resolve-image.result == 'success' || needs.resolve-image.result == 'skipped') }}
     uses: ./.github/workflows/_ppu-recipe-model-sanity.yaml
+    secrets:
+      PPU_CI_MANIFEST_PULL_AUTH: ${{ secrets.PPU_CI_MANIFEST_PULL_AUTH }}
     with:
       pr_head_sha: ${{ needs.select.outputs.target_sha }}
       wheel_source_sha: ${{ needs.select.outputs.target_sha }}
@@ -632,7 +543,7 @@ jobs:
 
   notify-summary:
     name: Notify Nightly summary
-    needs: [select, build, resolve-image, accuracy, recipe-model-sanity, recipe-light-perf]
+    needs: [select, build, resolve-image, recipe-model-sanity, recipe-model-sanity-810e, recipe-light-perf]
     if: >-
       always() && !cancelled() &&
       github.repository == 'vllm-project/vllm-sail' &&
@@ -682,14 +593,6 @@ jobs:
           pattern: ppu-recipe-model_sanity-*-${{ github.run_id }}-*
           path: ${{ runner.temp }}/ppu-notify-artifacts
 
-      - name: Fetch public legacy summaries
-        if: steps.configured.outputs.enabled == 'true'
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          pattern: ppu-nightly-legacy-*-${{ github.run_id }}-*
-          path: ${{ runner.temp }}/ppu-notify-artifacts
-
       - name: Fetch public light perf summary
         if: steps.configured.outputs.enabled == 'true' && needs.select.outputs.run_light_perf == 'true'
         continue-on-error: true
@@ -708,11 +611,10 @@ jobs:
           NOTIFY_BUILD_RESULT: ${{ needs.build.result }}
           NOTIFY_SKIP_BUILD: ${{ inputs.skip_wheel_build == true }}
           NOTIFY_IMAGE_RESULT: ${{ needs.resolve-image.result }}
-          NOTIFY_LEGACY_RESULT: ${{ needs.accuracy.result }}
           NOTIFY_RECIPE_RESULT: ${{ needs.recipe-model-sanity.result }}
           NOTIFY_LIGHT_PERF_SELECTED: ${{ needs.select.outputs.run_light_perf }}
-          NOTIFY_LEGACY_MATRIX: ${{ needs.select.outputs.matrix }}
           NOTIFY_RECIPE_MATRIX: ${{ needs.select.outputs.recipe_matrix }}
+          NOTIFY_RECIPE_810E_MATRIX: ${{ needs.select.outputs.recipe_810e_matrix }}
           PPU_CI_NOTIFY_TARGETS_JSON: ${{ secrets.PPU_CI_NOTIFY_TARGETS_JSON }}
           PPU_CI_NOTIFY_WEBHOOK_URL: ${{ secrets.PPU_CI_NOTIFY_WEBHOOK_URL }}
           PPU_CI_NOTIFY_SIGNING_SECRET: ${{ secrets.PPU_CI_NOTIFY_SIGNING_SECRET }}

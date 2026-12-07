@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
 import importlib.metadata
 import json
@@ -17,6 +18,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator, Mapping
 from http.client import HTTPConnection, HTTPException, HTTPResponse, IncompleteRead
@@ -128,11 +130,16 @@ def _probe_ready(port: int, expected_served_name: str) -> bool:
 
 
 def _stop_server(
-    proc: subprocess.Popen[bytes] | None, *, grace_s: float = 30.0
+    proc: subprocess.Popen[bytes] | None,
+    *,
+    grace_s: float = 30.0,
+    sig_state: dict[str, bool] | None = None,
 ) -> None:
     """Stop vLLM server and all surviving workers in its process group."""
     if proc is None:
         return
+    started = time.monotonic()
+    deadline = started + grace_s
     # start_new_session=True sets pgid == proc.pid; workers may outlive the leader.
     pgid = proc.pid
     try:
@@ -140,10 +147,22 @@ def _stop_server(
     except (OSError, ProcessLookupError):
         pass
 
-    try:
-        proc.wait(timeout=grace_s)
-    except subprocess.TimeoutExpired:
-        pass
+    while True:
+        # SIGTERM may arrive after the normal 30s grace wait has already begun.
+        # Cap total grace at 5s, rather than letting timeout's kill-after=15s
+        # kill the runner before it can SIGKILL the detached server group.
+        if sig_state is not None and sig_state["terminated"]:
+            deadline = min(deadline, started + 5.0)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            proc.wait(
+                timeout=min(remaining, 0.1) if sig_state is not None else remaining
+            )
+            break
+        except subprocess.TimeoutExpired:
+            pass
 
     # Unconditionally SIGKILL the process group even if leader already exited.
     try:
@@ -155,6 +174,40 @@ def _stop_server(
         proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
         pass
+
+
+def _install_sigterm_guard(state: dict[str, bool]) -> Any:
+    if threading.current_thread() is not threading.main_thread():
+        return None
+    previous = signal.getsignal(signal.SIGTERM)
+
+    def _handle_sigterm(signum: int, _frame: Any) -> None:
+        if state["terminated"]:
+            return
+        state["terminated"] = True
+        if not state.get("cleaning_up", False):
+            raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+    return previous
+
+
+def _restore_sigterm_guard(previous: Any) -> None:
+    if previous is not None and threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, previous)
+
+
+@contextlib.contextmanager
+def _sigterm_cleanup_guard() -> Iterator[dict[str, bool]]:
+    """Exit on SIGTERM, deferring exit during server cleanup until handler restoration."""
+    state = {"terminated": False}
+    previous = _install_sigterm_guard(state)
+    try:
+        yield state
+    finally:
+        _restore_sigterm_guard(previous)
+        if state["terminated"]:
+            raise SystemExit(128 + signal.SIGTERM)
 
 
 def _record_phase(phase: str) -> None:
@@ -231,7 +284,7 @@ def _send_chat_probe(
     choice = raw["choices"][0]
     message = choice.get("message", {})
     content = message.get("content") or ""
-    reasoning = message.get("reasoning_content") or ""
+    reasoning = message.get("reasoning") or message.get("reasoning_content") or ""
     combined = f"{content}\n{reasoning}".strip()
     completion_tokens = int((raw.get("usage") or {}).get("completion_tokens") or 0)
     expected = probe.get("expected_substring")
@@ -719,65 +772,73 @@ def _attempt_fast_sanity_once(
     log_path = results_dir / f"vllm_serve_{label}.log"
     proc: subprocess.Popen[bytes] | None = None
     t_start = time.monotonic()
-    try:
-        _record_phase("server_startup")
-        proc = _launch_resolved_server(
-            resolved,
-            log_path=log_path,
-            model_dir=model_dir,
-            max_devices=max_devices,
-        )
-        cold_start_s = _wait_server_ready(
-            proc,
-            log_path,
-            port=port,
-            expected_served_name=base_name,
-            timeout=ready_timeout,
-        )
-        _record_phase("chat_probe")
-        t_eval0 = time.monotonic()
-        probe_res = _send_chat_probe(port=port, served_name=base_name, probe=probe)
-        attempt = {
-            "mode": label,
-            "layer_override": layer_override,
-            "status": "pass",
-            "cold_start_s": cold_start_s,
-            "eval_s": round(time.monotonic() - t_eval0, 3),
-            "config_digest": resolved["config_digest"],
-            "ppu_count": resolved["ppu_count"],
-            "probe": probe_res,
-        }
-        if "stream" in probe:
-            _record_phase("stream_probe")
-            t_stream = time.monotonic()
+    with _sigterm_cleanup_guard() as sig_state:
+        try:
+            _record_phase("server_startup")
+            sig_state["cleaning_up"] = True
             try:
-                attempt["stream_probe"] = _send_stream_chat_probe(
-                    port=port, served_name=base_name, probe=probe
+                proc = _launch_resolved_server(
+                    resolved,
+                    log_path=log_path,
+                    model_dir=model_dir,
+                    max_devices=max_devices,
                 )
-            except _StreamProbeError as exc:
-                attempt["status"] = "fail"
-                attempt["error"] = exc.reason
-                attempt["stream_probe"] = {
-                    "status": "fail",
-                    "error": exc.reason,
-                    "elapsed_s": round(time.monotonic() - t_stream, 3),
-                }
-            attempt["eval_s"] = round(time.monotonic() - t_eval0, 3)
-        return attempt
-    except Exception as exc:
-        elapsed = round(time.monotonic() - t_start, 3)
-        return {
-            "mode": label,
-            "layer_override": layer_override,
-            "status": "fail",
-            "cold_start_s": elapsed,
-            "eval_s": 0.0,
-            "config_digest": resolved["config_digest"],
-            "ppu_count": resolved["ppu_count"],
-            "error": _sanitize_error_text(str(exc)),
-        }
-    finally:
-        _stop_server(proc)
+            finally:
+                sig_state["cleaning_up"] = False
+            if sig_state["terminated"]:
+                raise SystemExit(128 + signal.SIGTERM)
+            cold_start_s = _wait_server_ready(
+                proc,
+                log_path,
+                port=port,
+                expected_served_name=base_name,
+                timeout=ready_timeout,
+            )
+            _record_phase("chat_probe")
+            t_eval0 = time.monotonic()
+            probe_res = _send_chat_probe(port=port, served_name=base_name, probe=probe)
+            attempt = {
+                "mode": label,
+                "layer_override": layer_override,
+                "status": "pass",
+                "cold_start_s": cold_start_s,
+                "eval_s": round(time.monotonic() - t_eval0, 3),
+                "config_digest": resolved["config_digest"],
+                "ppu_count": resolved["ppu_count"],
+                "probe": probe_res,
+            }
+            if "stream" in probe:
+                _record_phase("stream_probe")
+                t_stream = time.monotonic()
+                try:
+                    attempt["stream_probe"] = _send_stream_chat_probe(
+                        port=port, served_name=base_name, probe=probe
+                    )
+                except _StreamProbeError as exc:
+                    attempt["status"] = "fail"
+                    attempt["error"] = exc.reason
+                    attempt["stream_probe"] = {
+                        "status": "fail",
+                        "error": exc.reason,
+                        "elapsed_s": round(time.monotonic() - t_stream, 3),
+                    }
+                attempt["eval_s"] = round(time.monotonic() - t_eval0, 3)
+            return attempt
+        except Exception as exc:
+            elapsed = round(time.monotonic() - t_start, 3)
+            return {
+                "mode": label,
+                "layer_override": layer_override,
+                "status": "fail",
+                "cold_start_s": elapsed,
+                "eval_s": 0.0,
+                "config_digest": resolved["config_digest"],
+                "ppu_count": resolved["ppu_count"],
+                "error": _sanitize_error_text(str(exc)),
+            }
+        finally:
+            sig_state["cleaning_up"] = True
+            _stop_server(proc, sig_state=sig_state)
 
 
 def run_fast_sanity(
@@ -1101,11 +1162,19 @@ def run_model_sanity(
 
     log_path = results_dir / "vllm_serve_model_sanity.log"
     proc: subprocess.Popen[bytes] | None = None
+    sig_state = {"terminated": False}
+    prev_sigterm = _install_sigterm_guard(sig_state)
     try:
         _record_phase("server_startup")
-        proc = _launch_resolved_server(
-            resolved, log_path=log_path, max_devices=max_devices
-        )
+        sig_state["cleaning_up"] = True
+        try:
+            proc = _launch_resolved_server(
+                resolved, log_path=log_path, max_devices=max_devices
+            )
+        finally:
+            sig_state["cleaning_up"] = False
+        if sig_state["terminated"]:
+            raise SystemExit(128 + signal.SIGTERM)
         ready_budget = max(
             ready_timeout,
             int(
@@ -1163,40 +1232,77 @@ def run_model_sanity(
             subset=dataset_spec["subset_list"][0],
         )
 
+        chip = {"zhenwu_m890": "890p", "zhenwu_810e": "810e"}[resolved["hardware"]]
         golden_file = (
             REPO_ROOT
             / "tests"
             / "e2e"
             / "models"
             / "_golden"
-            / accuracy_gate.golden_filename(resolved["golden_model_key"], "890p")
+            / accuracy_gate.golden_filename(resolved["golden_model_key"], chip)
         )
-        golden = accuracy_gate.read_golden(golden_file)
-        ok_id, id_err = accuracy_gate.check_golden_identity(
-            golden, chip="890p", checkpoint_tail=resolved["hf_model_id"]
+        golden = (
+            None if not golden_file.exists() else accuracy_gate.read_golden(golden_file)
         )
-        ok_cfg, cfg_err = accuracy_gate.check_generation_config(golden, gen_cfg)
-        ok_acc, acc_err = accuracy_gate.check_accuracy_golden(score, num, golden)
-        ok_dataset = all(
-            golden["dataset"].get(key) == dataset_spec[key]
-            for key in (
-                "subset_list",
-                "few_shot_num",
-                "few_shot_random",
-                "num_expected",
+        if golden is None:
+            acc_ok = False
+            above_floor, floor_error = accuracy_gate.check_score_threshold(score)
+            acc_error = floor_error or "Accuracy golden requires review"
+            if (
+                above_floor
+                and num == dataset_spec["num_expected"]
+                and per_q_info["status"] == "baseline_established"
+            ):
+                candidate = accuracy_gate.build_accuracy_golden(
+                    model_key=resolved["golden_model_key"],
+                    chip=chip,
+                    checkpoint=resolved["hf_model_id"],
+                    evalscope_version=importlib.metadata.version("evalscope"),
+                    dataset_cfg={
+                        **dataset_options,
+                        "dataset_id": eval_stage["dataset"],
+                        "num_expected": num,
+                    },
+                    serving_cfg={
+                        "ppu_count": resolved["ppu_count"],
+                        "config_digest": resolved["config_digest"],
+                        "preset": resolved["preset"],
+                        "variant": resolved["variant"],
+                    },
+                    generation_cfg=gen_cfg,
+                    score=score,
+                    score_num=round(score * num),
+                )
+                redact_and_verify_public_payload(candidate, allow_loopback=False)
+                accuracy_gate.write_golden(
+                    candidate, results_dir / "gsm8k.pending-review.json"
+                )
+        else:
+            ok_id, id_err = accuracy_gate.check_golden_identity(
+                golden, chip=chip, checkpoint_tail=resolved["hf_model_id"]
             )
-        )
-        acc_ok = ok_id and ok_cfg and ok_acc and ok_dataset
-        acc_error = (
-            id_err
-            or cfg_err
-            or acc_err
-            or (
-                None
-                if ok_dataset
-                else "Dataset sampling contract does not match golden"
+            ok_cfg, cfg_err = accuracy_gate.check_generation_config(golden, gen_cfg)
+            ok_acc, acc_err = accuracy_gate.check_accuracy_golden(score, num, golden)
+            ok_dataset = all(
+                golden["dataset"].get(key) == dataset_spec[key]
+                for key in (
+                    "subset_list",
+                    "few_shot_num",
+                    "few_shot_random",
+                    "num_expected",
+                )
             )
-        )
+            acc_ok = ok_id and ok_cfg and ok_acc and ok_dataset
+            acc_error = (
+                id_err
+                or cfg_err
+                or acc_err
+                or (
+                    None
+                    if ok_dataset
+                    else "Dataset sampling contract does not match golden"
+                )
+            )
 
         # 3. Drain & clear prefix cache on the SAME server before bench
         reset_before_bench = _drain_and_reset_cache(port)
@@ -1261,8 +1367,10 @@ def run_model_sanity(
             result["status"] == "pass" for result in bench_results.values()
         )
 
-        golden_score = float(golden["score"])
-        minimum_score, maximum_score = accuracy_gate.golden_score_bounds(golden)
+        golden_score = float(golden["score"]) if golden else None
+        minimum_score, maximum_score = (
+            accuracy_gate.golden_score_bounds(golden) if golden else (None, None)
+        )
         summary = {
             "tier": "model_sanity",
             "model_id": policy["model_id"],
@@ -1290,11 +1398,13 @@ def run_model_sanity(
             "accuracy": {
                 "score": score,
                 "num": num,
-                "expected_num": golden["dataset"].get("num_expected"),
+                "expected_num": dataset_spec["num_expected"],
                 "golden_score": golden_score,
                 "minimum_score": minimum_score,
                 "maximum_score": maximum_score,
-                "delta": round(score - golden_score, 6),
+                "delta": round(score - golden_score, 6)
+                if golden_score is not None
+                else None,
                 "within_band": acc_ok,
                 "error": acc_error,
                 "per_question": per_q_info,
@@ -1311,7 +1421,13 @@ def run_model_sanity(
         )
         return summary
     finally:
-        _stop_server(proc)
+        try:
+            sig_state["cleaning_up"] = True
+            _stop_server(proc, sig_state=sig_state)
+        finally:
+            _restore_sigterm_guard(prev_sigterm)
+            if sig_state["terminated"]:
+                raise SystemExit(128 + signal.SIGTERM)
 
 
 def main(argv: list[str] | None = None) -> int:

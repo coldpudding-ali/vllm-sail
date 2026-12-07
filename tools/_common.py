@@ -28,6 +28,9 @@ def load_patch_records(command: str) -> list[Any]:
     try:
         import vllm_sail
 
+        register = getattr(vllm_sail, "register", None)
+        if callable(register):
+            register()
         vllm_sail.register_out_of_tree()
         from vllm_sail.patch import PATCH_REGISTRY
     except (ImportError, OSError) as exc:

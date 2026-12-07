@@ -104,6 +104,11 @@ variants:
     extra_args:
       - --tensor-parallel-size
       - "16"
+      - --kv-cache-dtype
+      - auto
+      # Fit the context to the KV cache remaining after the BF16 weights load.
+      - --max-model-len
+      - auto
     extra_env: {}
   w8a8_int8:
     precision: w8a8_int8
@@ -111,7 +116,7 @@ variants:
     topology:
       kind: single_node
       nodes: 1
-      devices_per_node: 16
+      devices_per_node: 8
     assets:
       model: minimax-m3-w8a8-int8
       tokenizer: minimax-m3-w8a8-int8
@@ -120,11 +125,16 @@ variants:
     served_name: minimax-m3-w8a8-int8
     extra_args:
       - --tensor-parallel-size
-      - "16"
+      - "8"
+      - --kv-cache-dtype
+      - bfloat16
+      - --max-model-len
+      - auto
       - --gpu-memory-utilization
       - "0.95"
     extra_env:
       VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS: "0"
+      VLLM_SAIL_MINIMAX_M3_MSA: "0"
 hardware_overrides:
   zhenwu_m890:
     extra_args: []
@@ -168,6 +178,6 @@ notes: >-
   Default serving configuration aligns with the P0 single-node 8-card Zhenwu M890
   performance baseline (TP8, FP8 KV cache, block size 128, and MiniMax M3
   tool-call/reasoning parsers). Variants cover M890 FP8 (default), MXFP4-FP8,
-  and BF16 alongside Zhenwu 810E BF16 and W8A8 INT8 (TP16); preset
+  and BF16 alongside Zhenwu 810E BF16 (TP16) and W8A8 INT8 (TP8); preset
   dp_ep_low_latency matches the P0 8-card DP+EP decode layout. Prefix caching is
   controlled by the test policy.

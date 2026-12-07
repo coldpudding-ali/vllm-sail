@@ -57,7 +57,6 @@ jobs:
       contents: read
     outputs:
       recipe_models: ${{ steps.select.outputs.recipe_models }}
-      legacy_models: ${{ steps.select.outputs.legacy_models }}
       recipe_matrix: ${{ steps.select.outputs.recipe_matrix }}
     steps:
       - uses: actions/checkout@v4
@@ -93,24 +92,9 @@ jobs:
     with:
       pr_head_sha: ${{ inputs.head_sha }}
 
-  legacy:
-    name: PR Nightly legacy accuracy
-    needs: [select, build]
-    if: needs.select.outputs.legacy_models != ''
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/_ppu-accuracy-tests.yaml
-    with:
-      pr_mode: true
-      pr_head_sha: ${{ inputs.head_sha }}
-      wheel_source_sha: ${{ inputs.head_sha }}
-      build_run_id: ${{ github.run_id }}
-      models: ${{ needs.select.outputs.legacy_models }}
-
   recipe:
     name: PR Nightly Recipe
-    needs: [select, build, legacy]
+    needs: [select, build]
     if: >-
       !cancelled() &&
       needs.select.result == 'success' &&
@@ -132,7 +116,7 @@ jobs:
 
   report:
     name: Report the Nightly results
-    needs: [validate, select, build, legacy, recipe]
+    needs: [validate, select, build, recipe]
     if: always() && needs.validate.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -152,13 +136,6 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           pattern: ppu-recipe-model_sanity-*-${{ github.run_id }}-*
-          path: ${{ runner.temp }}/nightly-case-summaries
-      - name: Read allowlisted legacy summaries
-        if: needs.select.outputs.legacy_models != '' && needs.build.result == 'success'
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          pattern: ppu-pr-nightly-legacy-*-${{ github.run_id }}-*
           path: ${{ runner.temp }}/nightly-case-summaries
       - name: Publish result for the tested PR head
         env:

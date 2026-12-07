@@ -2,6 +2,10 @@ name: PPU recipe model sanity
 
 on:
   workflow_call:
+    secrets:
+      PPU_CI_MANIFEST_PULL_AUTH:
+        description: Optional read-only grant for resolving mutable tags on the orchestration runner
+        required: false
     inputs:
       pr_mode:
         type: boolean
@@ -46,6 +50,9 @@ on:
         description: Skip wheel download/install and run directly inside the prebuilt runtime image
         type: boolean
         default: false
+      hardware:
+        type: string
+        default: zhenwu_m890
       light_perf:
         description: Run the lightweight performance regression tier
         type: boolean
@@ -57,7 +64,7 @@ permissions:
 cache-mode: none
 
 concurrency:
-  group: recipe-model-sanity-${{ github.ref }}-${{ inputs.pr_mode && github.run_id || inputs.build_run_id || github.run_id }}-${{ inputs.models }}
+  group: recipe-model-sanity-${{ github.ref }}-${{ inputs.pr_mode && github.run_id || inputs.build_run_id || github.run_id }}-${{ inputs.models }}-${{ inputs.hardware }}-${{ inputs.light_perf && 'light_perf' || 'model_sanity' }}
   cancel-in-progress: false
 
 jobs:
@@ -89,9 +96,14 @@ jobs:
           EXPECTED_SHA: ${{ inputs.pr_head_sha || github.sha }}
         run: test "$(git -c safe.directory="$PWD" rev-parse HEAD)" = "$EXPECTED_SHA"
 
+      - name: Install Recipe selector dependency
+        if: inputs.selected_matrix == ''
+        run: python3 -m pip install --no-cache-dir PyYAML==6.0.3
+
       - name: Select recipe model sanity models
         id: select
         env:
+          HARDWARE: ${{ inputs.hardware }}
           MODELS: ${{ inputs.models }}
           TIER: ${{ inputs.light_perf && 'light_perf' || 'model_sanity' }}
           PR_MODE: ${{ inputs.pr_mode }}
@@ -101,8 +113,10 @@ jobs:
           IMAGE_DIGEST: ${{ inputs.image_digest }}
           SKIP_WHEEL_BUILD: ${{ inputs.skip_wheel_build }}
         run: |
+          case "${HARDWARE:-zhenwu_m890}" in zhenwu_m890|zhenwu_810e) ;; *) exit 2 ;; esac
           test "$PR_MODE" != true
           if [[ "$TIER" == light_perf ]]; then
+            test "${HARDWARE:-zhenwu_m890}" = zhenwu_m890
             test "${SKIP_WHEEL_BUILD:-false}" = false
             test -n "$MODELS"
             test -z "$SELECTED_MATRIX"
@@ -138,6 +152,8 @@ jobs:
                   or len(entries) != len(expected)
                   or not all(isinstance(entry, dict) for entry in entries)
                   or [entry.get("key") for entry in entries] != expected
+                  or any(entry.get("hardware", "zhenwu_m890") != os.environ.get("HARDWARE", "zhenwu_m890") for entry in entries)
+                  or any(type(entry.get("ppu_count")) is not int or not 1 <= entry["ppu_count"] <= (16 if os.environ.get("HARDWARE") == "zhenwu_810e" else 8) for entry in entries)
               ):
                   raise ValueError
           except (ValueError, KeyError, TypeError, RecursionError):
@@ -145,54 +161,85 @@ jobs:
           print("recipe_matrix=" + json.dumps({"include": entries}, separators=(",", ":")))
           PY
           else
-            python3 scripts/ci/ppu_e2e_select.py --recipes "${MODELS}" "${TIER}" >> "$GITHUB_OUTPUT"
+            args=()
+            if [[ "${HARDWARE:-zhenwu_m890}" != zhenwu_m890 ]]; then
+              args+=(--hardware "$HARDWARE")
+            fi
+            python3 scripts/ci/ppu_e2e_select.py --recipes "${MODELS}" "${TIER}" "${args[@]}" >> "$GITHUB_OUTPUT"
           fi
           printf 'ready_epoch=%s\n' "$(date +%s)" >> "$GITHUB_OUTPUT"
 
   sanity:
     name: ${{ inputs.light_perf && 'Light perf' || 'Model sanity & micro-E2E' }} ${{ matrix.model.key }}
     needs: prepare
-    runs-on: 8-ppu-m890p
-    timeout-minutes: ${{ inputs.light_perf && 60 || 240 }}
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 350
     strategy:
       fail-fast: false
       max-parallel: 2
       matrix:
         model: ${{ fromJson(needs.prepare.outputs.matrix).include }}
-    env:
-      GIT_CONFIG_NOSYSTEM: "1"
     defaults:
       run:
         shell: bash
     steps:
-      - name: Prepare private runtime directories and Git configuration
+      - name: Prepare private runtime directories and masked K8s log_dir
         id: runtime
         env:
           READY_EPOCH: ${{ needs.prepare.outputs.ready_epoch }}
+          SKIP_WHEEL_BUILD: ${{ inputs.skip_wheel_build }}
+          PR_MODE: ${{ inputs.pr_mode }}
+          BUILD_RUN_ID: ${{ inputs.build_run_id }}
         run: |
+          if [[ "$PR_MODE" != true && "$SKIP_WHEEL_BUILD" != true ]]; then
+            test "$BUILD_RUN_ID" = "$GITHUB_RUN_ID"
+          fi
           now_epoch="$(date +%s)"
-          queue_s=$(( now_epoch > READY_EPOCH ? now_epoch - READY_EPOCH : 0 ))
-          config="$(mktemp "${RUNNER_TEMP}/git-config.XXXXXX")"
-          wheels="$(mktemp -d "${RUNNER_TEMP}/ppu-recipe-wheels.XXXXXX")"
+          ready_epoch="${READY_EPOCH:-0}"
+          if [[ ! "$ready_epoch" =~ ^[0-9]+$ ]]; then
+            ready_epoch=0
+          fi
+          queue_s=$(( ready_epoch > 0 && now_epoch > ready_epoch ? now_epoch - ready_epoch : 0 ))
+
+          if command -v python3 >/dev/null 2>&1; then
+            log_dir="$(python3 -c 'import os, tempfile; p = os.path.realpath(tempfile.mkdtemp(prefix="ppu-k8s-log-")); os.chmod(p, 0o700); print(p)')"
+            art_nonce="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+          else
+            base="$(cd -P -- "${TMPDIR:-/tmp}" && pwd -P)"
+            log_dir="$(mktemp -d "${base}/ppu-k8s-log-XXXXXX")"
+            chmod 0700 "${log_dir}"
+            art_nonce="$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
+          fi
+          test -n "${log_dir}" && test -d "${log_dir}"
+          [[ "${art_nonce}" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::Failed to generate artifact nonce"; exit 1; }
+          echo "::add-mask::${log_dir}"
+          echo "::add-mask::${art_nonce}"
+
           artifacts="$(mktemp -d "${RUNNER_TEMP}/ppu-recipe-artifacts.XXXXXX")"
           public="$(mktemp -d "${RUNNER_TEMP}/ppu-recipe-public.XXXXXX")"
           source_rel=".ppu-recipe-source-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           source="${GITHUB_WORKSPACE}/${source_rel}"
           trusted_rel=".ppu-recipe-trusted-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           trusted="${GITHUB_WORKSPACE}/${trusted_rel}"
-          printf '::add-mask::%s\n' "$config" "$wheels" "$artifacts" "$public" "$source" "$trusted"
+          wheels_rel=".ppu-recipe-wheels-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          wheels="${GITHUB_WORKSPACE}/${wheels_rel}"
+          printf '::add-mask::%s\n' "$artifacts" "$public" "$source" "$trusted" "$wheels"
+          mkdir -p "${wheels}"
           {
-            printf 'GIT_CONFIG_GLOBAL=%s\n' "$config"
-            printf 'wheels=%s\n' "$wheels"
+            printf 'log_dir=%s\n' "$log_dir"
+            printf 'art_nonce=%s\n' "$art_nonce"
             printf 'artifacts=%s\n' "$artifacts"
             printf 'public=%s\n' "$public"
             printf 'source_rel=%s\n' "$source_rel"
             printf 'source=%s\n' "$source"
             printf 'trusted_rel=%s\n' "$trusted_rel"
             printf 'trusted=%s\n' "$trusted"
+            printf 'wheels_rel=%s\n' "$wheels_rel"
+            printf 'wheels=%s\n' "$wheels"
             printf 'queue_s=%s\n' "$queue_s"
           } >> "$GITHUB_OUTPUT"
-          printf 'GIT_CONFIG_GLOBAL=%s\n' "$config" >> "$GITHUB_ENV"
 
       - name: Require disabled cache access
         uses: actions/github-script@v7
@@ -226,10 +273,28 @@ jobs:
           persist-credentials: false
 
       - name: Verify trusted CI revision
+        id: verify-trusted
         env:
           EXPECTED_SHA: ${{ github.sha }}
           TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
         run: test "$(git -c safe.directory="$TRUSTED_DIR" -C "$TRUSTED_DIR" rev-parse HEAD)" = "$EXPECTED_SHA"
+
+      - name: Resolve expected upstream commit
+        id: upstream
+        env:
+          SOURCE_DIR: ${{ steps.runtime.outputs.source }}
+          VLLM_REF_OVERRIDE: ${{ inputs.vllm_ref }}
+        run: |
+          verified="$(tr -d '[:space:]' < "${SOURCE_DIR}/.github/vllm-main-verified.commit")"
+          [[ "${verified}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid upstream pin"; exit 1; }
+          expected="${VLLM_REF_OVERRIDE:-${verified}}"
+          [[ "${expected}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid upstream ref override"; exit 1; }
+          candidate=""
+          if [[ "${expected}" != "${verified}" ]]; then
+            candidate="${expected}"
+          fi
+          echo "expected=${expected}" >> "$GITHUB_OUTPUT"
+          echo "candidate=${candidate}" >> "$GITHUB_OUTPUT"
 
       - name: Download CI-built wheels
         if: '!inputs.skip_wheel_build'
@@ -241,70 +306,90 @@ jobs:
           repository: ${{ github.repository }}
           github-token: ${{ github.token }}
 
-      - name: Set the CI runtime image
-        if: github.event_name != 'pull_request'
-        shell: bash
-        env:
-          TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
-        run: |
-          python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_ci_images.py" --github-env "$GITHUB_ENV"
+      - name: Provision trusted runner tools
+        id: tools
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          update-environment: false
 
-      - name: Run recipe model sanity and micro-E2E in the PPU runtime container
-        id: recipe
+      - name: Set the CI runtime image
+        id: runtime-image
         env:
-          TRUSTED_CI_DIR: ${{ steps.runtime.outputs.trusted }}
-          PPU_CI_SOURCE_DIR: ${{ steps.runtime.outputs.source }}
+          PPU_CI_MANIFEST_PULL_AUTH: ${{ secrets.PPU_CI_MANIFEST_PULL_AUTH }}
+          PR_CANDIDATE: ${{ inputs.selected_matrix != '' }}
+          PPU_CI_RECIPE_HARDWARE: ${{ inputs.hardware }}
+          MODEL_ID: ${{ matrix.model.model_id }}
+          TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
+          PPU_CI_RUNTIME_VERSION: ${{ inputs.runtime_version }}
+          PPU_CI_RUNTIME_IMAGE_REPO: ""
+          PPU_CI_RUNTIME_IMAGE_REPO_V034: ""
+          PPU_CI_RUNTIME_IMAGE_TAG: ${{ inputs.image_tag }}
+          PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ inputs.image_digest }}
+        run: |
+          python3 -I "$TRUSTED_DIR/scripts/ci/ppu_ci_images.py" --recipe-image --github-output "$GITHUB_OUTPUT"
+          bash "$TRUSTED_DIR/scripts/ci/ppu_k8s_pod_entrypoint.sh" recipe-mounts
+
+      - name: Run Nightly Recipe on K8s PPU cluster
+        id: recipe
+        uses: t-head/ci-infra/cluster-run@3661b2f715e378431ea06f2124fb0e78b4c1c20b
+        env:
+          SAIL_K8S_SOURCE_REL: ${{ steps.runtime.outputs.source_rel }}
+          SAIL_K8S_TRUSTED_REL: ${{ steps.runtime.outputs.trusted_rel }}
+          SAIL_K8S_WHEELS_REL: ${{ steps.runtime.outputs.wheels_rel }}
+          SAIL_K8S_ART_NONCE: ${{ steps.runtime.outputs.art_nonce }}
           PPU_CI_SOURCE_SHA: ${{ inputs.pr_head_sha || github.sha }}
-          PPU_CI_WHEELS_DIR: ${{ !inputs.skip_wheel_build && steps.runtime.outputs.wheels || '' }}
-          PPU_CI_ARTIFACT_DIR: ${{ steps.runtime.outputs.artifacts }}
           PPU_CI_DEVICE_COUNT: ${{ matrix.model.ppu_count }}
           PPU_CI_REQUIRE_PR_ARTIFACT: ${{ inputs.pr_mode }}
           PPU_CI_WHEEL_SOURCE_SHA: ${{ !inputs.skip_wheel_build && (inputs.wheel_source_sha || inputs.pr_head_sha || github.sha) || '' }}
-          PPU_CI_SKIP_WHEEL_INSTALL: ${{ inputs.skip_wheel_build == true }}
-          PPU_CI_RUNTIME_VERSION: ${{ inputs.runtime_version }}
-          PPU_CI_RUNTIME_IMAGE_TAG: ${{ inputs.image_tag }}
-          PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ inputs.image_digest }}
-          VLLM_REF_OVERRIDE: ${{ inputs.vllm_ref }}
+          PPU_CI_EXPECTED_VLLM_COMMIT: ${{ steps.upstream.outputs.expected }}
+          PPU_CI_CANDIDATE_UPSTREAM_COMMIT: ${{ steps.upstream.outputs.candidate }}
           MODEL_ID: ${{ matrix.model.model_id }}
           RECIPE_PATH: ${{ matrix.model.recipe_path }}
           POLICY_PATH: ${{ matrix.model.policy_path }}
           TIER: ${{ inputs.light_perf && 'light_perf' || 'model_sanity' }}
+          VARIANT: ${{ matrix.model.variant || '' }}
           PRESET: ${{ matrix.model.preset || '' }}
+          PPU_CI_RECIPE_HARDWARE: ${{ inputs.hardware }}
+          PPU_CI_SKIP_WHEEL_INSTALL: ${{ inputs.skip_wheel_build }}
+          PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ steps.runtime-image.outputs.digest }}
           PPU_CI_QUEUE_S: ${{ steps.runtime.outputs.queue_s }}
-        run: |
-          umask 077
-          python3 -I - >"${PPU_CI_ARTIFACT_DIR}/launcher.log" 2>&1 <<'PY'
-          import os
-          from pathlib import Path
+          SAIL_K8S_RECIPE_TIMEOUT_MINUTES: ${{ !inputs.light_perf && (inputs.hardware == 'zhenwu_810e' && (matrix.model.key == 'minimax-m3-810e' || matrix.model.key == 'minimax-m3.1-flash-810e') && '195' || '110') || '' }}
+        with:
+          namespace: ppu-sched
+          nnodes: 0
+          nproc_per_node: ${{ matrix.model.ppu_count }}
+          node_selector: board-type=${{ inputs.hardware == 'zhenwu_810e' && 'OAM-810E' || 'ZW-M890P' }}
+          image: ${{ steps.runtime-image.outputs.image }}
+          timeout_minutes: ${{ inputs.hardware == 'zhenwu_810e' && (matrix.model.key == 'minimax-m3-810e' || matrix.model.key == 'minimax-m3.1-flash-810e') && 120 || 210 }}
+          execution_timeout_minutes: ${{ inputs.hardware == 'zhenwu_810e' && (matrix.model.key == 'minimax-m3-810e' || matrix.model.key == 'minimax-m3.1-flash-810e') && 210 || 120 }}
+          source_dir: /workspace/staged
+          log_dir: ${{ steps.runtime.outputs.log_dir }}
+          default_nas_mounts: none
+          host_volumes: ${{ steps.runtime-image.outputs.volumes }}
+          container_options: |
+            shm_size: 32Gi
+          command: |
+            bash "${SOURCE_DIR}/${SAIL_K8S_TRUSTED_REL}/scripts/ci/ppu_k8s_pod_entrypoint.sh" recipe-sanity
 
-          trusted = os.environ.get("TRUSTED_CI_DIR") or os.environ["PPU_CI_SOURCE_DIR"]
-          wrapper = os.path.join(trusted, "scripts", "ci", "ppu_runtime_container.sh")
-          keep_github = {"GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"}
-          blocked_prefixes = ("ACTIONS_", "INPUT_", "STATE_", "RUNNER_")
-          child = {
-              key: value
-              for key, value in os.environ.items()
-              if not key.startswith(blocked_prefixes)
-              and (not key.startswith("GITHUB_") or key in keep_github)
-              and key not in {"TRUSTED_CI_DIR", "VLLM_REF_OVERRIDE"}
-          }
-          override = os.environ.get("VLLM_REF_OVERRIDE", "").strip()
-          if override:
-              verified = (
-                  Path(os.environ["PPU_CI_SOURCE_DIR"])
-                  .joinpath(".github", "vllm-main-verified.commit")
-                  .read_text(encoding="utf-8")
-                  .strip()
-              )
-              child["PPU_CI_EXPECTED_VLLM_COMMIT"] = override
-              if override != verified:
-                  child["PPU_CI_CANDIDATE_UPSTREAM_COMMIT"] = override
-          os.execvpe("bash", ["bash", wrapper, "recipe-sanity"], child)
-          PY
+      - name: Collect and validate K8s pod artifacts
+        id: collect
+        if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success' && steps.tools.outcome == 'success'
+        env:
+          LOG_DIR: ${{ steps.runtime.outputs.log_dir }}
+          JOB_NAME: ${{ steps.recipe.outputs.job_name }}
+          ART_NONCE: ${{ steps.runtime.outputs.art_nonce }}
+          PPU_CI_ARTIFACT_DIR: ${{ steps.runtime.outputs.artifacts }}
+          WORKER_OUTCOME: ${{ steps.recipe.outcome }}
+          TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
+          TIER: ${{ inputs.light_perf && 'light_perf' || 'model_sanity' }}
+          ARTIFACT_MODE: recipe-sanity
+        run: |
+          python3 -I "$TRUSTED_DIR/scripts/ci/ppu_k8s_recipe_collect.py"
 
       - name: Retain private recipe results on the runner
         id: retain
-        if: always() && steps.runtime.outcome == 'success'
+        if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success' && steps.tools.outcome == 'success' && (steps.recipe.outcome != 'skipped' || steps.collect.outcome == 'failure')
         env:
           TRUSTED_CI_DIR: ${{ steps.runtime.outputs.trusted }}
           PPU_CI_SOURCE_DIR: ${{ steps.runtime.outputs.source }}
@@ -312,16 +397,18 @@ jobs:
           PPU_CI_ARTIFACT_DIR: ${{ steps.runtime.outputs.artifacts }}
           TIER: ${{ inputs.light_perf && 'light_perf' || 'model_sanity' }}
           MODEL_KEY: ${{ matrix.model.key }}
-          RECIPE_OUTCOME: ${{ steps.recipe.outcome }}
+          LOG_DIR: ${{ steps.runtime.outputs.log_dir }}
+          JOB_NAME: ${{ steps.recipe.outputs.job_name }}
+          RECIPE_OUTCOME: ${{ steps.collect.outcome == 'failure' && 'failure' || steps.recipe.outcome }}
         run: |
           umask 077
           python3 -I "${TRUSTED_CI_DIR:-$PPU_CI_SOURCE_DIR}/scripts/ci/ppu_recipe_retention.py"
 
       - name: Publish public recipe sanity summary
         id: publish
-        if: always() && steps.runtime.outcome == 'success' && !inputs.light_perf
+        if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success' && steps.tools.outcome == 'success' && !inputs.light_perf
         env:
-          RECIPE_OUTCOME: ${{ steps.recipe.outcome }}
+          RECIPE_OUTCOME: ${{ steps.collect.outcome == 'failure' && 'failure' || steps.recipe.outcome }}
           RETENTION_OUTCOME: ${{ steps.retain.outcome }}
           RETENTION: ${{ steps.retain.outputs.retention }}
           TRUSTED_CI_DIR: ${{ steps.runtime.outputs.trusted }}
@@ -330,6 +417,7 @@ jobs:
           PRIVATE_DIR: ${{ steps.runtime.outputs.artifacts }}
           PUBLIC_DIR: ${{ steps.runtime.outputs.public }}
           TIER: model_sanity
+          CLUSTER_QUEUE_S: ${{ steps.recipe.outputs.queue_duration_seconds }}
         run: |
           case "$RECIPE_OUTCOME" in
             success) if [[ "$RETENTION_OUTCOME" == success ]]; then status=pass; else status=fail; fi ;;
@@ -339,7 +427,7 @@ jobs:
           esac
           case "$RETENTION" in
             retained|not_configured|failed) retention="$RETENTION" ;;
-            *) retention=failed ;;
+            *) if [[ "$status" == not_run && "$RETENTION_OUTCOME" == skipped ]]; then retention=not_configured; else retention=failed; fi ;;
           esac
           reason=not_applicable
           if [[ "$RECIPE_OUTCOME" == failure ]]; then
@@ -353,7 +441,6 @@ jobs:
                 ;;
             esac
           fi
-          printf 'Recipe sanity: %s\nretention: %s\nfailure_reason: %s\n' "$status" "$retention" "$reason"
           python3 -I - "$status" "$retention" "$reason" <<'PY'
           import json
           import os
@@ -475,6 +562,21 @@ jobs:
               "baseline_completeness": baseline,
               "micro_e2e": verdict(private.get("micro_e2e_passed")),
           }
+          if public["status"] == "pass":
+              g = public["gsm8k"]
+              if not (g["gate"] == "pass" and g["evaluated_samples"] == g["expected_samples"] == 1319 and
+                      all(g[k] is not None for k in ("score", "minimum_score", "golden_score")) and
+                      g["minimum_score"] <= g["score"] and (g["maximum_score"] is None or g["score"] <= g["maximum_score"])):
+                  public.update(status="fail", failure_reason="gsm8k_gate_failed")
+              elif public["micro_e2e"] != "pass":
+                  public.update(status="fail", failure_reason="micro_e2e_failed")
+          print(f"Recipe sanity: {public['status']}\nretention: {public['retention']}\nfailure_reason: {public['failure_reason']}")
+          if os.environ.get("GITHUB_OUTPUT"):
+              with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                  print("status=" + public["status"], file=output)
+          cluster_queue = os.environ.get("CLUSTER_QUEUE_S", "")
+          if re.fullmatch(r"[0-9]{1,5}", cluster_queue):
+              public["timings"]["queue_s"] = min(86400, (public["timings"]["queue_s"] or 0) + int(cluster_queue))
           if install_mode is not None:
               public["install_mode"] = install_mode
           if raw_digest is not None:
@@ -515,11 +617,42 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Prepare allowlisted golden candidate
+        id: candidate
+        if: always() && !inputs.light_perf && steps.collect.outcome == 'success' && steps.publish.outcome == 'success'
+        env:
+          PYTHON_BIN: ${{ steps.tools.outputs.python-path }}
+          TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
+          PRIVATE_DIR: ${{ steps.runtime.outputs.artifacts }}
+          PUBLIC_DIR: ${{ steps.runtime.outputs.public }}
+          GOLDEN_KEY: ${{ matrix.model.golden_model_key }}
+          CHECKPOINT: ${{ matrix.model.model_id }}
+          HARDWARE: ${{ inputs.hardware }}
+        run: |
+          if [[ -f "$PRIVATE_DIR/results/gsm8k.pending-review.json" ]]; then
+            py="${PYTHON_BIN:-python3}"
+            py_env=()
+            if [[ -n "${PYTHON_BIN:-}" ]]; then
+              py_env=(env "LD_LIBRARY_PATH=$(dirname "$(dirname "$PYTHON_BIN")")/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}")
+            fi
+            "${py_env[@]}" "$py" -I -m pip install --no-cache-dir PyYAML==6.0.3
+            "${py_env[@]}" "$py" -I "$TRUSTED_DIR/scripts/ci/ppu_recipe_candidate.py"
+          fi
+
+      - name: Upload golden candidate for review
+        if: always() && steps.candidate.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: recipe-model-sanity-public-${{ matrix.model.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.runtime.outputs.public }}/gsm8k.pending-review.json
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Publish public light perf summary
         id: publish-light-perf
-        if: always() && steps.runtime.outcome == 'success' && inputs.light_perf
+        if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success' && steps.tools.outcome == 'success' && inputs.light_perf
         env:
-          RECIPE_OUTCOME: ${{ steps.recipe.outcome }}
+          RECIPE_OUTCOME: ${{ steps.collect.outcome == 'failure' && 'failure' || steps.recipe.outcome }}
           RETENTION_OUTCOME: ${{ steps.retain.outcome }}
           TRUSTED_CI_DIR: ${{ steps.runtime.outputs.trusted }}
           PRIVATE_DIR: ${{ steps.runtime.outputs.artifacts }}
@@ -537,6 +670,10 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Enforce model sanity verdict
+        if: always() && steps.publish.outcome == 'success' && steps.publish.outputs.status != 'pass'
+        run: exit 1
+
       - name: Enforce light perf verdict
         if: always() && steps.publish-light-perf.outcome == 'success' && steps.publish-light-perf.outputs.status != 'pass'
         run: exit 1
@@ -547,10 +684,11 @@ jobs:
         shell: bash
         env:
           SOURCE_REL: ${{ steps.runtime.outputs.source_rel }}
+          WHEELS_REL: ${{ steps.runtime.outputs.wheels_rel }}
           TRUSTED_REL: ${{ steps.runtime.outputs.trusted_rel }}
         run: |
           : "${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is required}"
-          for rel in "${SOURCE_REL:-}" "${TRUSTED_REL:-}"; do
+          for rel in "${SOURCE_REL:-}" "${TRUSTED_REL:-}" "${WHEELS_REL:-}"; do
             [[ -n "$rel" ]] || continue
             if [[ ! "$rel" =~ ^\.ppu-[a-z0-9-]+-[0-9]+-[0-9]+$ ]]; then
               echo "::warning::Skipping unexpected checkout path: $rel" >&2

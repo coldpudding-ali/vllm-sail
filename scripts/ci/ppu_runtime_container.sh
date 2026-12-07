@@ -3,9 +3,9 @@
 # Run wheel validation in an isolated PPU runtime container.
 set -Eeuo pipefail
 
-mode=${1:?Usage: ppu_runtime_container.sh pin-ut|model-test|model-accuracy|kernel-perf|upstream-reuse|recipe-sanity}
+mode=${1:?Usage: ppu_runtime_container.sh pin-ut|model-test|kernel-perf|upstream-reuse|recipe-sanity}
 case "${mode}" in
-    pin-ut|model-test|model-accuracy|kernel-perf|upstream-reuse|recipe-sanity) ;;
+    pin-ut|model-test|kernel-perf|upstream-reuse|recipe-sanity) ;;
     *) printf 'Unknown runtime mode: %s\n' "${mode}" >&2; exit 2 ;;
 esac
 
@@ -48,8 +48,8 @@ if [[ -n "${candidate_vllm_commit}" ]]; then
     fi
 fi
 if [[ "${skip_wheel_install}" == "true" ]]; then
-    [[ "${mode}" == "recipe-sanity" || "${mode}" == "model-accuracy" ]] || {
-        echo "PPU_CI_SKIP_WHEEL_INSTALL is only supported for recipe-sanity and model-accuracy" >&2
+    [[ "${mode}" == "recipe-sanity" ]] || {
+        echo "PPU_CI_SKIP_WHEEL_INSTALL is only supported for recipe-sanity" >&2
         exit 2
     }
     [[ "${PPU_CI_REQUIRE_PR_ARTIFACT}" == "false" ]] || {
@@ -322,74 +322,6 @@ case "${mode}" in
         create+=(
             --entrypoint bash "${image_id}"
             /source/scripts/ci/ppu_e2e_smoke.sh
-        )
-        ;;
-    model-accuracy)
-        : "${GSM8K_DATASET_PATH:?GSM8K_DATASET_PATH is required for model-accuracy}"
-        : "${PPU_CI_HF_HOME:?PPU_CI_HF_HOME is required for model-accuracy}"
-        : "${PPU_CI_DG_CACHE_DIR:?PPU_CI_DG_CACHE_DIR is required for model-accuracy}"
-        : "${MODEL_KEY:?MODEL_KEY is required for model-accuracy}"
-        : "${MODEL_ID:?MODEL_ID is required for model-accuracy}"
-        # Several cases may share one checkpoint; only the label differs.
-        case_id="${CASE_ID:-${MODEL_KEY}}"
-        hf_home=$(realpath "${PPU_CI_HF_HOME}")
-        gsm8k_dataset=$(realpath "${GSM8K_DATASET_PATH}")
-        dg_cache_root=$(realpath "${PPU_CI_DG_CACHE_DIR}")
-        [[ -d "${hf_home}" ]] || {
-            echo "PPU_CI_HF_HOME is not a directory" >&2
-            exit 2
-        }
-        [[ -d "${gsm8k_dataset}" ]] || {
-            echo "GSM8K_DATASET_PATH is not a directory" >&2
-            exit 2
-        }
-        [[ -d "${dg_cache_root}" ]] || {
-            echo "PPU_CI_DG_CACHE_DIR is not a directory" >&2
-            exit 2
-        }
-        # DeepGEMM compiles its kernels on first use and caches the binaries so
-        # the next start can skip the JIT pass. Left unset it writes under
-        # VLLM_CACHE_ROOT, i.e. inside the container's writable layer, which
-        # docker rm discards -- so every case of this lane recompiled from
-        # scratch. Point it at the shared host root instead.
-        #
-        # One root serves every case and every image: deep_gemm keys the cache
-        # by the toolchain that produced the binaries itself, so a stale entry
-        # cannot be mistaken for a hit.
-        #
-        # Two names because deep_gemm reads DG_JIT_CACHE_DIR while the PPU SDK
-        # builds also honour the older DG_CACHE_DIR, exactly like the vendor
-        # recipes which export both. Pin them at one directory.
-        model_snapshot=$(resolve_snapshot "${MODEL_ID}")
-        create+=(
-            --shm-size=32g
-            --mount "type=bind,source=${hf_home},target=${hf_home},readonly"
-            --mount "type=bind,source=${gsm8k_dataset},target=${gsm8k_dataset},readonly"
-            --mount "type=bind,source=${dg_cache_root},target=${dg_cache_root}"
-            --env HF_HOME="${hf_home}"
-            --env HF_MODULES_CACHE="${hf_modules_cache}"
-            --env HF_HUB_OFFLINE=1
-            --env TRANSFORMERS_OFFLINE=1
-            --env DG_JIT_CACHE_DIR="${dg_cache_root}"
-            --env DG_CACHE_DIR="${dg_cache_root}"
-            --env MODEL_ID="${MODEL_ID}"
-            --env GSM8K_DATASET_PATH="${gsm8k_dataset}"
-            --env MODEL_KEY="${MODEL_KEY}"
-            --env CASE_ID="${case_id}"
-            --env SERVER_CMD="${SERVER_CMD:-}"
-            --env SERVER_ENV="${SERVER_ENV:-}"
-            --env RESULTS_DIR=/artifacts
-            --env UPDATE_GOLDEN="${UPDATE_GOLDEN:-0}"
-            --env THRESHOLD="${THRESHOLD:-0.9}"
-            --env RECORD_LEGACY_ACCURACY="${PPU_CI_RECORD_LEGACY_ACCURACY:-false}"
-            --env VLLM_PORT="${VLLM_PORT:-9985}"
-            --env VLLM_USE_RUST_FRONTEND=0
-            --env VLLM_USE_RUST_BENCH=0
-        )
-        mount_snapshot_if_external "${model_snapshot}"
-        create+=(
-            --entrypoint bash "${image_id}"
-            "${container_ci_dir}/ppu_e2e_accuracy.sh"
         )
         ;;
     kernel-perf)

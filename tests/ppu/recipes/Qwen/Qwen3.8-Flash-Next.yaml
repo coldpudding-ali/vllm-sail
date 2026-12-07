@@ -135,6 +135,8 @@ variants:
     extra_args:
       - --tensor-parallel-size
       - "8"
+      - --moe-backend
+      - auto
     extra_env: {}
 hardware_overrides:
   zhenwu_m890:

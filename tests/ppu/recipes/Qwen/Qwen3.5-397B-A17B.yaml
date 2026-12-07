@@ -76,13 +76,20 @@ variants:
   w8a8_int8:
     precision: w8a8_int8
     hardware: zhenwu_810e
+    topology:
+      kind: single_node
+      nodes: 1
+      devices_per_node: 16
     assets:
       model: qwen3.5-397b-a17b-w8a8-int8
       tokenizer: qwen3.5-397b-a17b-w8a8-int8
     hf_model_id: T-HEAD/Qwen3.5-397B-A17B-W8A8-INT8
     golden_model_key: qwen3_5_397b_a17b_w8a8_int8
     served_name: qwen3.5-397b-a17b-w8a8-int8
-    extra_args: []
+    extra_args:
+      - --tensor-parallel-size
+      - "16"
+      - --enable-expert-parallel
     extra_env: {}
 hardware_overrides:
   zhenwu_m890:
@@ -120,5 +127,6 @@ presets:
       VLLM_PROCESS_GROUP_TIMEOUT_M: "60"
 notes: >-
   Static catalog recipe for Qwen/Qwen3.5-397B-A17B covering Zhenwu M890 MXFP4
-  and FP8 alongside Zhenwu 810E W8A8 INT8, with prefill (TP8 without MTP),
-  decode (TP8 with MTP), and single-node DP8+EP dp_ep_low_latency presets.
+  and FP8 at TP8 alongside Zhenwu 810E W8A8 INT8 at TP16+EP. The prefill
+  preset disables MTP, decode enables MTP, and dp_ep_low_latency selects
+  single-node DP8+EP on Zhenwu M890.

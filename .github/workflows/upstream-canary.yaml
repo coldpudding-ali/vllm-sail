@@ -544,11 +544,6 @@ jobs:
             --sail-commit "${GITHUB_SHA}" \
             --vllm-commit "${TARGET_SHA}" >/dev/null
 
-          python3 -m pip install -q --no-deps --force-reinstall \
-            /tmp/post-merge-wheels/vllm/*.whl \
-            /tmp/post-merge-wheels/vllm-sail/*.whl
-          python3 -m pip install -q --index-url "${SAIL_PIP_INDEX_URL}" -r requirements/dev.txt
-
           baseline_arg=()
           if [[ -f /tmp/post-merge-route/cursor.json ]]; then
             cp /tmp/post-merge-route/cursor.json /tmp/post-merge-cpu/prev-baseline.json
@@ -556,16 +551,53 @@ jobs:
           fi
 
           set +e
-          python3 scripts/ci/ppu_upstream_post_merge.py cpu-check \
+          python3 scripts/ci/ppu_upstream_post_merge.py install-cpu-deps \
             --vllm-src /tmp/vllm-src \
             --sail-root "$PWD" \
-            --target-sha "${TARGET_SHA}" \
-            "${baseline_arg[@]}" \
+            --pip-index-url "${SAIL_PIP_INDEX_URL}" \
             --output-json /tmp/post-merge-cpu/cpu-result.json
           rc=$?
+          if [[ "$rc" -eq 0 ]]; then
+            python3 -m pip install -q --no-deps --force-reinstall \
+              /tmp/post-merge-wheels/vllm/*.whl \
+              /tmp/post-merge-wheels/vllm-sail/*.whl
+            wheel_rc=$?
+            if [[ "$wheel_rc" -ne 0 ]]; then
+              python3 - <<'PY' || true
+          import json
+          from pathlib import Path
+          out = Path("/tmp/post-merge-cpu/cpu-result.json")
+          out.parent.mkdir(parents=True, exist_ok=True)
+          out.write_text(
+              json.dumps(
+                  {
+                      "is_public_plugin_interface": False,
+                      "stage": "wheel_build",
+                      "status": "infra_error",
+                      "target_signature": "none",
+                  },
+                  indent=2,
+                  sort_keys=True,
+              )
+              + "\n",
+              encoding="utf-8",
+          )
+          PY
+              rc=2
+            fi
+          fi
+          if [[ "$rc" -eq 0 ]]; then
+            python3 scripts/ci/ppu_upstream_post_merge.py cpu-check \
+              --vllm-src /tmp/vllm-src \
+              --sail-root "$PWD" \
+              --target-sha "${TARGET_SHA}" \
+              "${baseline_arg[@]}" \
+              --output-json /tmp/post-merge-cpu/cpu-result.json
+            rc=$?
+          fi
           set -e
 
-          if [[ "$rc" -ne 0 && ( ( -n "${LAST_GREEN_SHA}" && "${LAST_GREEN_SHA}" != "${TARGET_SHA}" ) || -n "${FALLBACK_GREEN_SHAS}" ) ]]; then
+          if [[ "$rc" -ne 0 && "$rc" -ne 2 && -f /tmp/post-merge-cpu/cpu-result.json && ( ( -n "${LAST_GREEN_SHA}" && "${LAST_GREEN_SHA}" != "${TARGET_SHA}" ) || -n "${FALLBACK_GREEN_SHAS}" ) ]]; then
             python3 -m pip install -q --index-url "${SAIL_PIP_INDEX_URL}" -r requirements/build.txt
             SAIL_ROOT="$PWD"
             export SAIL_ROOT
@@ -579,6 +611,7 @@ jobs:
               python3 "${SAIL_ROOT}/scripts/ci/ppu_upstream_post_merge.py" cpu-bisect-probe \
                 --vllm-repo /tmp/vllm-src \
                 --sail-root "${SAIL_ROOT}" \
+                --sail-wheels-dir /tmp/post-merge-wheels/vllm-sail \
                 --candidate-sha "${CANDIDATE_SHA}" \
                 --verified-pin-file "${SAIL_ROOT}/.github/vllm-main-verified.commit" \
                 "${base_arg[@]}" \
@@ -1077,6 +1110,8 @@ jobs:
       needs.build.result == 'success' &&
       needs.cpu-fast-check.result == 'success'
     uses: ./.github/workflows/_ppu-recipe-model-sanity.yaml
+    secrets:
+      PPU_CI_MANIFEST_PULL_AUTH: ${{ secrets.PPU_CI_MANIFEST_PULL_AUTH }}
     permissions:
       contents: read
       actions: read
