@@ -1155,10 +1155,11 @@ def test_gate6_upstream_canary_workflow_three_gears_contract():
         "group": "upstream-post-merge-ppu-slot",
         "cancel-in-progress": False,
     }
-    assert wf["concurrency"] == {
-        "group": "upstream-post-merge-state",
-        "cancel-in-progress": False,
-    }
+    assert wf["concurrency"]["cancel-in-progress"] is False
+    assert "PPU_UPSTREAM_CANARY_SCHEDULE_DISABLED" in wf["concurrency"]["group"]
+    assert "upstream-post-merge-state" in wf["concurrency"]["group"]
+    assert "PPU_UPSTREAM_CANARY_SCHEDULE_DISABLED" in jobs["route"]["if"]
+    assert "PPU_UPSTREAM_CANARY_SCHEDULE_DISABLED" in jobs["publish-and-triage"]["if"]
     assert jobs["build"]["with"]["diagnostics_mode"] == "public"
     assert jobs["build"]["with"]["resolve_native_donors"] is True
     assert "ppu-build-and-test.yaml" not in wf_raw
@@ -11284,3 +11285,447 @@ raise SystemExit(0)
             )
             assert res_meta["status"] == "infra_error"
             assert res_meta["stage"] == "wheel_build"
+
+
+@pytest.mark.parametrize(
+    "username", ["ciuser", "alice%40alibaba-inc.com", "alice%40ci.alibaba-inc.com"]
+)
+def test_install_cpu_deps_timeout_redacts_index_userinfo(
+    tmp_path, capsys, monkeypatch, username
+):
+    (tmp_path / "requirements").mkdir()
+    (tmp_path / "requirements" / "dev.txt").touch()
+    output = tmp_path / "deps-timeout.json"
+
+    def timeout(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    monkeypatch.setattr(post_merge.subprocess, "run", timeout)
+    rc = post_merge.install_cpu_fast_check_deps(
+        vllm_src=tmp_path,
+        sail_root=tmp_path,
+        output_json=output,
+        pip_index_url=f"https://{username}:supersecret@pypi.example.com/simple",
+        python_exe="python3",
+    )
+    assert rc == 2
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    for text in (
+        capsys.readouterr().err,
+        payload["error_summary"],
+        payload["traceback_excerpt"],
+    ):
+        assert "TimeoutExpired" in text
+        assert "'<redacted:credential_or_token>pypi.example.com/simple'" in text
+        assert "supersecret" not in text
+        assert username not in text
+        post_merge.assert_zero_sensitive_leaks(text)
+
+
+@pytest.mark.parametrize("option", ["-u", "--user"])
+def test_curl_quoted_user_redacts_entire_comma_password(option):
+    argv = ["curl", option, "build:curlsecret,tailsecret"]
+    text = post_merge._sanitize_diagnostic_text(
+        f"{argv} ['python3', '-u', 'script.py']"
+    )
+    assert "<redacted:credential_or_token>" in text
+    assert "curlsecret" not in text
+    assert "tailsecret" not in text
+    assert "['python3', '-u', 'script.py']" in text
+
+
+def test_cpu_checks_emit_sanitized_tracebacks_and_keep_pass_schema(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify CPU fast check, deps install, bisect probe, and bisect forward sanitized tracebacks cleanly."""
+    monkeypatch.setattr(post_merge, "_PIP_RETRY_BASE_S", 0.0, raising=False)
+    monkeypatch.setenv("VLLM_TARGET_DEVICE", "empty")
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "0")
+
+    sail_root = tmp_path / "sail"
+    (sail_root / "requirements").mkdir(parents=True)
+    (sail_root / "requirements" / "dev.txt").write_text("pytest\n", encoding="utf-8")
+    (sail_root / "tools").mkdir(parents=True)
+    vllm_src = tmp_path / "vllm-src"
+    (vllm_src / "requirements").mkdir(parents=True)
+    (vllm_src / "requirements" / "common.txt").write_text("six\n", encoding="utf-8")
+
+    pin_sha = "a" * 40
+    cand_sha = "b" * 40
+
+    # 1. Step 1 failure in `run_sdk_cpu_fast_check`: sanitized traceback in stderr & JSON
+    fake_reg_py = tmp_path / "fake-reg-py.sh"
+    fake_reg_py.write_text(
+        """#!/usr/bin/env bash
+cat >&2 <<'EOF'
+Traceback (most recent call last):
+  File "/home/runner/work/vllm-sail/vllm-sail/vllm_sail/patch/bugfix/async_llm_shutdown.py", line 40, in install
+    from vllm.v1.engine.async_llm import AsyncLLM
+  File "/tmp/post-merge-wheels/site-packages/vllm/v1/engine/async_llm.py", line 31, in <module>
+    import missing_internal_pkg
+ModuleNotFoundError: No module named 'missing_internal_pkg' from internal.t-head.cn and /tmp/secret-cache
+EOF
+exit 1
+""",
+        encoding="utf-8",
+    )
+    fake_reg_py.chmod(0o755)
+    cpu_fail_out = tmp_path / "cpu-step1-fail.json"
+    capsys.readouterr()
+    rc_step1 = post_merge.run_sdk_cpu_fast_check(
+        vllm_src=vllm_src,
+        sail_root=sail_root,
+        target_sha=cand_sha,
+        verified_pin=pin_sha,
+        output_json=cpu_fail_out,
+        python_exe=str(fake_reg_py),
+    )
+    assert rc_step1 == 1
+    step1_err = capsys.readouterr().err
+    assert "[cpu-fast-check]" in step1_err
+    assert "Traceback (most recent call last):" in step1_err
+    assert "ModuleNotFoundError: No module named 'missing_internal_pkg'" in step1_err
+    assert 'File "vllm_sail/patch/bugfix/async_llm_shutdown.py"' in step1_err
+    assert 'File "<site-packages>/vllm/v1/engine/async_llm.py"' in step1_err
+    assert "t-head.cn" not in step1_err
+    assert "/home/runner" not in step1_err
+    assert "/tmp/secret-cache" not in step1_err
+    post_merge.assert_zero_sensitive_leaks(step1_err)
+
+    step1_raw = cpu_fail_out.read_text(encoding="utf-8")
+    post_merge.assert_zero_sensitive_leaks(step1_raw)
+    step1_payload = json.loads(step1_raw)
+    assert step1_payload["status"] == "fail"
+    assert step1_payload["stage"] == "plugin_registration"
+    assert step1_payload["target_signature"] == "vllm.v1.engine.async_llm"
+    assert step1_payload["error_summary"].startswith(
+        "ModuleNotFoundError: No module named 'missing_internal_pkg'"
+    )
+    assert "Traceback (most recent call last):" in step1_payload["traceback_excerpt"]
+
+    # 2. `status == "pass"` keeps schema free of error_summary / traceback_excerpt
+    pass_out = tmp_path / "cpu-pass.json"
+    (sail_root / "tools" / "check_patch_drift.py").write_text(
+        "import json, sys; from pathlib import Path\n"
+        "p = Path(sys.argv[sys.argv.index('--json-output') + 1])\n"
+        "p.write_text(json.dumps({'known_soft_drifted': [], 'opaque_fingerprints': {}}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    fake_pass_py = tmp_path / "fake-pass-py.sh"
+    fake_pass_py.write_text(
+        f"""#!/usr/bin/env bash
+if [[ "${{1:-}}" == "-c" && "${{2:-}}" == "import sailify" ]]; then
+  exit 1
+fi
+if [[ "${{1:-}}" == "-c" ]]; then
+  exit 0
+fi
+if [[ "${{1:-}}" == "-m" && "${{2:-}}" == "pytest" ]]; then
+  exit 0
+fi
+exec {sys.executable} "$@"
+""",
+        encoding="utf-8",
+    )
+    fake_pass_py.chmod(0o755)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            post_merge, "check_kernel_manifest_compatibility", lambda *_a, **_kw: []
+        )
+        rc_pass = post_merge.run_sdk_cpu_fast_check(
+            vllm_src=vllm_src,
+            sail_root=sail_root,
+            target_sha=pin_sha,
+            verified_pin=pin_sha,
+            output_json=pass_out,
+            python_exe=str(fake_pass_py),
+        )
+    assert rc_pass == 0
+    pass_payload = json.loads(pass_out.read_text(encoding="utf-8"))
+    assert pass_payload["status"] == "pass"
+    assert "error_summary" not in pass_payload
+    assert "traceback_excerpt" not in pass_payload
+
+    # 3. `install_cpu_fast_check_deps` and `run_cpu_bisect_probe` failures emit diagnostics
+    bad_pip_py = tmp_path / "fake-bad-pip.sh"
+    bad_pip_py.write_text(
+        """#!/usr/bin/env bash
+echo "ERROR: No matching distribution found for ghostpkg from host.t-head.cn" >&2
+exit 1
+""",
+        encoding="utf-8",
+    )
+    bad_pip_py.chmod(0o755)
+    deps_fail_out = tmp_path / "deps-fail.json"
+    capsys.readouterr()
+    rc_deps = post_merge.install_cpu_fast_check_deps(
+        vllm_src=vllm_src,
+        sail_root=sail_root,
+        output_json=deps_fail_out,
+        python_exe=str(bad_pip_py),
+    )
+    assert rc_deps == 2
+    assert (
+        "ERROR: No matching distribution found for ghostpkg" in capsys.readouterr().err
+    )
+    deps_payload = json.loads(deps_fail_out.read_text(encoding="utf-8"))
+    assert deps_payload["error_summary"].startswith(
+        "ERROR: No matching distribution found for ghostpkg"
+    )
+    post_merge.assert_zero_sensitive_leaks(deps_fail_out.read_text(encoding="utf-8"))
+
+    # Init small git repo for `run_cpu_bisect_probe` and CLI `bisect`
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.org",
+        "GIT_COMMITTER_EMAIL": "test@example.org",
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    bisect_repo = tmp_path / "bisect-repo"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(bisect_repo)], check=True)
+    (bisect_repo / "requirements").mkdir(parents=True)
+    (bisect_repo / "requirements" / "common.txt").write_text("six\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(bisect_repo), "add", "."], check=True)
+    subprocess.run(
+        ["git", "-C", str(bisect_repo), "commit", "-qm", "base"],
+        check=True,
+        env=git_env,
+    )
+    base_sha = subprocess.check_output(
+        ["git", "-C", str(bisect_repo), "rev-parse", "HEAD"], text=True
+    ).strip()
+    (bisect_repo / "f.txt").write_text("x\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(bisect_repo), "add", "."], check=True)
+    subprocess.run(
+        ["git", "-C", str(bisect_repo), "commit", "-qm", "red"],
+        check=True,
+        env=git_env,
+    )
+    red_sha = subprocess.check_output(
+        ["git", "-C", str(bisect_repo), "rev-parse", "HEAD"], text=True
+    ).strip()
+
+    probe_out = tmp_path / "probe-fail.json"
+    capsys.readouterr()
+    rc_probe = post_merge.run_cpu_bisect_probe(
+        vllm_repo=bisect_repo,
+        sail_root=sail_root,
+        candidate_sha=base_sha,
+        verified_pin=base_sha,
+        pip_index_url="https://mirrors.example/simple",
+        output_json=probe_out,
+        python_exe=str(bad_pip_py),
+    )
+    assert rc_probe == 1
+    assert (
+        "ERROR: No matching distribution found for ghostpkg" in capsys.readouterr().err
+    )
+    probe_payload = json.loads(probe_out.read_text(encoding="utf-8"))
+    assert "ghostpkg" in probe_payload["error_summary"]
+
+    # 4. `bisect` CLI `_shell_probe` forwards sanitized stderr when probe fails
+    init_red = tmp_path / "init-red.json"
+    init_red.write_text(
+        json.dumps(
+            {
+                "status": "fail",
+                "stage": "plugin_registration",
+                "target_signature": "vllm.v1.engine.async_llm",
+                "is_public_plugin_interface": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    bisect_out = tmp_path / "bisect-res.json"
+    probe_script = (
+        "python3 -c 'import json, os, sys; from pathlib import Path; "
+        'sys.stderr.write("Traceback (most recent call last):\\n  File \\"/home/runner/vllm_sail/x.py\\", line 1, in <module>\\nImportError: missing boom from a.t-head.cn\\n"); '
+        'Path(os.environ["PROBE_RESULT_JSON"]).write_text(json.dumps({"status": "fail", "stage": "plugin_registration", "target_signature": "vllm.v1.engine.async_llm"})); '
+        "raise SystemExit(1)'"
+    )
+    capsys.readouterr()
+    rc_bisect = post_merge.main(
+        [
+            "bisect",
+            "--vllm-repo",
+            str(bisect_repo),
+            "--last-green-sha",
+            base_sha,
+            "--red-sha",
+            red_sha,
+            "--probe-cmd",
+            probe_script,
+            "--initial-red-json",
+            str(init_red),
+            "--output-json",
+            str(bisect_out),
+        ]
+    )
+    assert rc_bisect == 0
+    bisect_err = capsys.readouterr().err
+    assert f"[bisect-probe sha={base_sha[:12]}]" in bisect_err
+    assert "ImportError: missing boom" in bisect_err
+    assert "t-head.cn" not in bisect_err
+    assert "/home/runner" not in bisect_err
+
+    # 5. Redaction completeness (URL userinfo, Basic auth, token in target_signature/header)
+    fake_tok = "ghp_" + "AbCdEf0123456789AbCd"
+    leak_reg_py = tmp_path / "fake-leak-reg.sh"
+    leak_reg_py.write_text(
+        f"""#!/usr/bin/env python3
+import sys
+sys.stderr.buffer.write(
+    b"Traceback (most recent call last):\\n"
+    b"  File \\"vllm_sail/patch/x.py\\", line 1\\n"
+    b"RuntimeError: Authorization: Basic dXNlcjpwYXNzMTIz and Basic YWxpY2U6c2VjcmV0 vllm.{fake_tok.encode().decode()} "
+    b"['curl', '-u', 'build:curlsecret123'] ['python3', '-u', 'script.py'] "
+    b"and trailing invalid utf8: \\xff\\n"
+)
+raise SystemExit(1)
+""",
+        encoding="utf-8",
+    )
+    leak_reg_py.chmod(0o755)
+    leak_out = tmp_path / "cpu-leak-check.json"
+    capsys.readouterr()
+    rc_leak = post_merge.run_sdk_cpu_fast_check(
+        vllm_src=vllm_src,
+        sail_root=sail_root,
+        target_sha=cand_sha,
+        verified_pin=pin_sha,
+        output_json=leak_out,
+        python_exe=str(leak_reg_py),
+    )
+    assert rc_leak == 1
+    leak_err = capsys.readouterr().err
+    leak_json_raw = leak_out.read_text(encoding="utf-8")
+    assert "dXNlcjpwYXNzMTIz" not in leak_err
+    assert "dXNlcjpwYXNzMTIz" not in leak_json_raw
+    assert "YWxpY2U6c2VjcmV0" not in leak_err
+    assert "YWxpY2U6c2VjcmV0" not in leak_json_raw
+    assert "curlsecret123" not in leak_err
+    assert "curlsecret123" not in leak_json_raw
+    assert "python3" in leak_err and "script.py" in leak_err
+    assert fake_tok not in leak_err
+    assert fake_tok not in leak_json_raw
+    assert "target_signature=unspecified" in leak_err
+    assert "\ufffd" in json.loads(leak_json_raw)["error_summary"]
+    post_merge.assert_zero_sensitive_leaks(leak_err)
+    post_merge.assert_zero_sensitive_leaks(leak_json_raw)
+
+    # Non-UTF-8 byte in deps install
+    bad_utf8_out = tmp_path / "deps-bad-utf8.json"
+    bad_utf8_pip = tmp_path / "fake-bad-utf8-pip.sh"
+    bad_utf8_pip.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "sys.stderr.buffer.write(b'pip broken bytes \\xff\\n')\n"
+        "raise SystemExit(1)\n",
+        encoding="utf-8",
+    )
+    bad_utf8_pip.chmod(0o755)
+    capsys.readouterr()
+    assert (
+        post_merge.install_cpu_fast_check_deps(
+            vllm_src=vllm_src,
+            sail_root=sail_root,
+            output_json=bad_utf8_out,
+            python_exe=str(bad_utf8_pip),
+        )
+        == 2
+    )
+    assert "\ufffd" in capsys.readouterr().err
+    assert bad_utf8_out.is_file()
+
+    # 6. Previously silent failure paths now emit stderr + diagnostics
+    manifest_fail_out = tmp_path / "cpu-manifest-fail.json"
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            post_merge,
+            "check_kernel_manifest_compatibility",
+            lambda *_a, **_kw: ["missing_tier_a_file:csrc/torch_bindings.cpp"],
+        )
+        capsys.readouterr()
+        rc_manifest = post_merge.run_sdk_cpu_fast_check(
+            vllm_src=vllm_src,
+            sail_root=sail_root,
+            target_sha=pin_sha,
+            verified_pin=pin_sha,
+            output_json=manifest_fail_out,
+            python_exe=str(fake_pass_py),
+        )
+    assert rc_manifest == 1
+    manifest_err = capsys.readouterr().err
+    assert "missing_tier_a_file:csrc/torch_bindings.cpp" in manifest_err
+    manifest_payload = json.loads(manifest_fail_out.read_text(encoding="utf-8"))
+    assert (
+        manifest_payload["error_summary"]
+        == "missing_tier_a_file:csrc/torch_bindings.cpp"
+    )
+
+    empty_wheels_dir = tmp_path / "empty-wheels"
+    empty_wheels_dir.mkdir()
+    missing_whl_py = tmp_path / "fake-ok-pip-py.sh"
+    missing_whl_py.write_text(
+        "#!/usr/bin/env bash\nexit 0\n",
+        encoding="utf-8",
+    )
+    missing_whl_py.chmod(0o755)
+    missing_whl_out = tmp_path / "probe-missing-whl.json"
+    capsys.readouterr()
+    assert (
+        post_merge.run_cpu_bisect_probe(
+            vllm_repo=bisect_repo,
+            sail_root=sail_root,
+            candidate_sha=base_sha,
+            verified_pin=base_sha,
+            sail_wheels_dir=empty_wheels_dir,
+            output_json=missing_whl_out,
+            python_exe=str(missing_whl_py),
+        )
+        == 2
+    )
+    whl_err = capsys.readouterr().err
+    assert "No SAIL wheel" in whl_err
+    assert (
+        "No SAIL wheel"
+        in json.loads(missing_whl_out.read_text(encoding="utf-8"))["error_summary"]
+    )
+
+    # Silent subprocess writing only JSON diagnostic + host path target_signature is forwarded & sanitized
+    silent_probe_cmd = (
+        "python3 -c 'import json, os; from pathlib import Path; "
+        'Path(os.environ["PROBE_RESULT_JSON"]).write_text(json.dumps({'
+        '"status": "fail", "stage": "plugin_registration", '
+        '"target_signature": "/home/runner/secret/mod.py", '
+        '"error_summary": "RuntimeError: silent json diagnostic", '
+        '"traceback_excerpt": "Traceback (most recent call last):\\nRuntimeError: silent json diagnostic"})); '
+        "raise SystemExit(1)'"
+    )
+    capsys.readouterr()
+    assert (
+        post_merge.main(
+            [
+                "bisect",
+                "--vllm-repo",
+                str(bisect_repo),
+                "--last-green-sha",
+                base_sha,
+                "--red-sha",
+                red_sha,
+                "--probe-cmd",
+                silent_probe_cmd,
+                "--initial-red-json",
+                str(init_red),
+                "--output-json",
+                str(bisect_out),
+            ]
+        )
+        == 0
+    )
+    silent_err = capsys.readouterr().err
+    assert "RuntimeError: silent json diagnostic" in silent_err
+    assert "/home/runner" not in silent_err
+    assert "target_signature=unspecified" in silent_err

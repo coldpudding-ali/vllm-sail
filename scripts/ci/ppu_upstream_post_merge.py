@@ -4,7 +4,7 @@
 
 Implements the three-gear post-merge cadence without upstream repository hooks
 or cross-repository write permissions:
-  1. ``probe`` (every 4-6h): SDK-container CPU fast check + sliding-window 1-PPU
+  1. ``probe`` (1x daily): SDK-container CPU fast check + sliding-window 1-PPU
      unified Recipe sanity smoke, with control-first binary search bisection on
      ``(last_green_sha..red_sha]`` when red;
   2. ``daily_pin_bump`` (1x daily): promotes the latest probe-verified upstream
@@ -49,7 +49,7 @@ DEFAULT_UPSTREAM_URL = "https://github.com/vllm-project/vllm.git"
 DEFAULT_VERIFIED_PIN_FILE = REPO_ROOT / ".github" / "vllm-main-verified.commit"
 DEFAULT_RELEASE_TAG_FILE = REPO_ROOT / ".github" / "vllm-release-tag.commit"
 DEFAULT_KERNEL_MANIFEST = REPO_ROOT / "csrc" / "upstream" / "manifest.toml"
-PROBE_CRON = "23 */5 * * *"
+PROBE_CRON = "30 22 * * *"
 DAILY_PIN_CRON = "41 1 * * *"
 
 SHA1_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -340,6 +340,23 @@ PUBLIC_PLUGIN_SYMBOLS: tuple[str, ...] = (
 )
 
 _SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    # Match whole credentials before a domain placeholder can split URL userinfo.
+    (
+        "credential_or_token",
+        re.compile(
+            r"(?:\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b"
+            r"|\bgithub_pat_[A-Za-z0-9_]{20,}\b"
+            r"|\bAKIA[0-9A-Z]{16}\b"
+            r"|\bBearer\s+[A-Za-z0-9._~+/=-]{12,}"
+            r"|\bBasic\s+(?=[A-Za-z0-9._~+/=-]*(?:[a-z][A-Z]|[0-9_~+/=.-]))[A-Za-z0-9._~+/=-]{8,}"
+            r"|(?i:(?:proxy-)?authorization['\"]?\s*[:=]\s*['\"]?(?:Basic|Bearer|Token|Digest)\s+[^\s'\"]{4,})"
+            r"|\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s'\"`<>/@]+@"
+            r"|(?i:(?<![A-Za-z0-9_-])(?:"
+            r"--(?:user|proxy-user)(?:['\"]?\s*[,=]\s*|\s+)['\"]?[^\s'\"\]]+"
+            r"|-[uU](?:['\"]?\s*[,=]\s*|\s+)['\"]?[^\s'\"\]\):]+:[^\s'\"\]]+))"
+            r"|\bQODER_(?:PAT|PERSONAL_ACCESS_TOKEN)\b)"
+        ),
+    ),
     (
         "internal_domain",
         re.compile(
@@ -373,16 +390,6 @@ _SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"|/var/folders/"
             r"|/tmp/[A-Za-z0-9_.-]+"
             r")"
-        ),
-    ),
-    (
-        "credential_or_token",
-        re.compile(
-            r"(?:\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b"
-            r"|\bgithub_pat_[A-Za-z0-9_]{20,}\b"
-            r"|\bAKIA[0-9A-Z]{16}\b"
-            r"|\bBearer\s+[A-Za-z0-9._~+/=-]{12,}"
-            r"|\bQODER_(?:PAT|PERSONAL_ACCESS_TOKEN)\b)"
         ),
     ),
     (
@@ -553,6 +560,167 @@ def _sanitize_patch_target_signature(
     if direct:
         return direct
     return f"opaque_target:{opaque_target_id(cleaned)}"
+
+
+_SENSITIVE_PATH_TOKEN_RE = re.compile(
+    r"(^|[\s'\"=(`\[])(?:"
+    r"/nas_aisw(?:/[^\s'\"`)\]]*)?"
+    r"|/mnt/(?:wl_nas|[A-Za-z0-9_.-]+)(?:/[^\s'\"`)\]]*)?"
+    r"|/wl_nas(?:/[^\s'\"`)\]]*)?"
+    r"|/ppusw(?:/[^\s'\"`)\]]*)?"
+    r"|/Users/[^\s'\"`)\]]+"
+    r"|/home/[^\s'\"`)\]]+"
+    r"|/root/[^\s'\"`)\]]*"
+    r"|/private/(?:tmp|var)(?:/[^\s'\"`)\]]*)?"
+    r"|/var/folders/[^\s'\"`)\]]*"
+    r"|/tmp/[A-Za-z0-9_./-]+"
+    r")"
+)
+_EXC_LINE_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Warning|Exit)\b.*$"
+)
+
+
+def _sanitize_diagnostic_text(
+    raw: str, *, max_lines: int = 35, max_chars: int = 2000
+) -> str:
+    """Return a bounded, leak-checked traceback or stderr excerpt for logs and JSON."""
+    if not raw or not raw.strip():
+        return ""
+    cleaned = "".join(
+        ch for ch in raw if ord(ch) != 0 and not (0xD800 <= ord(ch) <= 0xDFFF)
+    )
+    cleaned = re.sub(
+        r'File "[^"]*/(?:site-packages|dist-packages)/([^"]+)"',
+        r'File "<site-packages>/\1"',
+        cleaned,
+    )
+    cleaned = re.sub(
+        r'File "(?!<site-packages>/)[^"]*/(vllm_sail/[^"]+)"',
+        r'File "\1"',
+        cleaned,
+    )
+    cleaned = re.sub(
+        r'File "(?!<site-packages>/)[^"]*/(vllm/[^"]+)"',
+        r'File "\1"',
+        cleaned,
+    )
+    cleaned = _SENSITIVE_PATH_TOKEN_RE.sub(r"\1<path>", cleaned)
+    for category, pattern in _SENSITIVE_PATTERNS:
+        if category == "host_or_nas_path":
+            cleaned = pattern.sub(
+                lambda m: (
+                    (
+                        m.group(0)[0]
+                        if m.group(0) and m.group(0)[0] in " \t'\"=(`["
+                        else ""
+                    )
+                    + "<path>"
+                ),
+                cleaned,
+            )
+        else:
+            cleaned = pattern.sub(f"<redacted:{category}>", cleaned)
+
+    lines = [ln.rstrip() for ln in cleaned.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    tb_indices = [
+        idx
+        for idx, ln in enumerate(lines)
+        if "Traceback (most recent call last):" in ln
+    ]
+    if tb_indices:
+        tb_lines = lines[tb_indices[-1] :]
+        if len(tb_lines) > max_lines:
+            head_keep = min(12, max(2, max_lines // 3))
+            tail_keep = max(2, max_lines - head_keep - 1)
+            lines = [*tb_lines[:head_keep], "  ...", *tb_lines[-tail_keep:]]
+        else:
+            lines = tb_lines
+    else:
+        lines = lines[-max_lines:]
+
+    excerpt = "\n".join(lines)
+    if len(excerpt) > max_chars:
+        head_chars = min(600, max_chars // 3)
+        tail_chars = max(100, max_chars - head_chars - 7)
+        excerpt = (
+            excerpt[:head_chars].rstrip() + "\n...\n" + excerpt[-tail_chars:].lstrip()
+        )
+    try:
+        assert_zero_sensitive_leaks(excerpt)
+    except RedactionViolationError:
+        return ""
+    return excerpt
+
+
+def _extract_error_summary(sanitized: str, *, max_chars: int = 240) -> str:
+    """Extract a single-line sanitized exception summary from diagnostic output."""
+    if not sanitized:
+        return ""
+    lines = [ln.strip() for ln in sanitized.splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        if _EXC_LINE_RE.match(ln) or ln.startswith("ERROR:"):
+            return " ".join(ln.split())[:max_chars]
+    return " ".join(lines[-1].split())[:max_chars] if lines else ""
+
+
+def _emit_cpu_check_diagnostic(
+    *,
+    stage: str,
+    target_signature: str,
+    error_summary: str,
+    traceback_excerpt: str,
+    prefix: str = "[cpu-fast-check]",
+) -> None:
+    """Emit sanitized failure diagnostics to stderr so CI logs capture tracebacks."""
+    if not error_summary and not traceback_excerpt:
+        return
+    safe_prefix = (
+        _sanitize_diagnostic_text(prefix, max_lines=1, max_chars=80)
+        or "[cpu-fast-check]"
+    )
+    safe_stage = _sanitize_symbol(stage, "none")
+    safe_sig = (
+        _sanitize_patch_target_signature(target_signature, "patch_baseline")
+        if safe_stage == "patch_drift"
+        else _sanitize_symbol(target_signature, "unspecified")
+    )
+    safe_summary = (
+        _extract_error_summary(_sanitize_diagnostic_text(error_summary))
+        if error_summary
+        else ""
+    )
+    safe_tb = _sanitize_diagnostic_text(traceback_excerpt) if traceback_excerpt else ""
+    if not safe_summary and not safe_tb:
+        return
+    header = f"{safe_prefix} stage={safe_stage} target_signature={safe_sig}"
+    if safe_summary:
+        header += f" error={safe_summary}"
+    out_text = header + "\n" + (safe_tb + "\n" if safe_tb else "")
+    assert_zero_sensitive_leaks(out_text)
+    sys.stderr.write(out_text)
+    sys.stderr.flush()
+
+
+def _capture_and_emit_cpu_diagnostic(
+    raw: str,
+    *,
+    stage: str,
+    target_signature: str,
+    prefix: str = "[cpu-fast-check]",
+) -> tuple[str, str]:
+    tb = _sanitize_diagnostic_text(raw)
+    err_sum = _extract_error_summary(tb)
+    _emit_cpu_check_diagnostic(
+        stage=stage,
+        target_signature=target_signature,
+        error_summary=err_sum,
+        traceback_excerpt=tb,
+        prefix=prefix,
+    )
+    return err_sum, tb
 
 
 # ---------------------------------------------------------------------------
@@ -4551,7 +4719,8 @@ def _run_pip_install_with_retry(
             cwd=str(cwd),
             env=env,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout_sec,
         )
         last_proc = proc
@@ -6260,13 +6429,18 @@ def run_sdk_cpu_fast_check(
     known_soft_count = 0
     patch_fingerprints: dict[str, str] = {}
 
-    def _write_result(outcome: ProbeOutcome) -> int:
+    def _write_result(
+        outcome: ProbeOutcome,
+        *,
+        error_summary: str = "",
+        traceback_excerpt: str = "",
+    ) -> int:
         safe_sig = (
             _sanitize_patch_target_signature(outcome.target_signature, "patch_baseline")
             if outcome.stage == "patch_drift"
             else _sanitize_symbol(outcome.target_signature, "none")
         )
-        payload = {
+        payload: dict[str, Any] = {
             "status": outcome.status,
             "stage": outcome.stage,
             "target_signature": safe_sig,
@@ -6274,6 +6448,10 @@ def run_sdk_cpu_fast_check(
             "known_soft_drift_count": known_soft_count,
             "patch_fingerprints": patch_fingerprints,
         }
+        if error_summary:
+            payload["error_summary"] = error_summary
+        if traceback_excerpt:
+            payload["traceback_excerpt"] = traceback_excerpt
         text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
         assert_zero_sensitive_leaks(text, staging_paths=[output_json])
         output_json.parent.mkdir(parents=True, exist_ok=True)
@@ -6294,10 +6472,13 @@ def run_sdk_cpu_fast_check(
         cwd="/tmp",
         env={k: v for k, v in env.items() if k != "PYTHONPATH"},
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if reg.returncode != 0:
-        combined = reg.stderr + "\n" + reg.stdout
+        combined = (reg.stderr + "\n" + reg.stdout).strip() or (
+            f"ERROR: registration subprocess exited with rc={reg.returncode}"
+        )
         matched_public = next(
             (sym for sym in PUBLIC_PLUGIN_SYMBOLS if sym in combined),
             "",
@@ -6314,13 +6495,20 @@ def run_sdk_cpu_fast_check(
             or "requires verified vLLM commit" in combined
             else "plugin_registration"
         )
+        err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
+            combined,
+            stage=stage,
+            target_signature=sig,
+        )
         return _write_result(
             ProbeOutcome(
                 status="fail",
                 stage=stage,
                 target_signature=sig,
                 is_public_plugin_interface=is_public,
-            )
+            ),
+            error_summary=err_sum,
+            traceback_excerpt=tb_excerpt,
         )
 
     # Step 2: static upstream_source AST contract checks
@@ -6339,20 +6527,29 @@ def run_sdk_cpu_fast_check(
         cwd=str(sail_root),
         env=env,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if contracts.returncode != 0:
-        m = re.search(
-            r"(vllm(?:\.[A-Za-z0-9_]+)+)", contracts.stdout + "\n" + contracts.stderr
+        combined_contracts = (contracts.stdout + "\n" + contracts.stderr).strip() or (
+            f"ERROR: patch_contracts exited with rc={contracts.returncode}"
         )
+        m = re.search(r"(vllm(?:\.[A-Za-z0-9_]+)+)", combined_contracts)
         sig = m.group(1) if m else "patch_contracts"
+        err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
+            combined_contracts,
+            stage="patch_contracts",
+            target_signature=sig,
+        )
         return _write_result(
             ProbeOutcome(
                 status="fail",
                 stage="patch_contracts",
                 target_signature=sig,
                 is_public_plugin_interface=False,
-            )
+            ),
+            error_summary=err_sum,
+            traceback_excerpt=tb_excerpt,
         )
 
     # Step 3: check_patch_drift.py (incremental vs known baseline soft drift)
@@ -6368,7 +6565,12 @@ def run_sdk_cpu_fast_check(
             ["--previous-baseline", str(previous_baseline), "--allow-known-soft-drift"]
         )
     drift = subprocess.run(
-        drift_cmd, cwd=str(sail_root), env=env, capture_output=True, text=True
+        drift_cmd,
+        cwd=str(sail_root),
+        env=env,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if drift_json.is_file():
         drift_data = json.loads(drift_json.read_text(encoding="utf-8"))
@@ -6391,25 +6593,43 @@ def run_sdk_cpu_fast_check(
             + list(drift_data.get("added") or [])
         )
         sig = candidates[0] if candidates else "patch_baseline"
+        safe_sig = _sanitize_patch_target_signature(sig, "patch_baseline")
+        raw_drift = (drift.stderr + "\n" + drift.stdout).strip() or (
+            f"ERROR: patch_drift exited with rc={drift.returncode}"
+        )
+        err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
+            raw_drift,
+            stage="patch_drift",
+            target_signature=safe_sig,
+        )
         return _write_result(
             ProbeOutcome(
                 status="fail",
                 stage="patch_drift",
                 target_signature=sig,
                 is_public_plugin_interface=False,
-            )
+            ),
+            error_summary=err_sum,
+            traceback_excerpt=tb_excerpt,
         )
 
     # Step 4: Tier-A kernel manifest & op schema parity (+ sailify port --check if installed)
     kernel_problems = check_kernel_manifest_compatibility(vllm_src, sail_root=sail_root)
     if kernel_problems:
+        err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
+            "\n".join(str(p) for p in kernel_problems),
+            stage="kernel_port_check",
+            target_signature=kernel_problems[0],
+        )
         return _write_result(
             ProbeOutcome(
                 status="fail",
                 stage="kernel_port_check",
                 target_signature=kernel_problems[0],
                 is_public_plugin_interface=False,
-            )
+            ),
+            error_summary=err_sum,
+            traceback_excerpt=tb_excerpt,
         )
 
     has_sailify = (
@@ -6432,20 +6652,29 @@ def run_sdk_cpu_fast_check(
             cwd=str(sail_root),
             env=env,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         if port_check.returncode != 0:
-            m = re.search(
-                r"(csrc/[A-Za-z0-9_./-]+)", port_check.stderr + "\n" + port_check.stdout
+            combined_port = (port_check.stderr + "\n" + port_check.stdout).strip() or (
+                f"ERROR: port_upstream_kernels --check exited with rc={port_check.returncode}"
             )
+            m = re.search(r"(csrc/[A-Za-z0-9_./-]+)", combined_port)
             sig = m.group(1) if m else "csrc/upstream"
+            err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
+                combined_port,
+                stage="kernel_port_check",
+                target_signature=sig,
+            )
             return _write_result(
                 ProbeOutcome(
                     status="fail",
                     stage="kernel_port_check",
                     target_signature=sig,
                     is_public_plugin_interface=False,
-                )
+                ),
+                error_summary=err_sum,
+                traceback_excerpt=tb_excerpt,
             )
 
     return _write_result(ProbeOutcome(status="pass"))
@@ -7388,13 +7617,19 @@ def _write_probe_result(
     stage: str,
     target_signature: str,
     is_public_plugin_interface: bool,
+    error_summary: str = "",
+    traceback_excerpt: str = "",
 ) -> None:
-    payload = {
+    payload: dict[str, Any] = {
         "status": status,
         "stage": stage,
         "target_signature": _sanitize_symbol(target_signature, "bisect_probe"),
         "is_public_plugin_interface": bool(is_public_plugin_interface),
     }
+    if error_summary:
+        payload["error_summary"] = error_summary
+    if traceback_excerpt:
+        payload["traceback_excerpt"] = traceback_excerpt
     text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
     assert_zero_sensitive_leaks(text, staging_paths=[output_json])
     output_json.parent.mkdir(parents=True, exist_ok=True)
@@ -7435,12 +7670,19 @@ def install_cpu_fast_check_deps(
                 timeout_sec=timeout_sec,
             )
             if dev_proc.returncode != 0:
+                err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
+                    dev_proc.stderr + "\n" + dev_proc.stdout,
+                    stage="plugin_registration",
+                    target_signature="none",
+                )
                 _write_probe_result(
                     output_json,
                     status="infra_error",
                     stage="plugin_registration",
                     target_signature="none",
                     is_public_plugin_interface=False,
+                    error_summary=err_sum,
+                    traceback_excerpt=tb_excerpt,
                 )
                 return 2
 
@@ -7457,12 +7699,18 @@ def install_cpu_fast_check_deps(
                         cwd=str(stage_dir),
                         env=base_env,
                         capture_output=True,
-                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         timeout=120,
                     )
                     if torch_proc.returncode != 0:
                         is_infra = _is_infra_process_failure(
                             torch_proc.returncode, torch_proc.stderr, torch_proc.stdout
+                        )
+                        err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
+                            torch_proc.stderr + "\n" + torch_proc.stdout,
+                            stage="wheel_build",
+                            target_signature="VLLM_TARGET_DEVICE=empty",
                         )
                         _write_probe_result(
                             output_json,
@@ -7470,6 +7718,8 @@ def install_cpu_fast_check_deps(
                             stage="wheel_build",
                             target_signature="VLLM_TARGET_DEVICE=empty",
                             is_public_plugin_interface=True,
+                            error_summary=err_sum,
+                            traceback_excerpt=tb_excerpt,
                         )
                         return 2 if is_infra else 1
 
@@ -7488,12 +7738,19 @@ def install_cpu_fast_check_deps(
                     is_infra = _is_infra_process_failure(
                         common_proc.returncode, common_proc.stderr, common_proc.stdout
                     )
+                    err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
+                        common_proc.stderr + "\n" + common_proc.stdout,
+                        stage="wheel_build",
+                        target_signature="VLLM_TARGET_DEVICE=empty",
+                    )
                     _write_probe_result(
                         output_json,
                         status="infra_error" if is_infra else "fail",
                         stage="wheel_build",
                         target_signature="VLLM_TARGET_DEVICE=empty",
                         is_public_plugin_interface=True,
+                        error_summary=err_sum,
+                        traceback_excerpt=tb_excerpt,
                     )
                     return 2 if is_infra else 1
         return 0
@@ -7502,7 +7759,12 @@ def install_cpu_fast_check_deps(
         subprocess.SubprocessError,
         shutil.Error,
         OSError,
-    ):
+    ) as exc:
+        err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
+            f"{type(exc).__name__}: {exc}",
+            stage="wheel_build",
+            target_signature="VLLM_TARGET_DEVICE=empty",
+        )
         try:
             _write_probe_result(
                 output_json,
@@ -7510,6 +7772,8 @@ def install_cpu_fast_check_deps(
                 stage="wheel_build",
                 target_signature="VLLM_TARGET_DEVICE=empty",
                 is_public_plugin_interface=True,
+                error_summary=err_sum,
+                traceback_excerpt=tb_excerpt,
             )
         except OSError:
             pass
@@ -7556,16 +7820,24 @@ def run_cpu_bisect_probe(
                     cand,
                 ],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=120,
             )
             if add_proc.returncode != 0:
+                err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
+                    add_proc.stderr + "\n" + add_proc.stdout,
+                    stage="wheel_build",
+                    target_signature="VLLM_TARGET_DEVICE=empty",
+                )
                 _write_probe_result(
                     output_json,
                     status="infra_error",
                     stage="wheel_build",
                     target_signature="VLLM_TARGET_DEVICE=empty",
                     is_public_plugin_interface=True,
+                    error_summary=err_sum,
+                    traceback_excerpt=tb_excerpt,
                 )
                 return 2
             wt_added = True
@@ -7577,12 +7849,18 @@ def run_cpu_bisect_probe(
                     cwd=str(wt_dir),
                     env=base_env,
                     capture_output=True,
-                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=120,
                 )
                 if torch_proc.returncode != 0:
                     is_infra = _is_infra_process_failure(
                         torch_proc.returncode, torch_proc.stderr, torch_proc.stdout
+                    )
+                    err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
+                        torch_proc.stderr + "\n" + torch_proc.stdout,
+                        stage="wheel_build",
+                        target_signature="VLLM_TARGET_DEVICE=empty",
                     )
                     _write_probe_result(
                         output_json,
@@ -7590,6 +7868,8 @@ def run_cpu_bisect_probe(
                         stage="wheel_build",
                         target_signature="VLLM_TARGET_DEVICE=empty",
                         is_public_plugin_interface=True,
+                        error_summary=err_sum,
+                        traceback_excerpt=tb_excerpt,
                     )
                     return 2 if is_infra else 1
 
@@ -7617,12 +7897,19 @@ def run_cpu_bisect_probe(
                     is_infra = _is_infra_process_failure(
                         req_proc.returncode, req_proc.stderr, req_proc.stdout
                     )
+                    err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
+                        req_proc.stderr + "\n" + req_proc.stdout,
+                        stage="wheel_build",
+                        target_signature="VLLM_TARGET_DEVICE=empty",
+                    )
                     _write_probe_result(
                         output_json,
                         status="infra_error" if is_infra else "fail",
                         stage="wheel_build",
                         target_signature="VLLM_TARGET_DEVICE=empty",
                         is_public_plugin_interface=True,
+                        error_summary=err_sum,
+                        traceback_excerpt=tb_excerpt,
                     )
                     return 2 if is_infra else 1
 
@@ -7641,7 +7928,8 @@ def run_cpu_bisect_probe(
                 cwd=str(wt_dir),
                 env=base_env,
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout_sec,
             )
             if install_proc.returncode != 0:
@@ -7651,12 +7939,20 @@ def run_cpu_bisect_probe(
                     install_proc.stdout,
                     mode="cpu_empty_build",
                 )
+                err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
+                    (install_proc.stderr + "\n" + install_proc.stdout).strip()
+                    or f"ERROR: pip install . exited with rc={install_proc.returncode}",
+                    stage="wheel_build",
+                    target_signature="VLLM_TARGET_DEVICE=empty",
+                )
                 _write_probe_result(
                     output_json,
                     status="infra_error" if is_infra else "fail",
                     stage="wheel_build",
                     target_signature="VLLM_TARGET_DEVICE=empty",
                     is_public_plugin_interface=True,
+                    error_summary=err_sum,
+                    traceback_excerpt=tb_excerpt,
                 )
                 return 2 if is_infra else 1
 
@@ -7667,12 +7963,19 @@ def run_cpu_bisect_probe(
                     else []
                 )
                 if not sail_whls:
+                    err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
+                        f"ERROR: No SAIL wheel (*.whl) found in {sail_wheels_dir}",
+                        stage="plugin_registration",
+                        target_signature="none",
+                    )
                     _write_probe_result(
                         output_json,
                         status="infra_error",
                         stage="plugin_registration",
                         target_signature="none",
                         is_public_plugin_interface=False,
+                        error_summary=err_sum,
+                        traceback_excerpt=tb_excerpt,
                     )
                     return 2
                 sail_install = subprocess.run(
@@ -7689,16 +7992,25 @@ def run_cpu_bisect_probe(
                     cwd=str(sail_root),
                     env=base_env,
                     capture_output=True,
-                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=timeout_sec,
                 )
                 if sail_install.returncode != 0:
+                    err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
+                        (sail_install.stderr + "\n" + sail_install.stdout).strip()
+                        or f"ERROR: pip install SAIL wheel exited with rc={sail_install.returncode}",
+                        stage="plugin_registration",
+                        target_signature="none",
+                    )
                     _write_probe_result(
                         output_json,
                         status="infra_error",
                         stage="plugin_registration",
                         target_signature="none",
                         is_public_plugin_interface=False,
+                        error_summary=err_sum,
+                        traceback_excerpt=tb_excerpt,
                     )
                     return 2
 
@@ -7711,7 +8023,12 @@ def run_cpu_bisect_probe(
                 output_json=output_json,
                 python_exe=py_exe,
             )
-        except (subprocess.TimeoutExpired, OSError):
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
+                f"{type(exc).__name__}: {exc}",
+                stage="wheel_build",
+                target_signature="VLLM_TARGET_DEVICE=empty",
+            )
             try:
                 _write_probe_result(
                     output_json,
@@ -7719,6 +8036,8 @@ def run_cpu_bisect_probe(
                     stage="wheel_build",
                     target_signature="VLLM_TARGET_DEVICE=empty",
                     is_public_plugin_interface=True,
+                    error_summary=err_sum,
+                    traceback_excerpt=tb_excerpt,
                 )
             except OSError:
                 pass
@@ -7736,7 +8055,8 @@ def run_cpu_bisect_probe(
                         str(wt_dir),
                     ],
                     capture_output=True,
-                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=60,
                 )
 
@@ -8922,7 +9242,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ["bash", "-c", args.probe_cmd],
                 env=child_env,
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
             )
             if probe_json.is_file():
                 data = json.loads(probe_json.read_text(encoding="utf-8"))
@@ -8930,20 +9251,56 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raw_status = str(
                     data.get("status") or ("pass" if proc.returncode == 0 else "fail")
                 )
+                eff_stage = str(data.get("stage") or args.default_stage)
+                eff_sig = str(data.get("target_signature") or "bisect_probe")
+                if proc.returncode != 0 or raw_status != "pass":
+                    raw_diag = (
+                        (proc.stderr or "") + "\n" + (proc.stdout or "")
+                    ).strip()
+                    if not raw_diag:
+                        raw_diag = "\n".join(
+                            part
+                            for part in (
+                                str(data.get("traceback_excerpt") or "").strip(),
+                                str(data.get("error_summary") or "").strip(),
+                            )
+                            if part
+                        )
+                    if not raw_diag:
+                        raw_diag = (
+                            f"ERROR: probe failed with status={raw_status} "
+                            f"stage={eff_stage} rc={proc.returncode}"
+                        )
+                    _capture_and_emit_cpu_diagnostic(
+                        raw_diag,
+                        stage=eff_stage,
+                        target_signature=eff_sig,
+                        prefix=f"[bisect-probe sha={candidate_sha[:12]}]",
+                    )
                 return ProbeOutcome(
                     status=raw_status
                     if raw_status in ("pass", "fail", "infra_error")
                     else "fail",
-                    stage=str(data.get("stage") or args.default_stage),
-                    target_signature=str(
-                        data.get("target_signature") or "bisect_probe"
-                    ),
+                    stage=eff_stage,
+                    target_signature=eff_sig,
                     is_public_plugin_interface=bool(
                         data.get("is_public_plugin_interface")
                     ),
                 )
             if proc.returncode == 0:
                 return ProbeOutcome(status="pass")
+            raw_diag = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
+            if not raw_diag:
+                raw_diag = (
+                    f"ERROR: probe exited with rc={proc.returncode} "
+                    f"without stdout/stderr or probe JSON"
+                )
+            _capture_and_emit_cpu_diagnostic(
+                raw_diag,
+                stage=args.default_stage,
+                target_signature="bisect_probe",
+                prefix=f"[bisect-probe sha={candidate_sha[:12]} rc={proc.returncode}]",
+            )
             return ProbeOutcome(
                 status="infra_error" if proc.returncode == 2 else "fail",
                 stage=args.default_stage,

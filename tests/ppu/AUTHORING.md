@@ -41,7 +41,7 @@ A serving recipe describes **only** how to launch `vllm serve` for a public mode
 - **No runtime-mode, auth, or host-specific environment variables**: Variables such as
   `HF_HOME`, `HF_HUB_OFFLINE`, `TRANSFORMERS_OFFLINE`, `CUDA_VISIBLE_DEVICES`,
   `VLLM_API_KEY`, `VLLM_SERVER_DEV_MODE`, or `VLLM_USE_MODELSCOPE` are forbidden in
-  recipes. Lower-level runtime/SDK variables (such as `DG_*` and `HGGC_*`) are allowed
+  recipes. Lower-level runtime/SDK variables (such as `DG_*`, `DEEPEP_*` and `HGGC_*`) are allowed
   only when explicitly declared in `ppu.external_env`.
 - **No private infrastructure or unreleased models**: Public recipes must never
   contain local/shared filesystem paths, internal domains or mirrors, IPv4 literals,
@@ -57,7 +57,7 @@ hardware-specific quantized precisions:
 | Hardware ID | Device Name | Allowed Variant Precisions |
 | --- | --- | --- |
 | `zhenwu_m890` | Zhenwu M890 (`ZW-M890P`) | `bf16`, `mxfp4`, `mxfp4_fp8`, `fp4`, `fp8`, `fp8_channel`, `fp8_block`, `w8a8_fp8`, `w4a4_mxfp4` |
-| `zhenwu_810e` | Zhenwu 810E (`PPU-ZW810E`) | `bf16`, `int8`, `w8a8_int8`, `w4a8_int8` |
+| `zhenwu_810e` | Zhenwu 810E (`PPU-ZW810E`) | `bf16`, `int8`, `w8a8_int8`, `w4a8_int8`, `w4a16` (with optional format suffix such as `w4a16_int4`), `mxfp4` or `mxfp4_fp8` with explicit variant hardware |
 
 - `bf16` is supported across all Zhenwu hardware families and is permitted for
   smaller or moderate-sized models that fit cleanly in `bf16` (with or without
@@ -77,9 +77,10 @@ hardware-specific quantized precisions:
   default checkpoint. Use variant-level `hardware`, `assets`, `hf_model_id`,
   `golden_model_key`, `served_name`, and optional `topology` overrides so each
   checkpoint resolves cleanly without duplicating the recipe file.
-- Every preset must match at least one compatible variant by hardware (and optional
-  `variants:` allowlist). Cross-binding a `zhenwu_m890` preset/policy to an `int8`
-  variant or a `zhenwu_810e` preset/policy to an `mxfp4`/`fp8` variant is rejected.
+- Every preset must match at least one compatible variant by hardware and optional
+  `variants:` allowlist. `mxfp4` and `mxfp4_fp8` infer Zhenwu M890. Declare
+  `hardware: zhenwu_810e` on the variant for checkpoints served using software
+  dequantization there. Plain `fp8` variants target Zhenwu M890.
 
 ## 4. Standard Preset Slot Vocabulary & Topology Placeholders
 
@@ -88,7 +89,7 @@ models and frameworks:
 
 | Slot | Topology `kind` | Purpose | Required Placeholders / Rules |
 | --- | --- | --- | --- |
-| `prefill` | `single_node` (`nodes: 1`) | Prefill-optimized single-node layout (e.g., smaller TP width, `spec_decoding: false`) | None (placeholders and multi-node flags forbidden; effective local DP must equal global `--data-parallel-size`) |
+| `prefill` | `single_node` or `multi_node` | Prefill-optimized layout (e.g., smaller TP width or multi-node TP × PP) | Single-node layouts must use local DP equal to global DP. Multi-node layouts use the launch rules below. |
 | `decode` | `single_node` (`nodes: 1`) | Decode-optimized single-node layout (e.g., TP8 with MTP / speculative decoding enabled) | None (effective local DP must equal global `--data-parallel-size`) |
 | `decode_ep` | `multi_node_ep` (`nodes >= 2`) | Multi-node DP+EP decode layout (e.g., 4-node DP32+EP+MTP) | Must enable `--enable-expert-parallel`, wire `{master_addr}` in `--master-addr`, and wire `{node_rank}` in `--node-rank` (`--nnodes` must match `topology.nodes`; `{node_rank}` may additionally template `--data-parallel-rank` / `--data-parallel-start-rank`; for default internal-LB layouts where node 0 hosts the API server, launchers append `--headless` on non-zero node ranks, whereas `--data-parallel-hybrid-lb` runs an API server per node without `--headless` and `--data-parallel-external-lb` runs an API server per DP replica leader without `--headless`) |
 | `pd_prefill` + `pd_decode` | `pd_disagg` (paired roles `prefill` + `decode`) | Disaggregated prefill/decode pair using `--kv-transfer-config` | Must be declared as a pair covering identical `(variant, hardware)` targets with compatible `kv_connector` / transfer protocol and matching `kv_role` (`kv_producer` / `kv_consumer`); for `MooncakeConnector`, wire `{kv_ip}` via `VLLM_HOST_IP`, `{ib_devices}` via `kv_connector_extra_config.device_name`, and `{kv_port}` on `pd_prefill` via `VLLM_MOONCAKE_BOOTSTRAP_PORT` (embedded bootstrap) or `kv_connector_extra_config.bootstrap_server_address` (external bootstrap); `pd_decode` receives `remote_bootstrap_addr` per request from the PD proxy |
@@ -100,6 +101,32 @@ Only declare `prefill_long` or `eval_longctx` when the preset introduces actual
 long-context serving overrides distinct from the variant baseline and `prefill`
 slot—empty or no-op placeholder declarations are rejected by validation.
 
+Use `multi_node` for non-PD layouts with two or more nodes, including TP × PP and
+DP without expert parallelism. Both `multi_node` and `multi_node_ep` require world
+size to equal `nodes × devices_per_node`, `--nnodes` to match `nodes`,
+`--master-addr {master_addr}`, and `--node-rank {node_rank}`. Use paired
+`pd_disagg` roles for KV transfer.
+
+### Preset and environment overrides
+
+The resolver applies model settings, variant settings, recipe-level hardware
+settings, selected features, the preset, the preset's matching
+`hardware_overrides` entry, and the preset's matching `variant_overrides` entry,
+in that order. Policy runtime switches are applied last.
+
+- Preset overrides are keyed by hardware ID or variant name. Their keys must
+  respect the preset's `hardware` and `variants` selectors. Within an override,
+  use `topology`, `tp`, `select`, `args`, `env`, `remove_args`, or
+  `json_args`. For example, an MXFP4-only PD override can pin `--block-size 256`.
+  `json_args` deep-merges recognized JSON options, including `--kernel-config`
+  and `--speculative-config`.
+- The same preset precedence applies to `select.features` before applying
+  the selected feature arguments. `false` disables a feature. `true` enables it
+  with its default mode (or first mode if no default is declared). A non-empty
+  string selects a named mode, such as `spec_decoding: dspark`.
+- List `DEEPEP_*` and other external environment variables in `ppu.external_env`
+  before setting them in a recipe.
+
 ### Placeholder Validation Contract
 
 Supported topology placeholders are `{master_addr}`, `{master_port}`, `{node_rank}`,
@@ -109,6 +136,13 @@ and PPU pin-UT real `vllm serve` argparse verification), `ppu_recipe.py` expands
 values (`127.0.0.1`, `29500`, `0`, `8998`, `rdma0`), and validates CLI syntax,
 JSON objects, environment allowlists, effective world size (`DP x TP x PP x PCP`),
 and redaction rules.
+
+For an external speculative draft checkpoint, set
+`--speculative-config`'s JSON `model` value to `"{draft_model}"`. Declare
+`ppu.assets.draft_model` as a logical key and `ppu.draft_hf_model_id` as a
+public Hugging Face repo ID. A variant may override those values. Resolution
+uses the provided assets map for offline storage and the public repo ID by
+default. This asset placeholder also works in single-node recipes.
 
 ## 5. Three-Tier CI Gate Admission Rules
 
@@ -132,7 +166,9 @@ CI runners. Promotion follows three tiers:
    The single-node CI selector (`scripts/ci/ppu_e2e_select.py`) automatically skips
    `nodes > 1`, `pd_disagg`, and policies exceeding the single-node limits of 8
    devices on Zhenwu M890 or 16 on Zhenwu 810E. Keep variants catalog-only until
-   the matching checkpoint is available to CI.
+   the matching checkpoint is available to CI. Keep `multi_node`,
+   `multi_node_ep`, and `pd_disagg` presets static-only until CI supports
+   those topologies.
 3. **Tier 3 — Nightly `model_sanity` (One GSM8K gate per ready mainline precision)**
    Maintain one full-dataset GSM8K + micro-E2E `model_sanity` policy per ready
    mainline checkpoint (quantized or `bf16`, with a reviewed golden under

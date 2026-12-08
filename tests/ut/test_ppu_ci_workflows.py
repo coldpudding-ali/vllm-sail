@@ -6633,8 +6633,8 @@ def test_nightly_recipe_runtime_step_masks_all_private_directories(tmp_path):
     ):
         assert outputs[key] in masked, f"missing ::add-mask:: for {key}"
 
-    # Failure counterexample: wheels mask must be emitted BEFORE mkdir -p "$wheels"
-    # so a mkdir failure cannot leak the unmasked private directory path to stderr.
+    # The blocking file makes mkdir exit under bash -e. The mask must already
+    # have been emitted before that failure, regardless of mkdir's diagnostic.
     blocked_ws = tmp_path / "blocked-workspace"
     blocked_ws.mkdir()
     blocked_wheels = blocked_ws / ".ppu-recipe-wheels-91234-2"
@@ -6667,4 +6667,3 @@ def test_nightly_recipe_runtime_step_masks_all_private_directories(tmp_path):
         if line.startswith("::add-mask::")
     }
     assert str(blocked_wheels) in fail_masked
-    assert str(blocked_wheels) in fail_res.stderr

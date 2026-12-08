@@ -2,8 +2,8 @@ name: Upstream post-merge compatibility
 
 on:
   schedule:
-    # Gear 1: post-merge probe every 5h (4-6h window, off-round minute).
-    - cron: "23 */5 * * *"
+    # Gear 1: daily fallback post-merge probe (06:30 CST / 22:30 UTC).
+    - cron: "30 22 * * *"
     # Gear 2: daily 1x small-step pin bump.
     - cron: "41 1 * * *"
   workflow_dispatch:
@@ -44,12 +44,16 @@ permissions:
   actions: read
 
 concurrency:
-  group: upstream-post-merge-state
+  group: >-
+    ${{ (github.event_name == 'schedule' && vars.PPU_UPSTREAM_CANARY_SCHEDULE_DISABLED == 'true') &&
+    format('upstream-post-merge-disabled-schedule-{0}', github.run_id) ||
+    'upstream-post-merge-state' }}
   cancel-in-progress: false
 
 jobs:
   route:
     name: Poll upstream & select gear
+    if: ${{ github.event_name != 'schedule' || vars.PPU_UPSTREAM_CANARY_SCHEDULE_DISABLED != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
@@ -1443,7 +1447,7 @@ jobs:
 
   publish-and-triage:
     name: Publish allowlisted summary & dual-track triage
-    if: always()
+    if: ${{ always() && (github.event_name != 'schedule' || vars.PPU_UPSTREAM_CANARY_SCHEDULE_DISABLED != 'true') }}
     needs:
       - route
       - build

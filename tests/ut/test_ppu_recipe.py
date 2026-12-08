@@ -183,6 +183,7 @@ def _sample_vllm_parser() -> argparse.ArgumentParser:
     parser.add_argument("--reasoning-config")
     parser.add_argument("--speculative-config")
     parser.add_argument("--attention-config")
+    parser.add_argument("--kernel-config", type=json.loads)
     parser.add_argument("--compilation-config")
     parser.add_argument("--enforce-eager", action=argparse.BooleanOptionalAction)
     parser.add_argument("--seed", type=int)
@@ -888,6 +889,290 @@ def test_config_digest_ignores_ephemeral_endpoint_and_tracks_changes() -> None:
     )
     assert r1["config_digest"] == r2["config_digest"]
     assert r1["config_digest"] != r3["config_digest"]
+
+
+def test_kernel_config_is_validated_and_merged(tmp_path: Path) -> None:
+    source = RECIPES_DIR / "deepseek-ai" / "DeepSeek-V4-Pro.yaml"
+    doc = yaml.safe_load(source.read_text())
+    path = tmp_path / "recipe.yaml"
+    doc["model"]["base_args"] += [
+        "--kernel-config",
+        '{"moe_backend":"auto","enable_flashinfer_autotune":true}',
+    ]
+    doc["presets"]["decode"]["json_args"] = {
+        "--kernel-config": {"moe_backend": "triton"}
+    }
+    path.write_text(yaml.safe_dump(doc))
+    resolved = ppu_recipe.resolve_recipe(path, preset="decode", base_env={})
+    flags = resolved["flags"]
+    assert json.loads(flags[flags.index("--kernel-config") + 1]) == {
+        "moe_backend": "triton",
+        "enable_flashinfer_autotune": True,
+    }
+
+    doc["model"]["base_args"][-1] = "invalid JSON"
+    path.write_text(yaml.safe_dump(doc))
+    with pytest.raises(
+        ppu_recipe.ValidationError, match="--kernel-config invalid JSON"
+    ):
+        ppu_recipe.resolve_recipe(path, preset="decode", base_env={})
+
+
+@pytest.mark.parametrize(
+    "selection,method",
+    [(True, "mtp"), (False, None), ("dspark", "dspark"), ("unknown", None), ("", None)],
+)
+def test_select_feature_mode(tmp_path: Path, selection, method) -> None:
+    doc = yaml.safe_load(
+        (RECIPES_DIR / "deepseek-ai" / "DeepSeek-V4-Pro.yaml").read_text()
+    )
+    path = tmp_path / "recipe.yaml"
+    doc["presets"]["decode"]["select"]["features"]["spec_decoding"] = selection
+    path.write_text(yaml.safe_dump(doc))
+    if selection in ("unknown", ""):
+        with pytest.raises(
+            ppu_recipe.ValidationError, match="spec_decoding.*known mode"
+        ):
+            ppu_recipe.resolve_recipe(path, preset="decode", base_env={})
+        return
+    result = ppu_recipe.resolve_recipe(path, preset="decode", base_env={})
+    flags = result["flags"]
+    if method is None:
+        assert "--speculative-config" not in flags
+        assert "spec_decoding" not in result["enabled_features"]
+    else:
+        assert (
+            json.loads(flags[flags.index("--speculative-config") + 1])["method"]
+            == method
+        )
+        assert "spec_decoding" in result["enabled_features"]
+    doc["presets"]["decode"]["select"]["features"]["reasoning"] = "dspark"
+    path.write_text(yaml.safe_dump(doc))
+    with pytest.raises(ppu_recipe.ValidationError, match="reasoning.*known mode"):
+        ppu_recipe.resolve_recipe(path, preset="decode", base_env={})
+
+
+@pytest.mark.parametrize(
+    "variant,devices,parallel_flag",
+    [
+        ("default", 8, "--pipeline-parallel-size"),
+        ("w8a8_int8", 16, "--pipeline-parallel-size"),
+        ("w8a8_int8", 16, "--data-parallel-size"),
+    ],
+)
+def test_multi_node_tp_pp_or_dp_without_ep(tmp_path, variant, devices, parallel_flag):
+    doc = yaml.safe_load(
+        (RECIPES_DIR / "deepseek-ai" / "DeepSeek-V4-Pro.yaml").read_text()
+    )
+    prefill = doc["presets"]["prefill"]
+    prefill["variants"] = [variant]
+    prefill["topology"] = {
+        "kind": "multi_node",
+        "nodes": 2,
+        "devices_per_node": devices,
+    }
+    prefill["args"] = [
+        parallel_flag,
+        "2",
+        "--nnodes",
+        "2",
+        "--node-rank",
+        "{node_rank}",
+        "--master-addr",
+        "{master_addr}",
+    ]
+    path = tmp_path / "recipe.yaml"
+    path.write_text(yaml.safe_dump(doc))
+    result = ppu_recipe.resolve_recipe(
+        path, variant=variant, preset="prefill", base_env={}
+    )
+    assert result["ppu_count"] == devices * 2
+    assert "--enable-expert-parallel" not in result["flags"]
+    assert (
+        "not runnable on single-node CI"
+        in ppu_recipe.check_single_node_sanity_compatibility(result)
+    )
+    ppu_recipe.validate_serving_recipe_structure(doc, context="recipe")
+
+    del prefill["args"][-2:]
+    with pytest.raises(
+        ppu_recipe.ValidationError, match="missing required placeholder.*master_addr"
+    ):
+        ppu_recipe.validate_serving_recipe_structure(doc, context="recipe")
+    prefill["topology"]["nodes"] = 1
+    with pytest.raises(
+        ppu_recipe.ValidationError, match="multi_node topology requires nodes >= 2"
+    ):
+        ppu_recipe.validate_serving_recipe_structure(doc, context="recipe")
+
+
+def test_preset_overrides_select_topology_and_json_per_target(tmp_path: Path) -> None:
+    doc = yaml.safe_load((RECIPES_DIR / "zai-org" / "GLM-5.3.yaml").read_text())
+    doc["variants"]["w4a16"] = {
+        "hardware": "zhenwu_810e",
+        "precision": "w4a16_mxfp4",
+        "topology": {"kind": "single_node", "nodes": 1, "devices_per_node": 16},
+        "assets": {"model": "glm-fixture-w4a16", "tokenizer": "glm-fixture-w4a16"},
+        "hf_model_id": "example/glm-fixture-w4a16",
+        "served_name": "glm-fixture-w4a16",
+        "golden_model_key": "glm_fixture_w4a16",
+        "extra_args": ["--tensor-parallel-size", "16"],
+    }
+    for slot, role in (("pd_prefill", "prefill"), ("pd_decode", "decode")):
+        preset = doc["presets"][slot]
+        preset.pop("hardware", None)
+        preset.pop("variants", None)
+        preset["args"][preset["args"].index("--gpu-memory-utilization") + 1] = "0.9"
+        preset["select"] = {"features": {"spec_decoding": True}}
+        preset["hardware_overrides"] = {
+            "zhenwu_810e": {
+                "topology": {
+                    "kind": "pd_disagg",
+                    "role": role,
+                    "nodes": 1,
+                    "devices_per_node": 16,
+                },
+                "tp": 16,
+                "remove_args": ["--data-parallel-size"],
+                "select": {"features": {"spec_decoding": False}},
+                "json_args": {"--speculative-config": {"kv_cache_dtype": "bfloat16"}},
+            }
+        }
+        preset["variant_overrides"] = {
+            "default": {
+                "args": ["--gpu-memory-utilization", "0.95", "--block-size", "256"]
+            },
+            "w4a16": {
+                "select": {"features": {"spec_decoding": True}},
+                "json_args": {"--speculative-config": {"kv_cache_dtype": "fp8"}},
+            },
+        }
+    decode_ep = doc["presets"]["decode_ep"]
+    del decode_ep["hardware"]
+    decode_ep["hardware_overrides"] = {
+        "zhenwu_810e": {
+            "topology": {"kind": "multi_node_ep", "nodes": 4, "devices_per_node": 16},
+            "args": ["--data-parallel-size", "64"],
+        }
+    }
+    path = tmp_path / "recipe.yaml"
+    path.write_text(yaml.safe_dump(doc))
+    entries = ppu_recipe.iter_recipe_catalog_entries(path)
+    assert {
+        (item["variant"], item["hardware"], item["resolved"]["ppu_count"])
+        for item in entries
+        if item["preset"] == "pd_prefill"
+    } == {
+        ("default", "zhenwu_m890", 8),
+        ("fp8", "zhenwu_m890", 8),
+        ("w4a16", "zhenwu_810e", 16),
+    }
+    assert {
+        (item["hardware"], item["resolved"]["ppu_count"])
+        for item in entries
+        if item["preset"] == "decode_ep"
+    } == {("zhenwu_m890", 32), ("zhenwu_810e", 64)}
+    for slot in ("pd_prefill", "pd_decode"):
+        m890 = ppu_recipe.resolve_recipe(path, preset=slot, base_env={})
+        assert m890["flags"][m890["flags"].index("--block-size") + 1] == "256"
+        assert (
+            m890["flags"][m890["flags"].index("--gpu-memory-utilization") + 1] == "0.95"
+        )
+        fp8 = ppu_recipe.resolve_recipe(path, variant="fp8", preset=slot, base_env={})
+        assert "--block-size" not in fp8["flags"]
+        assert fp8["flags"][fp8["flags"].index("--gpu-memory-utilization") + 1] == "0.9"
+        zhenwu_810e = ppu_recipe.resolve_recipe(
+            path, variant="w4a16", preset=slot, base_env={}
+        )
+        flags = zhenwu_810e["flags"]
+        assert flags[flags.index("--tensor-parallel-size") + 1] == "16"
+        assert (
+            json.loads(flags[flags.index("--speculative-config") + 1])["kv_cache_dtype"]
+            == "fp8"
+        )
+    preset = doc["presets"]["pd_prefill"]
+    for field, key in (
+        ("variant_overrides", "missing"),
+        ("hardware_overrides", "missing"),
+    ):
+        preset[field][key] = {}
+        with pytest.raises(
+            ppu_recipe.ValidationError, match=f"{field}.*unknown key.*missing"
+        ):
+            ppu_recipe.validate_serving_recipe_structure(doc, context="recipe")
+        del preset[field][key]
+    preset["hardware_overrides"]["zhenwu_810e"]["topology"]["role"] = "decode"
+    with pytest.raises(
+        ppu_recipe.ValidationError, match=r"topology.role must be 'prefill'"
+    ):
+        ppu_recipe.validate_serving_recipe_structure(doc, context="recipe")
+
+
+def test_external_deepep_env_in_preset_overrides(tmp_path) -> None:
+    doc = yaml.safe_load(
+        (RECIPES_DIR / "deepseek-ai" / "DeepSeek-V4-Pro.yaml").read_text()
+    )
+    peers = "DEEPEP_NUM_MAX_ICN_PEERS"
+    if peers not in doc["ppu"]["external_env"]:
+        doc["ppu"]["external_env"].append(peers)
+    preset = doc["presets"]["decode"]
+    preset.setdefault("env", {})[peers] = "32"
+    preset["variant_overrides"] = {"default": {"env": {peers: "16"}}}
+    path = tmp_path / "recipe.yaml"
+    path.write_text(yaml.safe_dump(doc))
+    resolved = ppu_recipe.resolve_recipe(path, preset="decode", base_env={})
+    assert resolved["server_env"][peers] == "16"
+
+    del preset["variant_overrides"]
+    path.write_text(yaml.safe_dump(doc))
+    without_override = ppu_recipe.resolve_recipe(path, preset="decode", base_env={})
+    assert without_override["server_env"][peers] == "32"
+    doc["ppu"]["external_env"].remove(peers)
+    with pytest.raises(
+        ppu_recipe.ValidationError, match="must be listed in ppu.external_env"
+    ):
+        ppu_recipe.validate_serving_recipe_structure(doc, context="recipe")
+
+
+@pytest.mark.parametrize("preset", ["decode", "pd_decode"])
+def test_draft_model_asset_is_resolved_without_exposing_mapped_path(tmp_path, preset):
+    doc = yaml.safe_load((RECIPES_DIR / "zai-org" / "GLM-5.3.yaml").read_text())
+    settings = doc["presets"][preset]
+    settings["json_args"] = {
+        "--speculative-config": {
+            "method": "eagle3",
+            "model": "{draft_model}",
+            "num_speculative_tokens": 3,
+        }
+    }
+    path = tmp_path / "recipe.yaml"
+    path.write_text(yaml.safe_dump(doc))
+    with pytest.raises(ppu_recipe.ValidationError, match="requires assets.draft_model"):
+        ppu_recipe.resolve_recipe(path, preset=preset, base_env={})
+    doc["ppu"]["assets"]["draft_model"] = "fixture-draft"
+    doc["ppu"]["draft_hf_model_id"] = "Inferact/MiniMax-M3-EAGLE3"
+    path.write_text(yaml.safe_dump(doc))
+    public = ppu_recipe.resolve_recipe(path, preset=preset, base_env={})
+    ppu_recipe.redact_and_verify_public_payload(public, allow_loopback=True)
+    assert public["resolved_draft_model"] == "Inferact/MiniMax-M3-EAGLE3"
+    assets = tmp_path / "assets.yaml"
+    local_path = "/" + "ppusw" + "/{release}/fixture-draft"
+    assets.write_text(yaml.safe_dump({"fixture-draft": local_path}))
+    mapped = ppu_recipe.resolve_recipe(
+        path, preset=preset, assets_map_path=assets, base_env={}
+    )
+    flags = mapped["flags"]
+    assert (
+        json.loads(flags[flags.index("--speculative-config") + 1])["model"]
+        == local_path
+    )
+    assert mapped["config_digest"] == public["config_digest"]
+    settings["json_args"]["--speculative-config"]["model"] = local_path.replace(
+        "{release}/", ""
+    )
+    path.write_text(yaml.safe_dump(doc))
+    with pytest.raises(ppu_recipe.ValidationError, match="matched local_path"):
+        ppu_recipe.resolve_recipe(path, preset=preset, base_env={})
 
 
 def test_validate_rejects_unknown_keys_bad_env_json_and_leaks(tmp_path: Path) -> None:
@@ -3391,6 +3676,8 @@ def test_hardware_precision_binding_contract(tmp_path: Path) -> None:
         ("zhenwu_810e", "int8"),
         ("zhenwu_810e", "w8a8_int8"),
         ("zhenwu_810e", "w4a8_int8"),
+        ("zhenwu_810e", "w4a16"),
+        ("zhenwu_810e", "w4a16_mxfp4"),
     ):
         ppu_recipe._validate_hardware_precision(
             hardware=hw, precision=prec, context="control"
@@ -3401,7 +3688,6 @@ def test_hardware_precision_binding_contract(tmp_path: Path) -> None:
         ("zhenwu_m890", "w8a8_int8", "only allows bf16 or mxfp4/fp4/fp8"),
         ("zhenwu_m890", "int8", "only allows bf16 or mxfp4/fp4/fp8"),
         ("zhenwu_m890", "fp16", "only allows bf16 or mxfp4/fp4/fp8"),
-        ("zhenwu_810e", "mxfp4", "only allows bf16 or int8 precision"),
         ("zhenwu_810e", "fp8", "only allows bf16 or int8 precision"),
         ("zhenwu_810e", "fp16", "only allows bf16 or int8 precision"),
     ):
@@ -3410,6 +3696,22 @@ def test_hardware_precision_binding_contract(tmp_path: Path) -> None:
         bad["variants"]["default"]["precision"] = bad_prec
         with pytest.raises(ppu_recipe.ValidationError, match=match):
             ppu_recipe.validate_serving_recipe_structure(bad, context="bad_hw_prec")
+
+    for precision in ("mxfp4", "mxfp4_fp8"):
+        explicit = copy.deepcopy(glm_doc)
+        explicit["variants"]["default"].update(
+            hardware="zhenwu_810e", precision=precision
+        )
+        ppu_recipe.validate_serving_recipe_structure(explicit, context="explicit")
+        del explicit["variants"]["default"]["hardware"]
+        path = tmp_path / "implicit.yaml"
+        path.write_text(yaml.safe_dump(explicit))
+        expanded = ppu_recipe.iter_recipe_catalog_entries(path)
+        assert {row["hardware"] for row in expanded if row["variant"] == "default"} == {
+            "zhenwu_m890"
+        }
+        with pytest.raises(ppu_recipe.ValidationError, match="explicitly bound"):
+            ppu_recipe.resolve_recipe(path, hardware="zhenwu_810e")
 
     # 3. Policy cross-binding rejected (810E policy pointing at MXFP4 variant, or M890 at w8a8_int8)
     synth_int8_variant = {
@@ -4782,13 +5084,13 @@ def test_vllm_dp_env_fallback_crossnode_tp_and_hybrid_headless_contract(
 
     # Conflicting recipe VLLM_DP_SIZE alongside CLI --data-parallel-size > 1 fails closed
     conflict_dp = copy.deepcopy(glm_orig)
-    conflict_dp["presets"]["pd_decode"]["env"] = {
-        **conflict_dp["presets"]["pd_decode"]["env"],
+    conflict_dp["presets"]["decode_ep"]["env"] = {
+        **conflict_dp["presets"]["decode_ep"]["env"],
         "VLLM_DP_SIZE": "2",
     }
     with pytest.raises(
         ppu_recipe.ValidationError,
-        match=r"recipe env VLLM_DP_SIZE \(2\) conflicts with --data-parallel-size \(8\)",
+        match=r"recipe env VLLM_DP_SIZE \(2\) conflicts with --data-parallel-size \(32\)",
     ):
         ppu_recipe.validate_serving_recipe_structure(
             conflict_dp, context="conflict_env_dp"
