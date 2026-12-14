@@ -231,7 +231,7 @@ min_tests = 15
 
 [[entry]]
 id = "openai_tool_calls_serialization"
-path = "tests/entrypoints/openai/test_tool_calls_serialization.py"
+path = "tests/entrypoints/unit_tests/openai/test_tool_calls_serialization.py"
 mode = "direct"
 chips = ["cpu", "810e", "890p"]
 category = "protocol"
