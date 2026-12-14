@@ -7,14 +7,11 @@ visible KV tile into a per-step ``[heads, max_k_tiles, tokens]`` buffer, then a
 single ``sparse_topk_select`` writes the selected tiles into the model-shared
 ``topk_indices_buffer`` that the sparse attend reads back.
 
-Unlike ``fmha_sm100``, SAIL's ``sparse_topk_select`` takes a *scalar*
-``num_valid_pages`` while every query token has its own causal page count. The
-init/local blocks are therefore forced per token with a small Triton kernel
-before the select, and out-of-range selections are clamped afterwards.
+Both score dtypes use SAIL's scalar-length top-k with per-token init/local
+forcing and causal clamping.
 
-Indexer and attend run between cudagraph segments
-(``eager_break_during_capture``), so the plan is rebuilt eagerly in ``build``
-and the score buffer is a plain per-step allocation.
+Decode uses stable graph buffers; its metadata kernels and planner run at the
+first indexer layer and are replayed with the attention kernels.
 """
 
 from __future__ import annotations
@@ -41,6 +38,8 @@ from vllm.v1.attention.backend import (
 from vllm_sail.models.minimax_m3_msa.adapter import require_sail_msa_ops
 from vllm_sail.models.minimax_m3_msa.common import (
     PAGE_SIZE,
+    DecodeGraphBuffers,
+    DecodeGraphState,
     PlanWorkspacePool,
     clamp_topk_to_causal,
     flat_page_table,
@@ -88,18 +87,16 @@ class MiniMaxM3IndexerSailMSAMetadata(MiniMaxM3IndexerMetadata):
     # Per-token causal page count cdiv(pos + 1, PAGE_SIZE); drives init/local
     # forcing and the post-select clamp.
     sail_num_valid_pages: torch.Tensor | None = None
+    sail_graph_state: DecodeGraphState | None = None
 
 
 class MiniMaxM3IndexerSailMSAMetadataBuilder(MiniMaxM3IndexerTritonMetadataBuilder):
-    """Builds the SAIL plan eagerly; decode metadata comes from the Triton
-    builder (unused by this impl but kept for parity with the base contract)."""
+    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
+    supports_draft_decode_metadata_update: ClassVar[bool] = False
 
-    # The plan, page table and score buffer are rebuilt per step from the
-    # batch's lengths (``max_k_tiles`` grows with the context), so a FULL graph
-    # would keep replaying capture-time pointers. PIECEWISE capture is safe:
-    # ``_run_attention`` is an eager break there and runs these kernels with
-    # the fresh metadata.
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.NEVER
+    @classmethod
+    def supports_varlen_decode(cls) -> bool:
+        return False
 
     def __init__(
         self,
@@ -123,6 +120,19 @@ class MiniMaxM3IndexerSailMSAMetadataBuilder(MiniMaxM3IndexerTritonMetadataBuild
         self.indexer_fp8 = selection.indexer_fp8
         self._ops = require_sail_msa_ops()
         self._plans = PlanWorkspacePool()
+        self._graphs = DecodeGraphBuffers(
+            vllm_config,
+            device,
+            self.num_index_heads,
+            1,
+            0,
+            self.score_dtype,
+            self.indexer_fp8,
+        )
+
+    def build_for_cudagraph_capture(self, common_attn_metadata):
+        assert common_attn_metadata.max_query_len <= self._graphs.max_query_len
+        return self.build(0, common_attn_metadata)
 
     def build(
         self,
@@ -130,6 +140,26 @@ class MiniMaxM3IndexerSailMSAMetadataBuilder(MiniMaxM3IndexerTritonMetadataBuild
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
     ) -> MiniMaxM3IndexerSailMSAMetadata:
+        if common_attn_metadata.max_query_len <= self._graphs.max_query_len:
+            state = self._graphs.get(common_attn_metadata)
+            return MiniMaxM3IndexerSailMSAMetadata(
+                seq_lens=common_attn_metadata.seq_lens,
+                max_seq_len=common_attn_metadata.max_seq_len,
+                slot_mapping=common_attn_metadata.slot_mapping,
+                num_actual_tokens=state.tokens,
+                num_decodes=state.rows,
+                num_decode_tokens=state.tokens,
+                num_prefills=0,
+                num_prefill_tokens=0,
+                prefill=None,
+                decode=None,
+                sail_plan=state.plan,
+                sail_kv_indices=state.indices,
+                sail_max_score=state.score,
+                sail_max_k_tiles=state.max_k_tiles,
+                sail_num_valid_pages=state.pages,
+                sail_graph_state=state,
+            )
         base = super().build(common_prefix_len, common_attn_metadata, fast_build)
 
         num_reqs = common_attn_metadata.num_reqs
@@ -254,6 +284,9 @@ class MiniMaxM3IndexerSailMSAImpl(MiniMaxM3IndexerImpl):
         md = attn_metadata[self.index_cache.prefix]
         assert isinstance(md, MiniMaxM3IndexerSailMSAMetadata)
 
+        state = md.sail_graph_state
+        if state is not None and not state.prepared:
+            state.prepare()
         num_tokens = md.num_actual_tokens
         index_q = index_query[:num_tokens].view(
             -1, self.num_index_heads, self.index_head_dim
@@ -275,7 +308,7 @@ class MiniMaxM3IndexerSailMSAImpl(MiniMaxM3IndexerImpl):
             index_q,
             k_pages,
             k_pages,  # V placeholder; not read with output_o=False
-            md.sail_plan,
+            md.sail_plan if state is None else state.plan,
             kv_indices=md.sail_kv_indices,
             output_o=False,
             output_maxscore=True,
@@ -284,26 +317,25 @@ class MiniMaxM3IndexerSailMSAImpl(MiniMaxM3IndexerImpl):
             max_score_dtype=md.sail_max_score.dtype,
         )
 
-        # SAIL's select takes a scalar valid-page count, so force each token's
-        # init/local tiles here (OnlyScore leaves init blocks unwritten and the
-        # local window depends on the per-token causal length).
-        force_init_local_scores(
-            md.sail_max_score,
-            md.sail_num_valid_pages,
-            self.init_blocks,
-            self.local_blocks,
-        )
-
         out = buf[:num_tokens]
-        self._ops.sparse_topk_select(
-            md.sail_max_score,
-            self.topk_blocks,
-            num_valid_pages=md.sail_max_k_tiles,
-            output=out,
-        )
-        # Drop the selections that only won because their tile is -inf padding
-        # past this token's causal range, keeping ascending order + -1 tail.
-        clamp_topk_to_causal(out, md.sail_num_valid_pages)
+        if state is not None:
+            state.select_topk(
+                out, self.topk_blocks, self.init_blocks, self.local_blocks
+            )
+        else:
+            force_init_local_scores(
+                md.sail_max_score,
+                md.sail_num_valid_pages,
+                self.init_blocks,
+                self.local_blocks,
+            )
+            self._ops.sparse_topk_select(
+                md.sail_max_score,
+                self.topk_blocks,
+                num_valid_pages=md.sail_max_k_tiles,
+                output=out,
+            )
+            clamp_topk_to_causal(out, md.sail_num_valid_pages)
 
         # The attend reads ``buf`` directly; this return is vestigial.
         return None, None

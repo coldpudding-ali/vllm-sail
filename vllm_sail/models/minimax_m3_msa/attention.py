@@ -37,6 +37,8 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm_sail.models.minimax_m3_msa.adapter import require_sail_msa_ops
 from vllm_sail.models.minimax_m3_msa.common import (
     PAGE_SIZE,
+    DecodeGraphBuffers,
+    DecodeGraphState,
     PlanWorkspacePool,
     flat_page_table,
     plan_device,
@@ -74,14 +76,16 @@ class MiniMaxM3SparseSailMSAMetadata(MiniMaxM3SparseMetadata):
     sail_plan: tuple | None = None
     # Compacted paged page table ([sum_pages] int32) the plan was built for.
     sail_kv_indices: torch.Tensor | None = None
+    sail_graph_state: DecodeGraphState | None = None
 
 
 class MiniMaxM3SparseSailMSAMetadataBuilder(MiniMaxM3SparseMetadataBuilder):
-    """Builds the SAIL sparse attend plan per step (attention runs eagerly)."""
+    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
+    supports_draft_decode_metadata_update: ClassVar[bool] = False
 
-    # Same reason as the indexer builder: the plan and compacted page table are
-    # rebuilt per step, so FULL-graph replay would use stale pointers.
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.NEVER
+    @classmethod
+    def supports_varlen_decode(cls) -> bool:
+        return False
 
     def __init__(
         self,
@@ -111,6 +115,19 @@ class MiniMaxM3SparseSailMSAMetadataBuilder(MiniMaxM3SparseMetadataBuilder):
         self._smem_limit = getattr(
             props, "shared_memory_per_block_optin", 0
         ) or getattr(props, "shared_memory_per_block", 0)
+        self._graphs = DecodeGraphBuffers(
+            vllm_config,
+            device,
+            self.num_q_heads,
+            self.num_kv_heads,
+            self.topk_blocks,
+            None,
+            self.use_fp8_kv,
+        )
+
+    def build_for_cudagraph_capture(self, common_attn_metadata):
+        assert common_attn_metadata.max_query_len <= self._graphs.max_query_len
+        return self.build(0, common_attn_metadata)
 
     def build(
         self,
@@ -118,6 +135,24 @@ class MiniMaxM3SparseSailMSAMetadataBuilder(MiniMaxM3SparseMetadataBuilder):
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
     ) -> MiniMaxM3SparseSailMSAMetadata:
+        if common_attn_metadata.max_query_len <= self._graphs.max_query_len:
+            state = self._graphs.get(common_attn_metadata)
+            return MiniMaxM3SparseSailMSAMetadata(
+                seq_lens=common_attn_metadata.seq_lens,
+                max_seq_len=common_attn_metadata.max_seq_len,
+                slot_mapping=common_attn_metadata.slot_mapping,
+                page16_slot_mapping=None,
+                num_actual_tokens=state.tokens,
+                num_decodes=state.rows,
+                num_decode_tokens=state.tokens,
+                num_prefills=0,
+                num_prefill_tokens=0,
+                prefill=None,
+                decode=None,
+                sail_plan=state.plan,
+                sail_kv_indices=state.indices,
+                sail_graph_state=state,
+            )
         base = super().build(common_prefix_len, common_attn_metadata, fast_build)
 
         num_reqs = common_attn_metadata.num_reqs
@@ -243,6 +278,9 @@ class MiniMaxM3SparseSailMSAImpl(MiniMaxM3SparseImpl):
         assert main_md.sail_plan is not None
         assert main_md.sail_kv_indices is not None
 
+        state = main_md.sail_graph_state
+        if state is not None and not state.prepared:
+            state.prepare()
         num_tokens = main_md.num_actual_tokens
         topk = layer.topk_indices_buffer  # type: ignore[attr-defined]
         assert topk is not None
@@ -284,7 +322,7 @@ class MiniMaxM3SparseSailMSAImpl(MiniMaxM3SparseImpl):
             q,
             k_cache,
             v_cache,
-            main_md.sail_plan,
+            main_md.sail_plan if state is None else state.plan,
             kv_indices=main_md.sail_kv_indices,
             kv_block_indexes=topk[:num_tokens],
             out=out,
