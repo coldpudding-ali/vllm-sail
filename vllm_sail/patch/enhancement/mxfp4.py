@@ -524,6 +524,7 @@ def install() -> None:
     )
     def _convert_weight(
         mxfp4_backend,
+        experts_cls,
         layer: torch.nn.Module,
         w13_weight: torch.Tensor,
         w2_weight: torch.Tensor,
@@ -531,16 +532,13 @@ def install() -> None:
         w2_weight_scale: torch.Tensor,
         w13_bias: torch.Tensor | None = None,
         w2_bias: torch.Tensor | None = None,
-        _cache_permute_indices: dict | None = None,
-        activation=None,
-        use_separated_a4w4: bool = False,
         activation_quant_key=None,
         requested_activation_key=None,
-        *,
-        activation_key=None,
     ):
         if mxfp4_backend in _ppu_backends("w4a16"):
+            # The PPU BF16 experts consume Marlin's packed weight layout.
             mxfp4_backend = oracle.Mxfp4MoeBackend.MARLIN
+            experts_cls = oracle.backend_to_kernel_cls(mxfp4_backend)[0]
         if mxfp4_backend in _ppu_backends("w4a16mma"):
             from vllm_sail.model_executor.layers.fused_moe.deep_gemm_utils import (
                 preprocess_mxfp4_w4a16_scales,
@@ -577,19 +575,9 @@ def install() -> None:
                 w13_bias,
                 w2_bias,
             )
-        from inspect import signature
-
-        if activation_quant_key is None:
-            activation_quant_key = activation_key
-        if "activation_quant_key" in signature(_upstream_convert_weight).parameters:
-            activation_kwargs = {
-                "activation_quant_key": activation_quant_key,
-                "requested_activation_key": requested_activation_key,
-            }
-        else:
-            activation_kwargs = {"activation_key": activation_quant_key}
         return _upstream_convert_weight(
             mxfp4_backend,
+            experts_cls,
             layer,
             w13_weight,
             w2_weight,
@@ -597,10 +585,8 @@ def install() -> None:
             w2_weight_scale,
             w13_bias,
             w2_bias,
-            _cache_permute_indices,
-            activation=activation,
-            use_separated_a4w4=use_separated_a4w4,
-            **activation_kwargs,
+            activation_quant_key=activation_quant_key,
+            requested_activation_key=requested_activation_key,
         )
 
     @patch(

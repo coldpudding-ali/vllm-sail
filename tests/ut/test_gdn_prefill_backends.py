@@ -43,6 +43,7 @@ def test_e2e_platform_double_preserves_resolver_routes(
     stub(monkeypatch, is_cuda=is_cuda, is_ppu=is_ppu, capability=capability)
     namespace = {
         "current_platform": module.current_platform,
+        "envs": NS(VLLM_BATCH_INVARIANT=False),
         "_pla_prefill_supported": lambda _: True,
     }
     config = NS(
@@ -112,6 +113,7 @@ def resolve(monkeypatch):
 
         namespace = {
             "current_platform": platform,
+            "envs": NS(VLLM_BATCH_INVARIANT=False),
             "rocm_aiter_ops": NS(is_gdn_flydsl_prefill_available=aiter_available),
             "torch": NS(bfloat16="bfloat16", float16="float16"),
             "logger": NS(warning_once=lambda *args: warnings.append(args)),

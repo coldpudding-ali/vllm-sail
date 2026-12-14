@@ -86,8 +86,9 @@ def runtime(monkeypatch, patch_utils_module):
         def all_gatherv(self, output_tensor, input_tensor, sizes, stream=None):
             raise AssertionError("unpatched variable gather")
 
-        def _comm_for(self, stream):
-            return f"comm-{stream.cuda_stream}"
+        def _resolve_stream(self, stream):
+            handle = 7 if stream is None else stream.cuda_stream
+            return f"comm-{handle}", handle
 
         def suspend(self):
             delegated.append(self)

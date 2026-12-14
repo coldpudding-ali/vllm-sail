@@ -376,7 +376,25 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
             )
         return self._symm_buffers[key]
 
-    def forward(self, hidden_states, topk_weights, topk_ids, shared_experts=None):
+    def localize_weights(self) -> bool:
+        # PPU GEMMs consume the original expert-major weight layout.
+        return False
+
+    def staged_inputs(self, num_tokens: int) -> None:
+        # PPU prepares routing and quantized inputs inside forward.
+        return None
+
+    def forward(
+        self,
+        hidden_states,
+        topk_weights,
+        topk_ids,
+        shared_experts=None,
+        *,
+        prestaged=False,
+    ):
+        if prestaged:
+            raise ValueError("SAIL MegaMoE requires unstaged inputs.")
         tokens = hidden_states.shape[0]
         if tokens > self.max_num_tokens:
             raise ValueError(

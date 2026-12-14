@@ -6,7 +6,7 @@
 # tiers. vllm_sail/native/stubs.py registers each one so a call fails
 # with a named NotImplementedError instead of an AttributeError, and so
 # capability probes answer False instead of raising.
-# Upstream vLLM 974bded893a932e06b62e25f64b61b079d642c52; compiled tiers a.
+# Upstream vLLM 42dfe1d2f5c77d81d1d85f36690f6712cb4bc22a; compiled tiers a.
 
 [[op]]
 namespace = "_C_custom_ar"
@@ -330,14 +330,6 @@ reason = "no PPU implementation"
 
 [[op]]
 namespace = "_C"
-name = "gptq_gemm"
-schema = "gptq_gemm(Tensor a, Tensor b_q_weight, Tensor b_gptq_qzeros, Tensor b_gptq_scales, bool use_exllama, bool use_v2_format, int bit) -> Tensor"
-kind = "compute"
-tier = "b"
-reason = "direct cuBLAS calls (map to acblas, or exclude)"
-
-[[op]]
-namespace = "_C"
 name = "gptq_marlin_repack"
 schema = "gptq_marlin_repack(Tensor b_q_weight, SymInt size_k, SymInt size_n, int num_bits) -> Tensor"
 kind = "compute"
@@ -350,7 +342,7 @@ name = "gptq_shuffle"
 schema = "gptq_shuffle(Tensor! q_weight, int bit) -> ()"
 kind = "compute"
 tier = "b"
-reason = "direct cuBLAS calls (map to acblas, or exclude)"
+reason = "no PPU implementation"
 
 [[op]]
 namespace = "_C"

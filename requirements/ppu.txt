@@ -8,6 +8,8 @@
 # (warn by default; fail closed with VLLM_SAIL_STRICT_COMPAT=1 in CI).
 apache-tvm-ffi==0.1.9
 fastsafetensors>=0.3.2
+# The pinned vLLM API server imports meteorjson at startup.
+meteorjson>=3.13.0,<4
 tokenspeed-mla==0.1.2
 # The upstream glm5next model imports Glm5NextTextConfig, which older
 # transformers releases do not ship; the plugin loads that model at install().

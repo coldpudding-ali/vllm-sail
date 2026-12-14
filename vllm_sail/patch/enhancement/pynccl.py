@@ -157,7 +157,10 @@ def _with_communicator_globals(fn):
 )
 @_with_communicator_globals
 def all_gather(
-    self, output_tensor: torch.Tensor, input_tensor: torch.Tensor, stream=None
+    self,
+    output_tensor: torch.Tensor,
+    input_tensor: torch.Tensor,
+    stream: torch.Stream | None = None,
 ):
     if self.disabled:
         return
@@ -168,8 +171,7 @@ def all_gather(
         f"this nccl communicator is created to work on {self.device}, "
         f"but the input tensor is on {input_tensor.device}"
     )
-    if stream is None:
-        stream = current_stream()
+    comm, nccl_stream = self._resolve_stream(stream)
     # PPU MODIFICATION: begin
     from vllm.platforms import current_platform
 
@@ -186,8 +188,8 @@ def all_gather(
         count,
         ncclDataTypeEnum.from_torch(dtype),
         # PPU MODIFICATION: end
-        self._comm_for(stream),
-        cudaStream_t(stream.cuda_stream),
+        comm,
+        nccl_stream,
     )
 
 
@@ -203,7 +205,7 @@ def all_gatherv(
     output_tensor: torch.Tensor,
     input_tensor: torch.Tensor,
     sizes: list[int],
-    stream=None,
+    stream: torch.Stream | None = None,
 ):
     if self.disabled:
         return
@@ -214,9 +216,8 @@ def all_gatherv(
         f"this nccl communicator is created to work on {self.device}, "
         f"but the input tensor is on {input_tensor.device}"
     )
-    if stream is None:
-        stream = current_stream()
     assert output_tensor.shape[0] == sum(sizes)
+    comm, nccl_stream = self._resolve_stream(stream)
     # PPU MODIFICATION: begin
     from vllm.platforms import current_platform
 
@@ -238,8 +239,8 @@ def all_gatherv(
             ncclDataTypeEnum.from_torch(dtype),
             # PPU MODIFICATION: end
             root,
-            self._comm_for(stream),
-            cudaStream_t(stream.cuda_stream),
+            comm,
+            nccl_stream,
         )
         split_offset += split_size
     self.nccl.ncclGroupEnd()

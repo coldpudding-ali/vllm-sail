@@ -56,3 +56,10 @@ PY
     done <<< "$wheel_requirements"
     ppu_ci_install_if_missing "$@" "${requirements[@]}"
 }
+
+# The --no-deps wheel install leaves older images without the API server's
+# JSON library. Resolve its version from the installed SAIL wheel.
+ppu_ci_install_server_dependencies() {
+    PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
+        ppu_ci_install_wheel_dependency meteorjson ''
+}

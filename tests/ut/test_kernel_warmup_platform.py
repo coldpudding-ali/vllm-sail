@@ -685,7 +685,9 @@ def test_real_replayssm_temporary_state_cleans_overlaid_views_not_padding(
     fail,
 ):
     torch = pytest.importorskip("torch")
-    mixer_cls = type("MambaMixer2", (), {})
+    base = type("MambaBase", (), {})
+    modules("vllm.model_executor.layers.mamba.abstract", MambaBase=base)
+    mixer_cls = type("MambaMixer2", (base,), {})
     modules("vllm.model_executor.layers.mamba.mamba_mixer2", MambaMixer2=mixer_cls)
     storage = torch.full((5, 4), 7.0)
     narrow, wide = storage[:, :2], storage[:, :3]
