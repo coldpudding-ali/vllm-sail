@@ -77,6 +77,7 @@ def runtime(monkeypatch):
         "_select_sail_attend",
         "MSABatchExecutionDescriptor",
         "_with_capacity",
+        "_profile_buffers",
         "_capacity_limit",
         "model_graph_init",
         "capture_graphs",
@@ -107,6 +108,20 @@ def runtime(monkeypatch):
         sys.modules,
         "vllm.v1.worker.gpu",
         ModuleType("vllm.v1.worker.gpu"),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        DP_MODULE,
+        NS(
+            should_skip_dp_coordination=lambda: False,
+            get_dp_group=Mock(),
+            ft_tp_barrier_required=lambda c: False,
+            get_tp_group=None,
+            dist=None,
+            check_ubatch_thresholds=lambda *a, **kw: True,
+            get_num_ubatches=lambda config: 2,
+            DPSyncState=lambda **kw: NS(**kw),
+        ),
     )
     return NS(
         ns=namespace,
@@ -271,13 +286,7 @@ def test_capacity_uses_same_dp_allreduce(
         )
 
     group = NS(cpu_all_reduce_=reduce, dead_dp_ranks=dead)
-    dp = NS(
-        should_skip_dp_coordination=lambda: False,
-        get_dp_group=lambda: group,
-        ft_tp_barrier_required=lambda c: False,
-        DPSyncState=lambda **kw: NS(**kw),
-    )
-    sys.modules["vllm.v1.worker.gpu"].dp_utils = dp
+    sys.modules[DP_MODULE].get_dp_group.return_value = group
     dispatched = []
 
     def dispatch(*a, **kw):
@@ -309,6 +318,85 @@ def test_capacity_uses_same_dp_allreduce(
         assert result.cg_mode == Mode.NONE and state.eager
     else:
         assert dispatched == [expected] and not state.eager
+
+
+@pytest.mark.parametrize(
+    "query,light,heavy", [(1, 32, 63), (8, 4, 7), (1, 33, 63), (8, 5, 7)]
+)
+def test_dbo_never_splits_into_padding(runtime, query, light, heavy):
+    config = NS(
+        enabled=True,
+        model_config=NS(hf_config=NS(model_type="minimax_m3")),
+        parallel_config=NS(use_ubatching=True, enable_fault_tolerance=False),
+    )
+    manager = NS(vllm_config=config)
+    assert runtime.ns["_capacity_limit"](manager) == 0
+    reqs = [light, heavy]
+    tokens = [n * query for n in reqs]
+
+    def reduce(tensor):
+        assert tensor.shape == (7, 2)
+        tensor[:] = [tokens, [2, 2], [query] * 2, [-1, -1], [1, 1], reqs, [0, 0]]
+
+    def dispatch(n, t, q, *, num_ubatches=1, **kw):
+        assert (n, t, q) == (heavy, heavy * query, query)
+        return Descriptor(Mode.FULL, 64, 64 // q, q, num_ubatches=num_ubatches)
+
+    manager.dispatch = dispatch
+    sys.modules[DP_MODULE].get_dp_group.return_value = NS(cpu_all_reduce_=reduce)
+    sync = runtime.bind(
+        "sync_cudagraph_and_dp_padding",
+        DP_MODULE + ".sync_cudagraph_and_dp_padding",
+        None,
+    )
+    for rank in range(2):
+        desc, state = sync(
+            manager,
+            Descriptor(Mode.FULL, 64, 64 // query, query),
+            tokens[rank],
+            reqs[rank],
+            query,
+            2,
+            rank,
+            parallel_config=config.parallel_config,
+            allow_ubatching=True,
+            uniform_decode=True,
+        )
+        assert desc.num_ubatches == (1 if tokens[0] == 32 else 2)
+        assert not state.eager and state.num_tokens_across_dp.tolist() == [64, 64]
+
+
+def test_mixed_dp_without_shared_graph_keeps_local_sizes(runtime):
+    def reduce(tensor):
+        tensor[:] = [
+            [4, 64],
+            [1, 2],
+            [0, 8],
+            [-1, -1],
+            [0, 0],
+            [1, 8],
+            [0, 0],
+            [128, 2560],
+        ]
+
+    sys.modules[DP_MODULE].get_dp_group.return_value = NS(cpu_all_reduce_=reduce)
+    sync = runtime.bind(
+        "sync_cudagraph_and_dp_padding",
+        DP_MODULE + ".sync_cudagraph_and_dp_padding",
+        None,
+    )
+    manager = NS(dispatch=Mock(return_value=Descriptor(Mode.NONE, 64, 8)))
+    with runtime.scope(128):
+        for rank, (desired, t, n, q) in enumerate(
+            [
+                (Descriptor(Mode.PIECEWISE, 8, None), 4, 1, None),
+                (Descriptor(Mode.FULL, 64, 8, 8), 64, 8, 8),
+            ]
+        ):
+            desc, state = sync(manager, desired, t, n, q, 2, rank)
+            assert manager.dispatch.call_args.args == (8, 64, None)
+            assert desc == Descriptor(Mode.NONE, t, n)
+            assert state.eager and state.num_tokens_across_dp.tolist() == [4, 64]
 
 
 def test_sail_selection_keeps_full_graph_mode(runtime):
@@ -347,6 +435,53 @@ def test_workspace_covers_largest_plan_even_if_query_is_short(
     assert buffers.workspace.numel() == 1024
     assert buffers.max_query_len == drafts + 1
     assert (buffers.max_tokens, buffers.max_reqs, buffers.max_k_tiles) == (40, 40, 256)
+
+
+def test_static_kv_profile_includes_decode_buffers_per_microbatch(runtime, monkeypatch):
+    monkeypatch.setitem(
+        sys.modules, "vllm.v1.worker.ubatch_utils", sys.modules[DP_MODULE]
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "msa_for_sail.api",
+        NS(allocate_graph_workspace=lambda *a, **kw: NS(numel=lambda: 1)),
+    )
+    torch = runtime.ns["torch"]
+    torch.empty = lambda size, **kw: np.empty(size, dtype=kw["dtype"])
+    torch.empty_like = np.empty_like
+    runtime.ns["decide_from_config"] = lambda c: NS(
+        enable=True, score_dtype=np.float32, indexer_fp8=False, attend_fp8=False
+    )
+    config = NS(
+        scheduler_config=NS(max_num_seqs=128, max_num_batched_tokens=32768),
+        compilation_config=NS(max_cudagraph_capture_size=512),
+        model_config=NS(
+            max_model_len=327680,
+            enforce_eager=True,
+            hf_config=NS(model_type="minimax_m3"),
+            hf_text_config=NS(
+                index_n_heads=8,
+                num_attention_heads=32,
+                num_key_value_heads=8,
+                index_topk_blocks=16,
+            ),
+        ),
+        parallel_config=NS(tensor_parallel_size=2),
+        cache_config=NS(kv_cache_memory_bytes=None, enable_extensible_kv_cache=False),
+        speculative_config=None,
+    )
+    runner = NS(vllm_config=config, device=NS(index=0))
+    profile = runtime.ns["_profile_buffers"]
+    buffers = profile(runner)
+    assert len(buffers) == 4
+    for b in buffers[::2]:
+        assert b.max_tokens == 128
+        assert b.score.nbytes + b.topk_workspace.nbytes == 10 * 1024**2
+    config.model_config.enforce_eager = False
+    config.speculative_config = NS(num_speculative_tokens=7)
+    assert profile(runner)[0].max_tokens == 1024
+    config.cache_config.kv_cache_memory_bytes = 1024
+    assert not profile(runner)
 
 
 def test_native_topk_uses_active_bucket_and_preallocated_workspace(

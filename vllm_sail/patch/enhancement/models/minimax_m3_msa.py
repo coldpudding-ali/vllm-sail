@@ -24,6 +24,7 @@ from vllm_sail.models.minimax_m3_msa.attention import (
 from vllm_sail.models.minimax_m3_msa.common import (
     GRAPH_CAPACITY,
     PAGE_SIZE,
+    DecodeGraphBuffers,
     graph_capacity,
     select_graph_capacity,
 )
@@ -170,6 +171,64 @@ def _with_capacity(desc, tiles):
     )
 
 
+_RUNNER = "vllm.v1.worker.gpu.model_runner"
+
+
+def _profile_buffers(runner):
+    """Mirror the persistent MSA allocations skipped by V2's attention-free profile."""
+    config = runner.vllm_config
+    if not current_platform.is_ppu() or not is_minimax_m3(config):
+        return []
+    cache = config.cache_config
+    if cache.kv_cache_memory_bytes or cache.enable_extensible_kv_cache:
+        return []
+    selection = decide_from_config(config)
+    if not selection.enable:
+        return []
+
+    from vllm.v1.worker.ubatch_utils import get_num_ubatches
+
+    text = config.model_config.hf_text_config
+    tp = config.parallel_config.tensor_parallel_size
+    buffers = []
+    # V2 creates a separate metadata builder per backend and microbatch.
+    for _ in range(get_num_ubatches(config.parallel_config)):
+        if not envs.VLLM_SAIL_MINIMAX_M3_MSA_INDEXER_TRITON:
+            buffers.append(DecodeGraphBuffers(
+                config, runner.device, max(1, text.index_n_heads // tp), 1, 0,
+                selection.score_dtype, selection.indexer_fp8,
+            ))
+        if not envs.VLLM_SAIL_MINIMAX_M3_MSA_ATTEND_TRITON:
+            buffers.append(DecodeGraphBuffers(
+                config, runner.device, text.num_attention_heads // tp,
+                max(1, text.num_key_value_heads // tp), text.index_topk_blocks,
+                None, selection.attend_fp8,
+            ))
+    return buffers
+
+
+def install_profile_buffers():
+    # Wrap the existing DeepGEMM hook so both reservations enter the same peak.
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    original = GPUModelRunner.profile_run
+
+    @wraps(original)
+    def profile_run(self, *args, **kwargs):
+        buffers = _profile_buffers(self)
+        result = original(self, *args, **kwargs)
+        del buffers
+        return result
+
+    patch(
+        _RUNNER,
+        "GPUModelRunner.profile_run",
+        allow_wrapping=True,
+        reason="Charge persistent SAIL MSA decode buffers to the static KV budget.",
+        remove_when="V2 profiles attention metadata builders before sizing the KV cache.",
+    )(profile_run)
+
+
 def _capacity_limit(owner):
     manager = getattr(owner, "cudagraph_manager", None)
     if manager is not None:
@@ -181,20 +240,19 @@ def _capacity_limit(owner):
     enabled = (
         current_platform.is_ppu()
         and is_minimax_m3(config)
-        and not envs.VLLM_SAIL_MINIMAX_M3_MSA_INDEXER_TRITON
-        and not envs.VLLM_SAIL_MINIMAX_M3_MSA_ATTEND_TRITON
-        and not config.parallel_config.use_ubatching
         and decide_from_config(config).enable
     )
+    indexer = enabled and not envs.VLLM_SAIL_MINIMAX_M3_MSA_INDEXER_TRITON
+    attend = enabled and not envs.VLLM_SAIL_MINIMAX_M3_MSA_ATTEND_TRITON
+    owner._sail_msa_guard_ubatches = (indexer or attend) and config.parallel_config.use_ubatching
     limit = 0
-    if enabled:
+    if indexer and attend and not config.parallel_config.use_ubatching:
         pages = (config.model_config.max_model_len + PAGE_SIZE - 1) // PAGE_SIZE
         limit = (pages + 127) // 128 * 128
     owner._sail_msa_capacity_limit = limit
     return owner._sail_msa_capacity_limit
 
 
-_RUNNER = "vllm.v1.worker.gpu.model_runner"
 _DP = "vllm.v1.worker.gpu.dp_utils"
 _GRAPH = "vllm.v1.worker.gpu.cudagraph_utils"
 _CAPACITY_REMOVE_WHEN = "vLLM graph capture and replay expose attention context-capacity keys."
@@ -367,10 +425,16 @@ def sync_cudagraph_and_dp_padding(
     uniform_decode=False,
     allow_skip_drafts=False,
 ):
+    # Adapted from vllm/v1/worker/gpu/dp_utils.py (Apache-2.0).
+    # Copyright contributors to the vLLM project.
+    # PPU MODIFICATION: begin
     original = getattr(sync_cudagraph_and_dp_padding, PATCH_MARKER)[
         f"{_DP}.sync_cudagraph_and_dp_padding"
     ]
-    if GRAPH_CAPACITY.get() is None:
+    capacity = GRAPH_CAPACITY.get()
+    if capacity is None and not (
+        allow_ubatching and getattr(cudagraph_manager, "_sail_msa_guard_ubatches", False)
+    ):
         return original(
             cudagraph_manager,
             desired_batch_desc,
@@ -386,34 +450,58 @@ def sync_cudagraph_and_dp_padding(
             uniform_decode,
             allow_skip_drafts,
         )
-    from vllm.v1.worker.gpu import dp_utils
+    from vllm.v1.worker.gpu.dp_utils import (
+        DPSyncState,
+        check_ubatch_thresholds,
+        dist,
+        ft_tp_barrier_required,
+        get_dp_group,
+        get_num_ubatches,
+        get_tp_group,
+        should_skip_dp_coordination,
+    )
+    # PPU MODIFICATION: end
 
     assert dp_size > 1, "DP size must be greater than 1"
     # PPU MODIFICATION: begin
-    tensor = torch.zeros(8, dp_size, dtype=torch.int32, device="cpu")
-    tensor[7][dp_rank] = GRAPH_CAPACITY.get()
+    # DBO uses the original seven rows. Only bucketed runs vote on capacity.
+    tensor = torch.zeros(7 if capacity is None else 8, dp_size, dtype=torch.int32, device="cpu")
+    if capacity is not None:
+        tensor[7][dp_rank] = capacity
     # PPU MODIFICATION: end
     tensor[0][dp_rank] = num_tokens
     tensor[1][dp_rank] = desired_batch_desc.cg_mode.value
-    tensor[2][dp_rank] = uniform_token_count or 0
-    tensor[3][dp_rank] = max_query_len or -1
+    tensor[2][dp_rank] = uniform_token_count or 0  # (0 means None)
+    tensor[3][dp_rank] = max_query_len or -1  # (-1 means None)
     tensor[4][dp_rank] = int(allow_ubatching)
     tensor[5][dp_rank] = num_reqs
     tensor[6][dp_rank] = int(allow_skip_drafts)
-    if dp_utils.should_skip_dp_coordination():
+    if should_skip_dp_coordination():
         tensor[:] = tensor[:, dp_rank, None].clone()
     else:
-        dp_utils.get_dp_group().cpu_all_reduce_(tensor)
+        get_dp_group().cpu_all_reduce_(tensor)
 
+    # Full width, dead slots included: returned in DPSyncState, whose
+    # consumers index it by original dp_rank.
     num_tokens_across_dp_full = tensor[0]
+
     if parallel_config is not None and parallel_config.enable_fault_tolerance:
-        if dp_utils.ft_tp_barrier_required(parallel_config):
-            dp_utils.dist.barrier(group=dp_utils.get_tp_group().cpu_group)
-        if dead_dp_ranks := dp_utils.get_dp_group().dead_dp_ranks:
+        # Per-step barrier over the TP cpu group: a faulted sibling stops
+        # arriving, so survivors fail here on the host instead of leaving
+        # an orphaned TP collective running on device.
+        if ft_tp_barrier_required(parallel_config):
+            dist.barrier(group=get_tp_group().cpu_group)
+
+        if dead_dp_ranks := get_dp_group().dead_dp_ranks:
+            # Drop the failed ranks' columns so the min / all(==1) agreements
+            # below only see ranks that are still running.
             tensor = tensor[:, [r for r in range(dp_size) if r not in dead_dp_ranks]]
 
+    # With dead DP ranks (FT), the dead ranks' columns were dropped above:
+    # dim 1 (per-rank) of these rows covers live ranks only.
     # PPU MODIFICATION: begin
-    GRAPH_CAPACITY.set(int(tensor[7].max()))
+    if capacity is not None:
+        GRAPH_CAPACITY.set(int(tensor[7].max()))
     # PPU MODIFICATION: end
     num_tokens_across_dp = tensor[0]
     cg_mode_across_dp = tensor[1]
@@ -423,95 +511,134 @@ def sync_cudagraph_and_dp_padding(
     num_reqs_across_dp = tensor[5]
     allow_skip_drafts_across_dp = tensor[6]
     skip_drafts = bool(torch.all(allow_skip_drafts_across_dp == 1))
-    synced_uniform_token_count = int(uniform_token_counts_across_dp[0])
+
+    # If ranks disagree on the uniform token count, or its 0 (means None) set to None
+    synced_uniform_token_count: int | None = int(uniform_token_counts_across_dp[0])
     if synced_uniform_token_count == 0 or not torch.all(
         uniform_token_counts_across_dp == synced_uniform_token_count
     ):
         synced_uniform_token_count = None
-    synced_max_query_len = None
+
+    # Varlen decode graphs need the same query-length bound on every rank.
+    synced_max_query_len: int | None = None
     if bool(torch.all(max_query_lens_across_dp != -1)):
         synced_max_query_len = int(max_query_lens_across_dp.max())
+
     if torch.all(num_tokens_across_dp == 0).item():
-        return BatchExecutionDescriptor(
+        synced_desc = BatchExecutionDescriptor(
             cg_mode=CUDAGraphMode.NONE, num_tokens=0, num_reqs=0
-        ), None
+        )
+        return synced_desc, None
+
+    synced_num_reqs = int(num_reqs_across_dp.max())
     if torch.all(allow_ubatching_across_dp == 1):
+        # This rank voted too, so its caller passed a config.
         assert parallel_config is not None
+        # A uniform decode only if every rank runs the same uniform query
+        # length, so every rank reaches the same answer here.
         uniform_decode_across_dp = uniform_decode and torch.all(
             uniform_token_counts_across_dp == (uniform_token_count or 0)
         )
-        if dp_utils.check_ubatch_thresholds(
+        if check_ubatch_thresholds(
             parallel_config,
+            # Thresholds only grow with the token count, so holding the smallest
+            # rank to them holds every rank to them.
             int(num_tokens_across_dp.min()),
             uniform_decode=uniform_decode_across_dp,
         ):
+            # Expert all-to-all requires every rank to split and pad equally.
+            # Empty microbatches run as dummy batches.
             ubatch_num_tokens = int(num_tokens_across_dp.max())
-            num_ubatches = dp_utils.get_num_ubatches(parallel_config)
+            num_ubatches = get_num_ubatches(parallel_config)
             ubatch_desc = None
             if cudagraph_manager is not None:
+                # Match a FULL microbatched CUDA graph, falling back to an eager
+                # descriptor if no graph matches.
                 ubatch_desc = cudagraph_manager.dispatch(
-                    num_reqs,
+                    synced_num_reqs,
                     ubatch_num_tokens,
                     synced_uniform_token_count,
                     num_active_loras=num_active_loras,
                     num_ubatches=num_ubatches,
                 )
-                if 2 * int(num_tokens_across_dp.min()) < ubatch_desc.num_tokens:
+                if (
+                    ubatch_desc.cg_mode == CUDAGraphMode.NONE
+                    or 2 * int(num_tokens_across_dp.min()) < ubatch_desc.num_tokens
+                ):
+                    # If no graph matches or one rank has an empty second
+                    # microbatch, run eager with this rank's own requests.
                     ubatch_desc = None
             if ubatch_desc is None:
                 ubatch_desc = BatchExecutionDescriptor(
                     cg_mode=CUDAGraphMode.NONE,
                     num_tokens=ubatch_num_tokens,
                     num_reqs=num_reqs,
+                    num_active_loras=desired_batch_desc.num_active_loras,
                     num_ubatches=num_ubatches,
                 )
+            # Refresh the token count to include CUDA graph padding.
             ubatch_num_tokens = ubatch_desc.num_tokens
-            return ubatch_desc, dp_utils.DPSyncState(
-                num_tokens_across_dp=torch.full_like(
-                    num_tokens_across_dp_full, ubatch_num_tokens
-                ),
-                uniform_token_count=synced_uniform_token_count,
-                max_query_len=synced_max_query_len,
-                eager=ubatch_desc.cg_mode == CUDAGraphMode.NONE,
-                num_reqs=int(num_reqs_across_dp.max()),
-                skip_drafts=skip_drafts,
-            )
+            # PPU MODIFICATION: begin
+            # Match create_ubatch_slices, including the request-aligned split
+            # for verification. A padding-only slice has max_query_len=0.
+            # Fall through together to ordinary dispatch, even for eager DBO.
+            width = ubatch_num_tokens // num_ubatches
+            query = synced_uniform_token_count or 1
+            width = (width // query) * query or width
+            if width and (num_ubatches - 1) * width < int(num_tokens_across_dp.min()):
+                return ubatch_desc, DPSyncState(
+                    num_tokens_across_dp=torch.full_like(
+                        num_tokens_across_dp_full, ubatch_num_tokens
+                    ),
+                    uniform_token_count=synced_uniform_token_count,
+                    max_query_len=synced_max_query_len,
+                    eager=ubatch_desc.cg_mode == CUDAGraphMode.NONE,
+                    num_reqs=synced_num_reqs,
+                    skip_drafts=skip_drafts,
+                )
+            # PPU MODIFICATION: end
+
     synced_cg_mode = CUDAGraphMode(int(cg_mode_across_dp.min()))
-    if synced_cg_mode == CUDAGraphMode.NONE:
-        return (
-            BatchExecutionDescriptor(
-                cg_mode=CUDAGraphMode.NONE,
-                num_tokens=num_tokens,
-                num_reqs=num_reqs,
-                num_active_loras=desired_batch_desc.num_active_loras,
-            ),
-            dp_utils.DPSyncState(
+    if synced_cg_mode != CUDAGraphMode.NONE:
+        assert cudagraph_manager is not None, (
+            "cudagraph_manager should only be None during profile run, "
+            "where synced_cg_mode must be NONE across all DP ranks"
+        )
+        # Every rank needs the same token padding for EP.
+        # PIECEWISE descriptors still have no request padding.
+        # num_active_loras is per-rank and doesn't need cross-rank agreement.
+        synced_desc = cudagraph_manager.dispatch(
+            synced_num_reqs,
+            int(num_tokens_across_dp.max()),
+            synced_uniform_token_count,
+            num_active_loras=num_active_loras,
+            max_query_len=synced_max_query_len,
+        )
+        if synced_desc.cg_mode != CUDAGraphMode.NONE:
+            num_tokens_across_dp_full[:] = synced_desc.num_tokens
+            return synced_desc, DPSyncState(
                 num_tokens_across_dp=num_tokens_across_dp_full,
                 uniform_token_count=synced_uniform_token_count,
                 max_query_len=synced_max_query_len,
-                eager=True,
-                num_reqs=int(num_reqs_across_dp.max()),
+                eager=False,
+                num_reqs=synced_num_reqs,
                 skip_drafts=skip_drafts,
-            ),
-        )
-    assert cudagraph_manager is not None, (
-        "cudagraph_manager should only be None during profile run, "
-        "where synced_cg_mode must be NONE across all DP ranks"
-    )
-    synced_num_tokens = int(num_tokens_across_dp.max())
-    synced_desc = cudagraph_manager.dispatch(
-        num_reqs,
-        synced_num_tokens,
-        synced_uniform_token_count,
-        num_active_loras=num_active_loras,
-        max_query_len=synced_max_query_len,
-    )
-    num_tokens_across_dp_full[:] = synced_desc.num_tokens
-    return synced_desc, dp_utils.DPSyncState(
-        num_tokens_across_dp=num_tokens_across_dp_full,
-        uniform_token_count=synced_uniform_token_count,
-        max_query_len=synced_max_query_len,
-        eager=False,
-        num_reqs=int(num_reqs_across_dp.max()),
-        skip_drafts=skip_drafts,
+            )
+
+    # An eager vote or a missing shared graph leaves each rank's batch unpadded.
+    return (
+        BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.NONE,
+            num_tokens=num_tokens,
+            num_reqs=num_reqs,
+            num_active_loras=desired_batch_desc.num_active_loras,
+        ),
+        DPSyncState(
+            num_tokens_across_dp=num_tokens_across_dp_full,
+            uniform_token_count=synced_uniform_token_count,
+            max_query_len=synced_max_query_len,
+            eager=True,
+            num_reqs=synced_num_reqs,
+            skip_drafts=skip_drafts,
+        ),
     )

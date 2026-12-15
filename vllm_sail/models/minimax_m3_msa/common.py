@@ -128,7 +128,17 @@ class DecodeGraphBuffers:
 
         scheduler = config.scheduler_config
         capture_size = config.compilation_config.max_cudagraph_capture_size or 0
-        self.max_tokens = max(scheduler.max_num_batched_tokens, capture_size)
+        if getattr(config.model_config, "enforce_eager", False):
+            capture_size = 0
+        spec = config.speculative_config
+        self.max_query_len = 1 if spec is None else spec.num_speculative_tokens + 1
+        # Longer prefills have their own score allocation. A FULL graph may
+        # still pad a decode past the largest real verification batch.
+        decode_tokens = min(
+            scheduler.max_num_batched_tokens,
+            scheduler.max_num_seqs * self.max_query_len,
+        )
+        self.max_tokens = max(decode_tokens, capture_size)
         self.max_reqs = max(scheduler.max_num_seqs, capture_size)
         self.max_kv_len = config.model_config.max_model_len
         self.max_pages = (self.max_kv_len + PAGE_SIZE - 1) // PAGE_SIZE
@@ -137,8 +147,6 @@ class DecodeGraphBuffers:
         self.num_kv_heads = num_kv_heads
         self.kv_block_num = kv_block_num
         self.use_fp8 = use_fp8
-        spec = config.speculative_config
-        self.max_query_len = 1 if spec is None else spec.num_speculative_tokens + 1
         self.workspace = max(
             (
                 allocate_graph_workspace(
