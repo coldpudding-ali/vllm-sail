@@ -24,9 +24,9 @@ on:
         type: boolean
         default: false
       diagnostics_mode:
-        description: Diagnostics mode (blank retains full logs; public redacts console and artifacts)
+        description: Diagnostics mode (default public redacts console and artifacts; pass raw only for trusted non-public debugging)
         type: string
-        default: ""
+        default: "public"
     outputs:
       image:
         description: Build image recorded for downstream tests
@@ -55,7 +55,7 @@ cache-mode: none
 jobs:
   build:
     name: PPU wheel build
-    runs-on: ubuntu-24.04
+    runs-on: sail-cluster
     timeout-minutes: 180
     outputs:
       image: ${{ steps.image.outputs.image }}
@@ -86,8 +86,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$CONTAINER_ID" =~ ^[0-9a-f]{64}$ ]]
-          # The hosted runner mounts its Docker socket into the job container.
-          # Inspect the running container by ID; a tag may have moved since pull.
+          # If the Docker socket is available, inspect by ID; a tag may have moved since pull.
           curl --fail --silent --show-error --max-time 10 --noproxy '*' \
             --unix-socket /var/run/docker.sock --get \
             --data-urlencode "filters={\"id\":[\"$CONTAINER_ID\"]}" \
@@ -149,6 +148,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           CANDIDATE_SHA: ${{ inputs.pr_head_sha || github.sha }}
           WORKFLOW_SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           test "$(git -c safe.directory="$PWD" rev-parse HEAD)" = "$WORKFLOW_SHA"
           python3 -m scripts.ci.ppu_wheel_donors
@@ -238,7 +238,7 @@ jobs:
       - name: Build or repackage wheels
         shell: bash
         env:
-          # Hosted runners reach the upstream Rust distribution directly.
+          # Reach the upstream Rust distribution directly.
           RUSTUP_DIST_SERVER: https://static.rust-lang.org
           RUSTUP_UPDATE_ROOT: https://static.rust-lang.org/rustup
           VLLM_SAIL_NATIVE_REUSE_ROOT: ${{ runner.temp }}/ppu-native-donors

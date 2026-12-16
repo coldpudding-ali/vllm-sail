@@ -247,7 +247,9 @@ def impl_forward(
     qsa_fa3_sparse_attention(
         query[:num_tokens],
         kv_cache,
-        packed_indices=layer.topk_indices_buffer[:num_tokens],
+        block_indices=block_indices[:num_tokens],
+        positions=positions[:num_tokens],
+        compress_ratio=layer.indexer.compress_ratio,
         block_table=attn_metadata.block_table,
         token_to_req=token_to_req[:num_tokens],
         output=output[:num_tokens],

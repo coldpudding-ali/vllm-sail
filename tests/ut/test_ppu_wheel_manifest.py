@@ -475,8 +475,8 @@ def test_create_packages_deterministic_recipes_archive_and_binds_tree_sha256(
             for member in tar.getmembers()
             if member.isfile()
         }
-    assert "tests/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml" in members
-    assert "tests/ppu/recipes/zai-org/GLM-5.3.yaml" in members
+    assert "recipes/models/deepseek-ai/DeepSeek-V4-Flash.yaml" in members
+    assert "recipes/models/zai-org/GLM-5.3.yaml" in members
     assert "scripts/ci/ppu_recipe.py" in members
     expected_canonical = json.dumps(
         sorted([name, sha] for name, sha in members.items()),
@@ -495,7 +495,7 @@ def test_create_packages_deterministic_recipes_archive_and_binds_tree_sha256(
     shutil.copytree(tmp_path, tampered_dir, ignore=shutil.ignore_patterns("tampered"))
     with tarfile.open(tampered_dir / manifest.RECIPES_ARCHIVE, "w:gz") as tar:
         payload = b"schema_version: ppu-serving/v1\n"
-        info = tarfile.TarInfo("tests/ppu/recipes/tampered.yaml")
+        info = tarfile.TarInfo("recipes/models/tampered.yaml")
         info.size = len(payload)
         info.mode = 0o644
         import io
@@ -645,8 +645,10 @@ def test_recipe_archive_rejects_dir_under_file_double_slash_and_ancestor_symlink
 
     # 3. Symlinked intermediate ancestor directory inside source must be rejected.
     fake_src = tmp_path / "src"
-    (fake_src / "real_tests/ppu/recipes/org").mkdir(parents=True)
-    (fake_src / "real_tests/ppu/recipes/org/model.yaml").write_text("a: 1\n")
+    (fake_src / "recipes/models/org").mkdir(parents=True)
+    (fake_src / "recipes/models/org/model.yaml").write_text("a: 1\n")
+    (fake_src / "real_tests/ppu/policy").mkdir(parents=True)
+    (fake_src / "real_tests/ppu/policy/p.yaml").write_text("a: 1\n")
     (fake_src / "tests").symlink_to(fake_src / "real_tests")
     (fake_src / "scripts/ci").mkdir(parents=True)
     (fake_src / "scripts/ci/ppu_recipe.py").write_text("# recipe\n")

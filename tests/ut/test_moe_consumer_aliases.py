@@ -142,7 +142,10 @@ def test_new_mxfp4_consumers_call_replacement_after_registration(
 @pytest.mark.upstream_source
 def test_consumer_inventory_matches_vllm_source(upstream_source_root: Path) -> None:
     """Discover oracle imports independently so a new consumer cannot hide."""
-    from vllm_sail.registry.moe_backends import _ORACLE_ALIAS_CONSUMERS
+    from vllm_sail.registry.moe_backends import (
+        _LEGACY_MXFP4_ALIASES,
+        _ORACLE_ALIAS_CONSUMERS,
+    )
 
     vllm_root = upstream_source_root / "vllm"
     source_root = vllm_root / "model_executor"
@@ -166,6 +169,11 @@ def test_consumer_inventory_matches_vllm_source(upstream_source_root: Path) -> N
                 if key in discovered:
                     discovered[key].add(consumer_name)
 
+    for key, consumers in expected.items():
+        missing = consumers - discovered[key]
+        consumers.difference_update(
+            name for name in missing if (name, key[1]) in _LEGACY_MXFP4_ALIASES
+        )
     assert discovered == expected
 
 
@@ -194,7 +202,10 @@ def test_register_updates_real_vllm_moe_consumer_aliases() -> None:
                 pending.extend(ast.iter_child_nodes(node))
 
 
-        from vllm_sail.registry.moe_backends import _ORACLE_ALIAS_CONSUMERS
+        from vllm_sail.registry.moe_backends import (
+            _LEGACY_MXFP4_ALIASES,
+            _ORACLE_ALIAS_CONSUMERS,
+        )
 
         aliases = []
         for backend_name, backend_aliases in _ORACLE_ALIAS_CONSUMERS.items():
@@ -212,6 +223,12 @@ def test_register_updates_real_vllm_moe_consumer_aliases() -> None:
             module_name: importlib.import_module(module_name)
             for module_name, _, _ in aliases
         }
+        aliases = [
+            (module, oracle, alias)
+            for module, oracle, alias in aliases
+            if (module, alias) not in _LEGACY_MXFP4_ALIASES
+            or hasattr(consumers[module], alias)
+        ]
         originals = {
             (module_name, alias_name): getattr(consumers[module_name], alias_name)
             for module_name, _, alias_name in aliases
@@ -257,7 +274,10 @@ def test_register_updates_real_vllm_moe_consumer_aliases() -> None:
                 f"{backend_name}"
             )
             for alias_name, consumer_names in backend_aliases.items():
-                expected[(oracle_name, alias_name)] = set(consumer_names)
+                expected[(oracle_name, alias_name)] = {
+                    module for module, oracle, alias in aliases
+                    if oracle == oracle_name and alias == alias_name
+                }
         # Keep patched aliases with no by-value consumers in the inventory.
         # The source scan only creates entries when it finds an import.
         for key in expected:

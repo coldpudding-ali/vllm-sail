@@ -360,3 +360,119 @@ def test_build_parallelism_ignores_invalid_max_jobs(value: str) -> None:
 def test_build_parallelism_defaults_to_one_when_unknown() -> None:
     jobs = toolchain.build_parallelism(None, env={}, cpu_count=None)
     assert jobs == 1
+
+
+# --- default architecture probing (toolchain.default_hg_arch) -----------------
+#
+# Reviewer note (PR #590): tests/ut had no coverage of the V900 toolchain
+# probe. These cases keep the file's contract: every lookup runs against an
+# explicit environment mapping with a private PATH, never the real one.
+
+
+def _advertising_hgcc(tmp_path: Path, *, to_stderr: bool = False) -> str:
+    path = tmp_path / "probe" / "hgcc"
+    stream = "1>&2" if to_stderr else ""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        '#!/bin/sh\nprintf "usage: hgcc [options]\\n" '
+        f'&& printf "targets: ppu_10 ppu_15 ppu_17\\n" {stream}\nexit 0\n',
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    return str(path)
+
+
+def _plain_hgcc(tmp_path: Path, *, body: str = "targets: ppu_10 ppu_15\n") -> str:
+    path = tmp_path / "plain" / "hgcc"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'#!/bin/sh\nprintf "{body}"\nexit 0\n', encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
+
+
+def test_default_hg_arch_extends_for_advertising_compiler(
+    tmp_path: Path, nowhere: str
+) -> None:
+    env = {"HGCC": _advertising_hgcc(tmp_path), "PATH": nowhere}
+    assert toolchain.hgcc_supports_ppu_17(env) is True
+    assert toolchain.default_hg_arch(env) == "ppu_15;ppu_10;ppu_17"
+
+
+def test_default_hg_arch_reads_probe_output_on_stderr(
+    tmp_path: Path, nowhere: str
+) -> None:
+    env = {"HGCC": _advertising_hgcc(tmp_path, to_stderr=True), "PATH": nowhere}
+    assert toolchain.default_hg_arch(env) == "ppu_15;ppu_10;ppu_17"
+
+
+def test_default_hg_arch_fails_closed_for_pre_v900_compiler(
+    tmp_path: Path, nowhere: str
+) -> None:
+    env = {"HGCC": _plain_hgcc(tmp_path), "PATH": nowhere}
+    assert toolchain.hgcc_supports_ppu_17(env) is False
+    assert toolchain.default_hg_arch(env) == "ppu_15;ppu_10"
+
+
+def test_default_hg_arch_fails_closed_when_compiler_is_missing(
+    tmp_path: Path, nowhere: str
+) -> None:
+    # HGCC set to a non-file path: find_hgcc refuses to second-guess it, and
+    # the probe must not fall through to a real machine's compiler.
+    env = {
+        "HGCC": str(tmp_path / "no-such-hgcc"),
+        "PPU_SDK": str(tmp_path / "no-sdk"),
+        "PATH": nowhere,
+    }
+    assert toolchain.default_hg_arch(env) == "ppu_15;ppu_10"
+
+
+def test_default_hg_arch_fails_closed_on_non_executable(
+    tmp_path: Path, nowhere: str
+) -> None:
+    dead = tmp_path / "dead" / "hgcc"
+    dead.parent.mkdir(parents=True, exist_ok=True)
+    dead.write_text("not a program\n", encoding="utf-8")
+    dead.chmod(0o644)
+    env = {"HGCC": str(dead), "PATH": nowhere}
+    assert toolchain.hgcc_supports_ppu_17(env) is False
+    assert toolchain.default_hg_arch(env) == "ppu_15;ppu_10"
+
+
+def test_default_hg_arch_fails_closed_on_probe_timeout(
+    tmp_path: Path, nowhere: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess as sp
+
+    def _timeout(*args: object, **kwargs: object) -> object:
+        raise sp.TimeoutExpired(cmd="hgcc", timeout=60)
+
+    monkeypatch.setattr(toolchain.subprocess, "run", _timeout)
+    env = {"HGCC": _advertising_hgcc(tmp_path), "PATH": nowhere}
+    assert toolchain.hgcc_supports_ppu_17(env) is False
+    assert toolchain.default_hg_arch(env) == "ppu_15;ppu_10"
+
+
+def test_default_hg_arch_fails_closed_on_os_error(
+    tmp_path: Path, nowhere: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _os_error(*args: object, **kwargs: object) -> object:
+        raise OSError("cannot fork")
+
+    monkeypatch.setattr(toolchain.subprocess, "run", _os_error)
+    env = {"HGCC": _advertising_hgcc(tmp_path), "PATH": nowhere}
+    assert toolchain.default_hg_arch(env) == "ppu_15;ppu_10"
+
+
+def test_default_hg_arch_uses_sdk_layout_discovery(
+    tmp_path: Path, nowhere: str
+) -> None:
+    sdk = tmp_path / "sdk"
+    compiler = _advertising_hgcc(tmp_path)
+    sdk_bin = sdk / "bin"
+    sdk_bin.mkdir(parents=True, exist_ok=True)
+    (sdk_bin / "hgcc").write_text(
+        Path(compiler).read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (sdk_bin / "hgcc").chmod(0o755)
+    env = {"PPU_SDK": str(sdk), "PATH": nowhere}
+    assert toolchain.default_hg_arch(env) == "ppu_15;ppu_10;ppu_17"

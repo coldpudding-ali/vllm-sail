@@ -8,7 +8,7 @@ infrastructure wholesale. Only genuine PPU differences are overridden.
 
 Deliberately inherited from ``NvmlCudaPlatform`` (do not re-implement):
 ``set_device``, ``get_current_memory_usage``, ``get_vit_attn_backend``,
-``get_punica_wrapper``, ``get_device_communicator_cls``, ``supports_fp8``,
+``get_device_communicator_cls``, ``supports_fp8``,
 ``opaque_attention_op``, ``get_static_graph_wrapper_cls``,
 ``stateless_init_device_torch_dist_pg``, ``device_count``,
 ``check_if_supports_dtype``, ``insert_blocks_to_device``,
@@ -186,10 +186,27 @@ class PPUPlatform(NvmlCudaPlatform):
         register into them so every ``vllm/_custom_ops.py`` wrapper resolves
         with no patching. See ``docs/developer_guide/kernels.md``.
         """
+        from vllm_sail import _custom_ops as sail_ops
         from vllm_sail import native
 
         native.install()
+        sail_ops.ensure_lora_ops_initialized()
         super().import_kernels()
+
+    @classmethod
+    def pre_register_and_update(cls, parser=None) -> None:
+        from vllm_sail import _custom_ops as sail_ops
+
+        sail_ops.ensure_lora_ops_initialized()
+        super().pre_register_and_update(parser)
+
+    @classmethod
+    def get_punica_wrapper(cls) -> str:
+        from vllm_sail import _custom_ops as sail_ops
+
+        if sail_ops.ensure_lora_ops_initialized():
+            return "vllm_sail.lora.punica_ppu.PunicaWrapperPPU"
+        return super().get_punica_wrapper()
 
     @classmethod
     def get_valid_backends(
@@ -256,43 +273,74 @@ class PPUPlatform(NvmlCudaPlatform):
         This is the sanctioned hook for platform-specific config defaults, and
         it is why none of these settings needs a patch.
         """
+        if vllm_config.parallel_config.use_ubatching:
+            from vllm_sail.registry.simulated_router import uniform_simulation_enabled
+
+            if uniform_simulation_enabled():
+                raise ValueError(
+                    "SAIL uniform routing simulation does not support microbatching. "
+                    "Disable --enable-dbo and set --ubatch-size 1."
+                )
+
         # Registering PPU custom ops here (rather than at plugin import) keeps
         # the registration after torch and the platform are both initialised.
         from vllm_sail import ops  # noqa: F401
-        from vllm_sail.models.deepseek_v41.config import (
-            normalize_expert_dtype,
-            uses_int8_w8a8,
-        )
+        from vllm_sail.models.deepseek_v41.config import normalize_expert_dtype
         from vllm_sail.renderers.qwen4exp_mode import select_qwen4exp_mode
 
         normalize_expert_dtype(vllm_config)
+        from vllm_sail.models.step5.expert_layout import validate_static_experts_config
+
+        if validate_static_experts_config(
+            vllm_config
+        ) and not cls.has_device_capability(89):
+            raise ValueError(
+                "Static Step5 experts require PPU compute capability >= 8.9"
+            )
 
         # Qwen4Exp checkpoints render chat through a native Python encoder when
         # they ship no Jinja template; default them to the out-of-tree renderer.
         select_qwen4exp_mode(vllm_config.model_config)
 
-        if vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe":
+        if vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe" and (
+            getattr(vllm_config.model_config.hf_text_config, "model_type", None)
+            != "step5_mtp"
+        ):
             import torch
 
             from vllm_sail.utils.deep_gemm_mega import (
                 check_mega_moe_supported,
                 mma_type_for_expert_dtype,
+                resolve_expert_dtype,
+                step5_uses_int8_w8a8,
             )
 
             config = vllm_config.model_config.hf_text_config
             device = torch.device("cuda", torch.cuda.current_device())
+            expert_dtype = resolve_expert_dtype(vllm_config)
             quant_config = vllm_config.quant_config
-            if uses_int8_w8a8(vllm_config):
+            if (
+                getattr(config, "model_type", None) == "glm5_next_text"
+                and quant_config is not None
+                and quant_config.get_name() in ("mxfp4", "compressed-tensors")
+            ):
+                mma_type = "fp4xfp4" if quant_config.get_name() == "mxfp4" else None
+            elif step5_uses_int8_w8a8(vllm_config):
+                parallel = vllm_config.parallel_config
+                if parallel.enable_eplb or parallel.eplb_config.num_redundant_experts:
+                    raise ValueError("Step5 INT8 MegaMoE does not support EPLB")
+                mma_type = mma_type_for_expert_dtype("int8")
+            elif expert_dtype == "int8":
+                # INT8 weights require SM80 kernels, not deferred floating-point validation.
+                mma_type = mma_type_for_expert_dtype(expert_dtype)
                 if vllm_config.parallel_config.enable_eplb:
                     raise ValueError("SAIL INT8 MegaMoE does not yet support EPLB.")
-                mma_type = mma_type_for_expert_dtype("int8")
             elif (
                 getattr(config, "expert_dtype", None) in (None, "fp8")
                 and quant_config is not None
                 and quant_config.get_name() == "compressed-tensors"
             ):
-                # Per-projection overrides can change the routed expert format.
-                # Validate it with the resolved weights and geometry in the layer.
+                # Preserve main's per-projection FP8 validation in the actual expert layer.
                 mma_type = None
             else:
                 if getattr(config, "expert_dtype", "fp4") != "fp4":
@@ -300,7 +348,7 @@ class PPUPlatform(NvmlCudaPlatform):
                         "SAIL MegaMoE requires MXFP4 experts (expert_dtype=fp4) "
                         "or channelwise FP8 experts."
                     )
-                mma_type = mma_type_for_expert_dtype("fp4")
+                mma_type = mma_type_for_expert_dtype(expert_dtype)
             check_mega_moe_supported(
                 device,
                 config.hidden_size,

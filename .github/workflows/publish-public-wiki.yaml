@@ -1,0 +1,70 @@
+name: Publish public Wiki references
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-public-wiki
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'vllm-project/vllm-sail' && github.ref == 'refs/heads/main'
+    environment: public-wiki
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # A queued run or a retry must use current reviewed source.
+          ref: refs/heads/main
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Validate and stage Wiki pages
+        run: |
+          set -euo pipefail
+          python -m pip install PyYAML==6.0.3
+          python scripts/ci/ppu_recipe.py validate --all --vllm-parser skip
+          wiki="$RUNNER_TEMP/public-wiki"
+          if ! git clone https://github.com/vllm-project/vllm-sail.wiki.git "$wiki"; then
+            echo "::error::Unable to clone the Wiki. Check access and create its initial Home page before retrying."
+            exit 1
+          fi
+          python -m scripts.ci.public_docs stage-wiki "$wiki" --sha "$(git rev-parse HEAD)"
+          git -C "$wiki" add -- PPU-Recipe-CI-Matrix.md Runtime-Environment-Variables.md
+      - name: Publish staged Wiki changes
+        env:
+          WIKI_TOKEN: ${{ secrets.WIKI_TOKEN }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          wiki="$RUNNER_TEMP/public-wiki"
+          if git -C "$wiki" diff --cached --quiet; then
+            exit 0
+          fi
+          source_sha="$(git rev-parse HEAD)"
+          tip="$(git ls-remote --exit-code origin refs/heads/main | cut -f1)"
+          if [[ "$source_sha" != "$tip" ]]; then
+            echo "::notice::Main advanced while rendering. A newer run can publish the latest source."
+            exit 0
+          fi
+          if [[ -z "$WIKI_TOKEN" ]]; then
+            echo "::error::Set WIKI_TOKEN in the public-wiki environment before publishing."
+            exit 1
+          fi
+          git -C "$wiki" -c user.name='vLLM SAIL Wiki CI' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "Render public references from $source_sha"
+          # A concurrent human Wiki edit makes this fast-forward push fail.
+          # Git expands the helper variables in its child shell.
+          # shellcheck disable=SC2016
+          git -C "$wiki" -c credential.helper= \
+            -c 'credential.https://github.com.helper=!f() { if [ "$1" = get ]; then printf "%s\n" username=x-access-token "password=$WIKI_TOKEN"; fi; }; f' \
+            push origin "HEAD:$(git -C "$wiki" symbolic-ref HEAD)"

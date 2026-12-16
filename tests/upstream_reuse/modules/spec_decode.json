@@ -1,0 +1,200 @@
+{
+  "important": true,
+  "cpu": [
+    "tests/config/test_speculative_draft_hf_overrides.py",
+    "tests/config/test_speculative_draft_limits_max_model_len.py",
+    "tests/config/test_speculative_draft_max_position_embeddings.py",
+    "tests/config/test_speculative_draft_quantization_config.py",
+    "tests/v1/spec_decode/test_custom_speculator.py",
+    "tests/v1/spec_decode/test_dflash_causality.py",
+    "tests/v1/spec_decode/test_dflash_lookahead.py",
+    "tests/v1/spec_decode/test_dflash_profile.py",
+    "tests/v1/spec_decode/test_draft_attention_backend_override.py",
+    "tests/v1/spec_decode/test_draft_moe_backend_override.py",
+    "tests/v1/spec_decode/test_eagle_draft_attn_metadata.py",
+    "tests/v1/spec_decode/test_extract_hidden_states.py",
+    "tests/v1/spec_decode/test_request_acceptance.py",
+    "tests/v1/spec_decode/test_synthetic_rejection_sampler_utils.py"
+  ],
+  "ppu": [
+    {
+      "nodes": 1,
+      "cards_per_node": 1,
+      "files": [
+        "tests/v1/spec_decode/test_acceptance_estimator.py",
+        "tests/v1/spec_decode/test_adaptive_verification.py",
+        "tests/v1/spec_decode/test_context_kv_modules.py",
+        "tests/v1/spec_decode/test_dflash2.py",
+        "tests/v1/spec_decode/test_dflash_prepare_inputs.py",
+        "tests/v1/spec_decode/test_dfly_prepare_inputs.py",
+        "tests/v1/spec_decode/test_dfly_quantization.py",
+        "tests/v1/spec_decode/test_dspark_topk.py",
+        "tests/v1/spec_decode/test_dynamic_sd_cug.py",
+        "tests/v1/spec_decode/test_lilicorr.py",
+        "tests/v1/spec_decode/test_mtp.py",
+        "tests/v1/spec_decode/test_ngram_gpu.py",
+        "tests/v1/spec_decode/test_rejection_sampler_utils.py",
+        "tests/v1/spec_decode/test_suffix_speculator.py",
+        "tests/v1/spec_decode/test_xpress_head.py"
+      ]
+    }
+  ],
+  "metadata": {
+    "tests/config/test_speculative_draft_hf_overrides.py": {
+      "seconds": 90,
+      "min_passed": 29
+    },
+    "tests/config/test_speculative_draft_limits_max_model_len.py": {
+      "seconds": 99,
+      "min_passed": 7,
+      "config_fixtures": [
+        "Qwen/Qwen3-4B",
+        "Qwen/Qwen3.5-0.8B",
+        "tiiuae/Falcon-H1-Tiny-90M-Instruct",
+        "unsloth/Meta-Llama-3.1-8B-Instruct",
+        "vllm/EAGLE3-LLaMA3.1-Instruct-8B",
+        "vllm/llama-68m",
+        "z-lab/Qwen3-4B-DFlash-b16"
+      ]
+    },
+    "tests/config/test_speculative_draft_max_position_embeddings.py": {
+      "seconds": 48,
+      "min_passed": 16,
+      "config_fixtures": [
+        "Qwen/Qwen3-4B",
+        "Qwen/Qwen3-8B",
+        "Qwen/Qwen3.5-0.8B",
+        "deepseek-ai/dspark_qwen3_8b_block7",
+        "unsloth/Meta-Llama-3.1-8B-Instruct",
+        "vllm/EAGLE3-LLaMA3.1-Instruct-8B",
+        "vllm/llama-68m",
+        "z-lab/Qwen3-4B-DFlash-b16"
+      ]
+    },
+    "tests/config/test_speculative_draft_quantization_config.py": {
+      "seconds": 15,
+      "min_passed": 3
+    },
+    "tests/v1/spec_decode/test_acceptance_estimator.py": {
+      "seconds": 27,
+      "min_passed": 22
+    },
+    "tests/v1/spec_decode/test_adaptive_verification.py": {
+      "seconds": 60,
+      "min_passed": 28
+    },
+    "tests/v1/spec_decode/test_context_kv_modules.py": {
+      "seconds": 129,
+      "min_passed": 2,
+      "config_fixtures": [
+        "Qwen/Qwen3-8B",
+        "z-lab/Qwen3-8B-DFlash-b16",
+        "google/gemma-4-12B-it",
+        "deepseek-ai/dspark_gemma4_12b_block7"
+      ]
+    },
+    "tests/v1/spec_decode/test_custom_speculator.py": {
+      "seconds": 159,
+      "min_passed": 39
+    },
+    "tests/v1/spec_decode/test_dflash2.py": {
+      "seconds": 80,
+      "min_passed": 109
+    },
+    "tests/v1/spec_decode/test_dflash_causality.py": {
+      "seconds": 23,
+      "min_passed": 14
+    },
+    "tests/v1/spec_decode/test_dflash_lookahead.py": {
+      "seconds": 21,
+      "min_passed": 8,
+      "config_fixtures": [
+        "Qwen/Qwen3-8B",
+        "z-lab/Qwen3-8B-DFlash-b16"
+      ]
+    },
+    "tests/v1/spec_decode/test_dflash_prepare_inputs.py": {
+      "seconds": 26,
+      "min_passed": 10
+    },
+    "tests/v1/spec_decode/test_dflash_profile.py": {
+      "seconds": 21,
+      "min_passed": 9
+    },
+    "tests/v1/spec_decode/test_dfly_prepare_inputs.py": {
+      "seconds": 22,
+      "min_passed": 5
+    },
+    "tests/v1/spec_decode/test_dfly_quantization.py": {
+      "seconds": 72,
+      "min_passed": 6
+    },
+    "tests/v1/spec_decode/test_draft_attention_backend_override.py": {
+      "seconds": 17,
+      "min_passed": 4
+    },
+    "tests/v1/spec_decode/test_draft_moe_backend_override.py": {
+      "seconds": 17,
+      "min_passed": 3
+    },
+    "tests/v1/spec_decode/test_dspark_topk.py": {
+      "seconds": 37,
+      "min_passed": 18
+    },
+    "tests/v1/spec_decode/test_dynamic_sd_cug.py": {
+      "seconds": 19,
+      "min_passed": 6
+    },
+    "tests/v1/spec_decode/test_eagle_draft_attn_metadata.py": {
+      "seconds": 19,
+      "min_passed": 7
+    },
+    "tests/v1/spec_decode/test_extract_hidden_states.py": {
+      "seconds": 34,
+      "min_passed": 7,
+      "config_fixtures": [
+        "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
+      ]
+    },
+    "tests/v1/spec_decode/test_lilicorr.py": {
+      "seconds": 144,
+      "min_passed": 30
+    },
+    "tests/v1/spec_decode/test_mtp.py": {
+      "seconds": 192,
+      "min_passed": 12,
+      "config_fixtures": [
+        "zai-org/GLM-4.5-Air",
+        "zai-org/GLM-4.7-Flash",
+        "zai-org/GLM-OCR"
+      ]
+    },
+    "tests/v1/spec_decode/test_ngram_gpu.py": {
+      "seconds": 58,
+      "min_passed": 18,
+      "config_fixtures": [
+        "facebook/opt-125m"
+      ]
+    },
+    "tests/v1/spec_decode/test_rejection_sampler_utils.py": {
+      "seconds": 127,
+      "min_passed": 131
+    },
+    "tests/v1/spec_decode/test_request_acceptance.py": {
+      "seconds": 18,
+      "min_passed": 11
+    },
+    "tests/v1/spec_decode/test_suffix_speculator.py": {
+      "seconds": 38,
+      "min_passed": 25
+    },
+    "tests/v1/spec_decode/test_synthetic_rejection_sampler_utils.py": {
+      "seconds": 17,
+      "min_passed": 9
+    },
+    "tests/v1/spec_decode/test_xpress_head.py": {
+      "seconds": 292,
+      "min_passed": 26
+    }
+  }
+}

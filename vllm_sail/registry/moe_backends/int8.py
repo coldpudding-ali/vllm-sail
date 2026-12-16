@@ -65,13 +65,20 @@ def _get_priority_backends(moe_config: FusedMoEConfig) -> list[Int8MoeBackend]:
     from vllm_sail.model_executor.layers.fused_moe.experts.acext import (
         is_acext_supported,
     )
-    from vllm_sail.utils.deep_gemm import is_deep_gemm_supported
+    from vllm_sail.utils.deep_gemm import (
+        dg_has_renamed_entries,
+        is_deep_gemm_supported,
+        is_ppu_17,
+    )
 
     requested = ppu_envs.VLLM_SAIL_MOE_BACKEND
     deep_gemm_enabled = (
         is_deep_gemm_supported()
         and (not requested or requested == "deepgemm")
         and not moe_config.has_bias
+        # Unified-line INT8 grouped entries are arch8-only (arch9 hits
+        # DG_HOST_UNREACHABLE); fail closed on PPU 1.7 + renamed package.
+        and not (is_ppu_17() and dg_has_renamed_entries())
     )
     acext_enabled = is_acext_supported() and (not requested or requested == "acext")
     ppu_backends = []

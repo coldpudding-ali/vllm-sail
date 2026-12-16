@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,7 +25,9 @@ __all__ = [
     "NativeBuildError",
     "Probe",
     "cmake_defines",
+    "hgcc_supports_ppu_17",
     "decide",
+    "default_hg_arch",
     "find_cmake",
     "find_hgcc",
     "find_ninja",
@@ -33,7 +36,11 @@ __all__ = [
 ]
 
 # Build both supported PPU generations unless the caller selects a subset.
+# ppu_17 is added to the default only when the installed hgcc advertises the
+# target (see default_hg_arch); toolchains older than the V900 ISA keep the
+# pre-V900 list so an unconfigured build never fails on an unknown target.
 DEFAULT_HG_ARCH = "ppu_15;ppu_10"
+_V900_HG_ARCH = "ppu_17"
 DEFAULT_HG_STANDARD = "20"
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
@@ -209,6 +216,35 @@ def cmake_defines(
     return defines
 
 
+def hgcc_supports_ppu_17(env: Mapping[str, str]) -> bool:
+    """True when the installed hgcc advertises the ppu_17 target.
+
+    Fails closed: a missing compiler, probe error, or timeout means the
+    default architecture list keeps only the pre-V900 generations.
+    """
+    hgcc = find_hgcc(env)
+    if not hgcc:
+        return False
+    try:
+        proc = subprocess.run(
+            [hgcc, "--help"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return "ppu_17" in proc.stdout + proc.stderr
+
+
+def default_hg_arch(env: Mapping[str, str]) -> str:
+    """Default HG architecture list for the installed toolchain."""
+    if hgcc_supports_ppu_17(env):
+        return DEFAULT_HG_ARCH + ";" + _V900_HG_ARCH
+    return DEFAULT_HG_ARCH
+
+
 def _hg_architectures(env: Mapping[str, str]) -> str:
     """Use one architecture list for cmake-hgcc and SAIL TorchConfig."""
 
@@ -223,4 +259,4 @@ def _hg_architectures(env: Mapping[str, str]) -> str:
             "PYTORCH_SAIL_ARCH and VLLM_SAIL_HG_ARCH select different architectures; "
             "unset VLLM_SAIL_HG_ARCH or make both lists match"
         )
-    return ";".join(torch_archs or plugin_archs) or DEFAULT_HG_ARCH
+    return ";".join(torch_archs or plugin_archs) or default_hg_arch(env)

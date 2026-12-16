@@ -40,7 +40,10 @@ if [[ -n "${CANDIDATE_VLLM_COMMIT}" ]]; then
 else
     unset VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT VLLM_PPU_CANDIDATE_UPSTREAM_COMMIT
 fi
-PYTORCH_SAIL_ARCH="${PYTORCH_SAIL_ARCH:-ppu_15;ppu_10}"
+# PPU MODIFICATION: the default architecture list is resolved after the
+# SDK/compiler setup below, from the same "$HGCC" the build will compile with
+# (probing PATH here selected ppu_15;ppu_10 even when the build-time compiler
+# advertised the V900 target through HGCC alone).
 # Building the native PPU kernels is memory-heavy (~2 GiB per compile job). The
 # The CI build environment exposes many cores but a smaller memory limit, so an unbounded
 # MAX_JOBS makes the OOM killer terminate the pod (exit 137). Derive a safe
@@ -116,7 +119,6 @@ fi
 {
     printf 'status=running\n'
     printf 'vllm_ref=%s\n' "${VLLM_REF}"
-    printf 'pytorch_sail_arch=%s\n' "${PYTORCH_SAIL_ARCH}"
     printf 'build_image=%s\n' "${VLLM_SAIL_BUILD_IMAGE:-}"
 } >>"${MANIFEST}"
 
@@ -134,7 +136,20 @@ else
     export PPU_SDK=/usr/local/PPU_SDK
     export HGCC="${PPU_SDK}/bin/hgcc"
 fi
+# PPU MODIFICATION: resolve the default architecture list from "$HGCC", the
+# compiler this build will actually use, right before it is exported. The
+# probe fails closed to the pre-V900 list when the compiler does not
+# advertise the target. The manifest write lives here because the earlier
+# block would read an unset variable under set -u.
+if [[ -z "${PYTORCH_SAIL_ARCH:-}" ]]; then
+    PYTORCH_SAIL_ARCH='ppu_15;ppu_10'
+    if hgcc_help=$("$HGCC" --help 2>&1) &&
+        grep -qw 'ppu_17' <<<"$hgcc_help"; then
+        PYTORCH_SAIL_ARCH+=';ppu_17'
+    fi
+fi
 export PYTORCH_SAIL_ARCH
+printf 'pytorch_sail_arch=%s\n' "${PYTORCH_SAIL_ARCH}" >>"${MANIFEST}"
 unset TORCH_CUDA_ARCH_LIST
 unset VLLM_SAIL_HG_ARCH
 unset VLLM_SAIL_SKIP_EXT
@@ -144,7 +159,7 @@ unset VLLM_VERSION VLLM_VERSION_OVERRIDE
 unset SETUPTOOLS_SCM_PRETEND_VERSION SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM
 unset VLLM_USE_PRECOMPILED VLLM_USE_PRECOMPILED_RUST
 unset VLLM_PRECOMPILED_WHEEL_LOCATION
-# envsetup.sh repoints pip at an internal mirror (art.eng.t-head.cn) that is
+# envsetup.sh repoints pip at an internal mirror that is
 # unreachable from the CI build environment; force the public Aliyun PyPI mirror after the
 # SDK env is sourced. Override with SAIL_PIP_INDEX_URL.
 if ((PREPARED_ENV == 0)); then

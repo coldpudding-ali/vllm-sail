@@ -23,6 +23,7 @@ from pathlib import Path, PurePosixPath
 MANIFEST = "wheel-manifest.json"
 RECIPES_ARCHIVE = "recipes.tar.gz"
 RECIPE_BUNDLE_INPUTS = (
+    "recipes",
     "tests/ppu",
     "scripts/ci/ppu_recipe.py",
 )
@@ -328,8 +329,8 @@ def _recipe_bundle_files(source: Path) -> list[tuple[str, Path]]:
                 )
             rel_posix = _safe_archive_relpath(rel_res)
             collected[rel_posix] = candidate
-    if not any(path.startswith("tests/ppu/recipes/") for path in collected):
-        raise ValueError("recipe bundle must contain tests/ppu/recipes entries")
+    if not any(path.startswith("recipes/models/") for path in collected):
+        raise ValueError("recipe bundle must contain recipes/models entries")
     if "scripts/ci/ppu_recipe.py" not in collected:
         raise ValueError("recipe bundle must contain scripts/ci/ppu_recipe.py")
     return sorted(collected.items())
@@ -768,6 +769,16 @@ def main() -> None:
         tree_sha256 = build_recipes_archive(
             args.sail_source, args.directory / RECIPES_ARCHIVE
         )
+        # K8s staging may omit the SAIL checkout's .git directory. The probe
+        # supplies the revision verified on the runner in that case.
+        if args.sail_commit and not (args.sail_source / ".git").exists():
+            if not re.fullmatch(r"[0-9a-f]{40}", args.sail_commit):
+                parser.error("invalid staged SAIL commit")
+            sail_commit = args.sail_commit
+        else:
+            sail_commit = _git_commit(args.sail_source)
+            if args.sail_commit and sail_commit != args.sail_commit:
+                parser.error("SAIL checkout does not match --sail-commit")
         result = {
             "schema": 1,
             "commits": {
@@ -776,7 +787,7 @@ def main() -> None:
                     if args.vllm_commit is not None
                     else _git_commit(args.vllm_source)
                 ),
-                "vllm-sail": _git_commit(args.sail_source),
+                "vllm-sail": sail_commit,
             },
             "wheels": wheels,
             "recipe_tree_sha256": tree_sha256,

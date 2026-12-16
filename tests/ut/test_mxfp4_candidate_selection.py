@@ -116,6 +116,7 @@ def selection(
         # requested candidates keeps one candidate source for both paths.
         "_get_priority_backends_for_gpt_oss": lambda: map_backend(None),
         "_user_moe_activation_override": lambda: None,
+        "_user_moe_activation_override_is_set": lambda: False,
         "_resolve_activation_key": lambda key: key,
         "_make_log_backend": lambda backend: f"Using '{backend.value}' Mxfp4 MoE.",
         "_make_log_unsupported": lambda backend, reason: reason or backend.value,
@@ -147,6 +148,7 @@ def selection(
         "_filter_by_activation",
         "_get_requested_backends",
         "_warn_on_bf16_fallback",
+        "_log_bf16_fallback",
         "_applies_requested_activation",
         "_requested_kernel_cls",
     ):

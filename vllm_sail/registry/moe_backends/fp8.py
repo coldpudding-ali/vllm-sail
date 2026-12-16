@@ -152,46 +152,7 @@ def select_fp8_moe_backend(
     )
 
 
-_upstream_convert = oracle.convert_to_fp8_moe_kernel_format
 _upstream_quant_config = oracle.make_fp8_moe_quant_config
-
-
-@patch(
-    _MODULE,
-    "convert_to_fp8_moe_kernel_format",
-    reason="PPU FP8 experts require block weight preparation or unchanged channelwise tensors.",
-    remove_when=_REMOVE_WHEN,
-)
-def convert_to_fp8_moe_kernel_format(
-    fp8_backend,
-    layer,
-    w13,
-    w2,
-    w13_scale,
-    w2_scale,
-    w13_input_scale,
-    w2_input_scale,
-    *,
-    experts_cls=None,
-):
-    if fp8_backend in (Fp8MoeBackend.PPU_DEEPGEMM, Fp8MoeBackend.BATCHED_PPU_DEEPGEMM):
-        block_shape = getattr(layer, "weight_block_size", None)
-        if block_shape is not None:
-            return oracle.prepare_fp8_moe_layer_for_deepgemm(
-                w13, w2, w13_scale, w2_scale, tuple(block_shape)
-            )
-        return w13, w2, w13_scale, w2_scale
-    return _upstream_convert(
-        fp8_backend,
-        layer,
-        w13,
-        w2,
-        w13_scale,
-        w2_scale,
-        w13_input_scale,
-        w2_input_scale,
-        experts_cls=experts_cls,
-    )
 
 
 @patch(

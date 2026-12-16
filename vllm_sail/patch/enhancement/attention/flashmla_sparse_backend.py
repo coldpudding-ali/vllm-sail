@@ -15,6 +15,15 @@ PPU-gated sparse FlashMLA adaptations:
   count to the PPU kernel instead of allocating and computing zero-padded
   64/128-head queries. Metadata construction retains its upstream DCP checks;
   the PPU scheduler initializes from the actual query shape at the kernel call.
+* ``FlashMLASparseImpl._should_use_bf16_small_head_kernel`` returns False on
+  PPU. Upstream's small-head BF16 prefill fast path slices queries to the
+  native head count (8/16/32) once the batch exceeds a token-per-SM cutoff,
+  but the PPU flash_mla sparse prefill kernel only supports h_q == 64 or 128
+  and raises "Unsupported h_q" otherwise -- in warmup autotune dummy runs and
+  in runtime prefill alike. Forcing the upstream default pad-to-64 path keeps
+  both correct; only the unusable performance shortcut is dropped. On PPU
+  capability major 8 the upstream heuristic already returns False, so those
+  generations are constructively unchanged; non-PPU delegates verbatim.
 """
 
 from __future__ import annotations
@@ -39,6 +48,15 @@ _upstream_builder_init = _flashmla_sparse_backend.FlashMLASparseMetadataBuilder.
 _upstream_fp8_flash_mla_kernel = (
     _flashmla_sparse_backend.FlashMLASparseImpl._fp8_flash_mla_kernel
 )
+# PPU MODIFICATION: begin
+# Captured defensively: upstream variants (and CPU test doubles) without the
+# small-head fast-path heuristic must not make this patch module unimportable.
+_upstream_should_use_bf16_small_head_kernel = getattr(
+    _flashmla_sparse_backend.FlashMLASparseImpl,
+    "_should_use_bf16_small_head_kernel",
+    None,
+)
+# PPU MODIFICATION: end
 
 
 @patch(
@@ -188,7 +206,11 @@ def fp8_flash_mla_kernel(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if not current_platform.is_ppu():
         return _upstream_fp8_flash_mla_kernel(
-            self, q, kv_c_and_k_pe_cache, topk_indices, kernel_metadata,
+            self,
+            q,
+            kv_c_and_k_pe_cache,
+            topk_indices,
+            kernel_metadata,
             topk_length=topk_length,
         )
 
@@ -215,4 +237,51 @@ def fp8_flash_mla_kernel(
         softmax_scale=self.softmax_scale,
         topk_length=topk_length,
     )
+    # PPU MODIFICATION: end
+
+
+@patch(
+    _MODULE,
+    "FlashMLASparseImpl._should_use_bf16_small_head_kernel",
+    reason=(
+        "Upstream's small-head BF16 prefill fast path slices queries to the "
+        "native head count (8/16/32) when the batch exceeds a token-per-SM "
+        "cutoff. The PPU flash_mla sparse prefill kernel only supports "
+        "h_q == 64 or 128 and raises 'Unsupported h_q' for native small head "
+        "counts, in warmup autotune dummy runs and runtime prefill alike. "
+        "Returning False on PPU forces the upstream default pad-to-64 path "
+        "(correctness unchanged; only the unusable performance shortcut is "
+        "dropped). The padded workspace is already allocated by __init__ "
+        "(prefill_padding=64), so no sizing change is needed. Non-PPU "
+        "platforms delegate verbatim."
+    ),
+    # No allow_missing: a rename of this upstream hook must fail the patch
+    # install loudly (vllm_sail/patch/README.md); the None-tolerant capture
+    # above only guards the import side on variants outside the pin.
+    remove_when=(
+        "the PPU flash_mla build supports native small head counts in the "
+        "sparse prefill kernel, or upstream gates the fast path on the "
+        "kernel's supported head counts."
+    ),
+)
+def should_use_bf16_small_head_kernel(
+    self, num_tokens: int, actual_num_heads: int
+) -> bool:
+    if not current_platform.is_ppu():
+        if _upstream_should_use_bf16_small_head_kernel is None:
+            # Variant without the fast path: nothing calls this method there,
+            # so the conservative default keeps behavior unchanged.
+            return False
+        return _upstream_should_use_bf16_small_head_kernel(
+            self, num_tokens, actual_num_heads
+        )
+
+    # PPU MODIFICATION: begin
+    # The PPU flash_mla sparse prefill kernel only accepts h_q 64/128. Force
+    # the upstream default padding path on every PPU generation: on capability
+    # major 8 the upstream heuristic already returns False (family-90 check),
+    # so this is constructively identical there; on V900 (family 90) it keeps
+    # warmup autotune dummy runs and runtime large-prefill batches on the
+    # padded path instead of the unsupported native-head slice.
+    return False
     # PPU MODIFICATION: end

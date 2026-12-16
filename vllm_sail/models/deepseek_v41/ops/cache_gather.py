@@ -235,6 +235,128 @@ def _gather_nvfp4_sm80_kernel(
         tl.store(out_row + d, dequant.to(tl.bfloat16))
 
 
+@triton.jit(do_not_specialize=["offset", "OUT_STRIDE0", "OUT_STRIDE1", "OUT_ROWS"])
+def _gather_int_sm80_kernel(
+    out_ptr,
+    cache_ptr,
+    seq_lens,
+    gather_lens,
+    table,
+    offset,
+    OUT_STRIDE0,
+    OUT_STRIDE1,
+    OUT_ROWS,
+    TABLE_STRIDE: tl.constexpr,
+    TABLE_COLS: tl.constexpr,
+    PAGE_STRIDE: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    NUM_PAGES: tl.constexpr,
+    INT4: tl.constexpr,
+):
+    """Decode integer records directly; dynamic output layouts share compiled kernels and scales decode as unsigned."""
+    request = tl.program_id(0).to(tl.int64)
+    worker = tl.program_id(1)
+    seq = tl.load(seq_lens + request)
+    count = seq
+    if gather_lens is not None:
+        count = tl.load(gather_lens + request)
+    # Output capacity only bounds writes; it does not change the request's initial logical position.
+    start = seq - count
+    count = tl.minimum(tl.maximum(count, 0), tl.maximum(OUT_ROWS - offset, 0))
+    d = tl.arange(0, 512)
+    width: tl.constexpr = 288 if INT4 else 528
+    group: tl.constexpr = 16 if INT4 else 32
+    scale_offset: tl.constexpr = 256 if INT4 else 512
+    for i in range(worker, count, tl.num_programs(1)):
+        pos = start + i
+        logical_page = pos // PAGE_SIZE
+        table_valid = (pos >= 0) & (logical_page < TABLE_COLS)
+        page = tl.load(
+            table + request * TABLE_STRIDE + logical_page, table_valid, other=-1
+        ).to(tl.int64)
+        valid = table_valid & (page >= 0) & (page < NUM_PAGES)
+        record = cache_ptr + page * PAGE_STRIDE + (pos % PAGE_SIZE) * width
+        if INT4:
+            packed = tl.load(record + d // 2, valid, other=0).to(tl.uint8).to(tl.int32)
+            nibble = (packed >> ((d % 2) * 4)) & 15
+            value = tl.where(nibble >= 8, nibble - 16, nibble).to(tl.float32)
+            encoded = tl.load(record + scale_offset + d // group, valid, other=0)
+            scale = _decode_e4m3fn(encoded.to(tl.uint8))
+        else:
+            value = tl.load(record + d, valid, other=0).to(tl.float32)
+            encoded = tl.load(record + scale_offset + d // group, valid, other=127)
+            scale = tl.exp2(encoded.to(tl.uint8).to(tl.float32) - 127.0)
+        # Multiply dynamic strides in INT64 to avoid address overflow in large workspaces.
+        dst = out_ptr + request * OUT_STRIDE0 + (offset + i).to(tl.int64) * OUT_STRIDE1
+        tl.store(dst + d, (value * scale).to(tl.bfloat16))
+
+
+def _gather_int_sm80_op(
+    out: torch.Tensor,
+    k_cache: torch.Tensor,
+    seq_lens: torch.Tensor,
+    gather_lens: torch.Tensor | None,
+    block_table: torch.Tensor,
+    block_size: int,
+    offset: int,
+) -> None:
+    from vllm_sail.models.deepseek_v41.ops.latent_store import int_kv_cache_view
+
+    if k_cache.dtype != torch.int8:
+        raise ValueError(
+            "integer gather accepts explicit INT8 encoding only; FP records must not be misread"
+        )
+    cache = int_kv_cache_view(k_cache, k_cache.shape[-1])
+    if (
+        out.ndim != 3
+        or out.shape[-1] != 512
+        or out.dtype != torch.bfloat16
+        or out.stride(-1) != 1
+        or offset < 0
+        or offset > out.shape[1]
+        or block_size != cache.shape[1]
+        or seq_lens.ndim != 1
+        or seq_lens.dtype != torch.int32
+        or not seq_lens.is_contiguous()
+        or block_table.ndim != 2
+        or block_table.dtype != torch.int32
+        or block_table.stride(1) != 1
+        or block_table.shape[0] != seq_lens.shape[0]
+        or out.shape[0] != seq_lens.shape[0]
+    ):
+        raise ValueError("integer gather output, paging or metadata layout mismatch")
+    tensors = (out, cache, seq_lens, block_table)
+    if gather_lens is not None:
+        if (
+            gather_lens.shape != seq_lens.shape
+            or gather_lens.dtype != torch.int32
+            or not gather_lens.is_contiguous()
+        ):
+            raise ValueError("integer gather lengths must be contiguous INT32 vectors")
+        tensors += (gather_lens,)
+    if any(not t.is_cuda or t.device != out.device for t in tensors):
+        raise ValueError("integer gather inputs and outputs must be on the same device")
+    if seq_lens.numel():
+        _gather_int_sm80_kernel[(seq_lens.numel(), _NUM_WORKERS)](
+            out,
+            cache,
+            seq_lens,
+            gather_lens,
+            block_table,
+            offset,
+            OUT_STRIDE0=out.stride(0),
+            OUT_STRIDE1=out.stride(1),
+            OUT_ROWS=out.shape[1],
+            TABLE_STRIDE=block_table.stride(0),
+            TABLE_COLS=block_table.shape[1],
+            PAGE_STRIDE=cache.stride(0),
+            PAGE_SIZE=block_size,
+            NUM_PAGES=cache.shape[0],
+            INT4=cache.shape[-1] == 288,
+            num_warps=4,
+        )
+
+
 _NUM_WORKERS = 128
 
 
@@ -360,6 +482,12 @@ def register_ops() -> None:
         op_func=_gather_nvfp4_sm80_op,
         mutates_args=["out"],
         fake_impl=_gather_nvfp4_sm80_op_fake,
+    )
+    direct_register_custom_op(
+        op_name="ppu_deepseek_v41_int_dequant_gather",
+        op_func=_gather_int_sm80_op,
+        mutates_args=["out"],
+        fake_impl=_gather_mxfp8_sm80_op_fake,
     )
     _registered = True
 

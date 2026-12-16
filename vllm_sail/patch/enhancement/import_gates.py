@@ -72,6 +72,8 @@ _CONSUMERS = {
         "vllm.model_executor.kernels.linear.mxfp6.humming",
         "vllm.model_executor.kernels.linear.mxfp8.humming",
         "vllm.model_executor.kernels.linear.nvfp4.humming",
+        "vllm.model_executor.kernels.linear.fp8.humming",
+        "vllm.model_executor.kernels.linear.int8.humming",
         "vllm.model_executor.kernels.linear.scaled_mm.humming",
         "vllm.model_executor.layers.fused_moe.experts.fused_humming_moe",
         "vllm.model_executor.layers.quantization.utils.humming.moe",
@@ -85,14 +87,13 @@ def _rebind_loaded_consumers():
         original = getattr(replacement, PATCH_MARKER)[f"vllm.utils.import_utils.{name}"]
         for consumer in _CONSUMERS[name]:
             module = sys.modules.get(consumer)
-            if module is None or getattr(module, name, None) is not original:
-                continue
-            patch(
-                consumer,
-                name,
-                reason="A preloaded consumer must observe the PPU optional-kernel gate.",
-                remove_when="vLLM resolves optional-kernel probes through their provider module.",
-            )(replacement)
+            if module is not None and getattr(module, name, None) is original:
+                patch(
+                    consumer,
+                    name,
+                    reason="A preloaded consumer must observe the PPU optional-kernel gate.",
+                    remove_when="vLLM resolves optional-kernel probes through their provider module.",
+                )(replacement)
 
 
 _rebind_loaded_consumers()

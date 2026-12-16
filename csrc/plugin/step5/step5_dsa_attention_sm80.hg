@@ -1,0 +1,2557 @@
+// SPDX-License-Identifier: Apache-2.0
+// Zhenwu 810E (ppu_10) tc01 BF16 paged DSA attention: tiled prefill, paged
+// decode and split merges. The host Python layer owns the stage plan and
+// calls the exported launchers through ctypes with the Args/Repack structs.
+//
+// The ppu.tc01 MMA and ldmatrix instructions exist only on PPU 1.0, so the
+// ppu_15 device pass of the dual-architecture extension emits nothing here.
+#include <hggc_bf16.h>
+#include <hggc_mma.h>
+#include <hggc_runtime.h>
+
+#include <cmath>
+#include <cstdint>
+#include <type_traits>
+
+#if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ == 100
+namespace {
+using Bf = __ppu_bfloat16;
+struct Args {
+  const Bf *q, *kv, *gate;
+  Bf* out;
+  const int64_t *meta, *pos;
+  const int32_t *tiles, *counts;
+  int32_t* good;
+  const bool* active;
+  float *partial, *stats;
+  int rows, heads, groups, slots, page, splits, tile_groups, clear;
+  int64_t ts0, ts1, qs, qh, os, oh, gs, gh;
+  int64_t kp, kg, kt;
+  float scale;
+  int fragment_partials, wide_decode, row_plan;
+  const int64_t* region_ids;
+  const int32_t* block_table;
+  int64_t ids_stride, table_stride;
+  int pages, table_width, query_length;
+  int* row_splits;
+  int split_capacity;
+  int* request_done;
+  const int64_t* request_ids;
+  const int* request_table;
+};
+struct Operand {
+  unsigned x[4];
+};
+struct Acc {
+  float x[8];
+};
+__device__ __forceinline__ bool use_register_rows(const Args& p) {
+  return p.row_plan && !p.good[1 + 2 * p.tile_groups];
+}
+
+__device__ __forceinline__ void mma(Acc& c, const Operand& a, const Operand& b) {
+  asm volatile(
+      "ppu.tc01.mma.sync.aligned.m16n16k16.row.col.f32.bf16.bf16.f32 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7},{%8,%9,%10,%11},{%12,%13,%14,%15},"
+      "{%0,%1,%2,%3,%4,%5,%6,%7};"
+      : "+f"(c.x[0]), "+f"(c.x[1]), "+f"(c.x[2]), "+f"(c.x[3]), "+f"(c.x[4]), "+f"(c.x[5]), "+f"(c.x[6]),
+        "+f"(c.x[7])
+      : "r"(a.x[0]), "r"(a.x[1]), "r"(a.x[2]), "r"(a.x[3]), "r"(b.x[0]), "r"(b.x[1]), "r"(b.x[2]),
+        "r"(b.x[3]));
+}
+// Vector operands expose the full tc01 register groups to the scheduler.
+__device__ __forceinline__ void register_mma(Acc& c, const Operand& a, const Operand& b) {
+#if defined(__HGGC_ARCH__)
+  const auto value = __ppu_mma_m16n16k16_mma_f32_bf16(
+      __builtin_bit_cast(v4uint, a), __builtin_bit_cast(v4uint, b), __builtin_bit_cast(v8float, c), 0);
+  c = __builtin_bit_cast(Acc, value);
+#endif
+}
+__device__ __forceinline__ unsigned pack(Bf a, Bf b) {
+  return unsigned(__bfloat16_as_ushort(a)) | (unsigned(__bfloat16_as_ushort(b)) << 16);
+}
+
+__device__ __forceinline__ void copy8(Bf* dst, const Bf* src, int stride, int height, int width,
+                                      int cube_h = 8) {
+  unsigned sm = unsigned(__cvta_generic_to_shared(dst));
+  asm volatile(
+      "ppu.cp.async.aiu.bulk.tensor.shared.global.padz.swzl.2d.b16 [%0], [%1], {%2,%3,%4,%5,%6,%7}, "
+      "{%8,%9,%10,%11};" ::"r"(sm),
+      "l"(src), "r"(1), "r"(height), "r"(stride), "r"(0), "r"(0), "r"(0), "r"(1), "r"(cube_h), "r"(width),
+      "r"(1)
+      : "memory");
+}
+// Gather two full eight-token regions into the same 16x64 swizzled TSM tile.
+__device__ __forceinline__ void copy_region_pair(Bf* dst, const Bf* src, unsigned token_stride) {
+  unsigned sm = unsigned(__cvta_generic_to_shared(dst));
+  asm volatile(
+      "ppu.cp.async.aiu.bulk.tensor.shared.global.padz.swzl.3d.b16 [%0], [%1], {%2,%3,%4,%5,%6,%7}, "
+      "{%8,%9,%10,%11};" ::"r"(sm),
+      "l"(src), "r"(2), "r"(token_stride), "r"(384), "r"(0), "r"(0), "r"(0), "r"(2), "r"(8), "r"(64), "r"(1)
+      : "memory");
+}
+template <bool Trans>
+__device__ __forceinline__ void matrix(unsigned* x, Bf* src, int height, int byte) {
+  auto sm = static_cast<unsigned long long>(__cvta_generic_to_shared(src));
+#define OP(s)                                                                    \
+  asm volatile(s " {%0,%1,%2,%3}, [%4], {%5,%6,%7,%8,%9,%10};"                   \
+               : "=r"(x[0]), "=r"(x[1]), "=r"(x[2]), "=r"(x[3])                  \
+               : "l"(sm), "r"(0), "r"(0), "r"(1), "r"(height), "r"(1), "r"(byte) \
+               : "memory")
+  if constexpr (Trans) {
+    OP("ppu.tc01.ldmatrix.sync.aligned.m16n16.x1.swzl.trans.shared.b16");
+  } else {
+    OP("ppu.tc01.ldmatrix.sync.aligned.m8n8.x4.swzl.shared.b16");
+  }
+#undef OP
+}
+
+__device__ __forceinline__ unsigned load_pair(const Bf* p) { return pack(p[0], p[1]); }
+
+__device__ __forceinline__ unsigned load_aligned_pair(const Bf* p) {
+  unsigned bits;
+  __builtin_memcpy(&bits, __builtin_assume_aligned(p, sizeof(bits)), sizeof(bits));
+  return bits;
+}
+
+__device__ __forceinline__ unsigned as_operand(unsigned x, unsigned lane) {
+  // Map score columns from the tc01 accumulator layout to packed BF16 operand pairs.
+  int from = (lane & ~3u) + ((2 * lane) & 3u);
+  unsigned lo = __shfl_sync(0xffffffffu, x, from);
+  unsigned hi = __shfl_sync(0xffffffffu, x, from + 1);
+  return __byte_perm(lo, hi, (lane & 2u) ? 0x7632 : 0x5410);
+}
+__device__ __forceinline__ void remap(Operand& v, int lane) {
+  unsigned b = (lane % 4 == (lane % 16) / 4) ? (lane < 16 ? 0x3f80u : 0x3f800000u) : 0u;
+  asm volatile(
+      "ppu.tc01.mma.sync.aligned.m16n16k16.row.col.bf16.bf16.bf16.bf16 "
+      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9,%9,%8},{%9,%9,%9,%9};"
+      : "=r"(v.x[0]), "=r"(v.x[1]), "=r"(v.x[2]), "=r"(v.x[3])
+      : "r"(v.x[0]), "r"(v.x[1]), "r"(v.x[2]), "r"(v.x[3]), "r"(b), "r"(0u));
+}
+// A power-of-two pivot lets the common path defer the per-head range check until the row ends.
+constexpr float kPrefillPivot = -16.f;
+// K packing places the scores directly in the token order required by the PV operand.
+__device__ __forceinline__ int packed_score_token(int lane, int j) {
+  return 2 * (lane & 3) + (j & 1) + 8 * (j / 2);
+}
+template <bool Full>
+__device__ __forceinline__ void fixed_pivot_weights(const Acc& score, Operand& weights,
+                                                    const uint64_t (&limits)[2], int lane, float scale,
+                                                    float (&denom)[2]) {
+  float scale2 = scale * 1.4426950408889634f;
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    Bf w[4];
+    float prob[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      int token = packed_score_token(lane, j);
+      prob[j] = (Full || token % 8 < limits[token / 8])
+                    ? __exp2f(fmaf(score.x[4 * half + j], scale2, -kPrefillPivot))
+                    : 0.f;
+      w[j] = __float2bfloat16_rn(prob[j]);
+    }
+    denom[half] += (prob[0] + prob[1]) + (prob[2] + prob[3]);
+    weights.x[2 * half] = pack(w[0], w[1]);
+    weights.x[2 * half + 1] = pack(w[2], w[3]);
+  }
+}
+
+__device__ __forceinline__ bool needs_online_softmax(const Acc (&acc)[12], const float (&denom)[2],
+                                                     int tokens) {
+  unsigned largest = 0;
+  bool retry = false;
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    float sum = denom[half];
+    sum += __shfl_xor_sync(~0u, sum, 1);
+    sum += __shfl_xor_sync(~0u, sum, 2);
+    // A sum at least as large as the token count guarantees at least one weight is >= 1.
+    // The upper bound keeps the reciprocal normal; nonfinite numerators also trigger a replay.
+    retry |= !(sum >= float(tokens) && sum <= 0x1p48f);
+#pragma unroll
+    for (int k = 0; k < 12; ++k)
+#pragma unroll
+      for (int j = 0; j < 4; ++j) largest = max(largest, __float_as_uint(acc[k].x[half * 4 + j]) & 0x7fffffffu);
+  }
+  return retry || largest >= 0x7f800000u;
+}
+
+// Fixed-pivot weights for swizzled AIU/TSM K layout (standard tc01 MMA C-layout: tok = lane%4 + 4*j),
+// followed by hardware BF16 remap MMA into PV operand layout. Zero v.max / zero acc rescaling!
+template <bool Full>
+__device__ __forceinline__ void fixed_pivot_weights_swzl(const Acc& score, Operand& weights,
+                                                         unsigned lim0, unsigned lim1, int lane,
+                                                         float scale, float (&denom)[2]) {
+  float scale2 = scale * 1.4426950408889634f;
+  const int l4 = lane & 3;
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    Bf w[4];
+    float prob[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      int tok = l4 + 4 * j;
+      unsigned lim = tok < 8 ? lim0 : lim1;
+      prob[j] = (Full || (tok & 7) < int(lim))
+                    ? __exp2f(fmaf(score.x[4 * half + j], scale2, -kPrefillPivot))
+                    : 0.f;
+      w[j] = __float2bfloat16_rn(prob[j]);
+    }
+    denom[half] += (prob[0] + prob[1]) + (prob[2] + prob[3]);
+    weights.x[2 * half] = pack(w[0], w[1]);
+    weights.x[2 * half + 1] = pack(w[2], w[3]);
+  }
+  remap(weights, lane);
+}
+
+template <int Frags, bool PositiveScale = false, bool RegisterLayout = false, bool TwoRows = false,
+          bool Full = false, bool PackedK = false>
+__device__ __forceinline__ void update_softmax(Acc (&score)[Frags], Operand (&weights)[Frags], Acc (&acc)[12],
+                                               const uint64_t (&entries)[2 * Frags], int shift, int lane,
+                                               float scale, float (&maximum)[2], float (&denom)[2]) {
+  // A warp only needs the head-wise max reduction when a running bound is exceeded.
+  float peaks[2];
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    float mx = PositiveScale ? -INFINITY : maximum[half];
+#pragma unroll
+    for (int t = 0; t < Frags; ++t) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        int tok = PackedK ? packed_score_token(lane, j) : lane % 4 + 4 * j,
+            valid = (entries[t * 2 + tok / 8] >> (shift + (TwoRows ? 4 * half : 0))) & 15;
+        float& s = score[t].x[half * 4 + j];
+        s = (Full || tok % 8 < valid) ? (PositiveScale ? s : s * (scale * 1.4426950408889634f)) : -INFINITY;
+        mx = fmaxf(mx, s);
+      }
+    }
+    peaks[half] = PositiveScale ? fmaxf(maximum[half], mx * (scale * 1.4426950408889634f)) : mx;
+  }
+  if (__any_sync(0xffffffffu, peaks[0] > maximum[0] || peaks[1] > maximum[1])) {
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      float mx = peaks[half];
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+      if (mx > maximum[half] && maximum[half] != -INFINITY) mx = ceilf(mx * 0.125f) * 8.f;
+      float alpha = maximum[half] == mx ? 1.f : __exp2f(maximum[half] - mx);
+      denom[half] *= alpha;
+#pragma unroll
+      for (int k = 0; k < 12; ++k) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[k].x[4 * half + j] *= alpha;
+      }
+      maximum[half] = mx;
+    }
+  }
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    float pivot = maximum[half] == -INFINITY ? 0.f : maximum[half];
+#pragma unroll
+    for (int t = 0; t < Frags; ++t) {
+      Bf w[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float x = score[t].x[4 * half + j];
+        float v = __exp2f(PositiveScale ? fmaf(x, scale * 1.4426950408889634f, -pivot) : x - pivot);
+        w[j] = __float2bfloat16_rn(v);
+        denom[half] += v;
+      }
+      unsigned lo = pack(w[0], w[1]), hi = pack(w[2], w[3]);
+      weights[t].x[2 * half] = RegisterLayout ? lo : as_operand(lo, lane);
+      weights[t].x[2 * half + 1] = RegisterLayout ? hi : as_operand(hi, lane);
+    }
+  }
+  if constexpr (RegisterLayout && !PackedK) {
+#pragma unroll
+    for (int t = 0; t < Frags; ++t) remap(weights[t], lane);
+  }
+}
+template <bool TwoRows = false, bool MaySplitDecode = false>
+__device__ __forceinline__ void write_result(const Args& p, int row, int split, int lane,
+                                             const Acc (&acc)[12], const float (&maximum)[2],
+                                             const float (&denom)[2], int end = 0) {
+  const int head = lane / 4;
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    int h = TwoRows ? head : head + half * 8;
+    int output_row = row + (TwoRows ? half : 0);
+    if ((TwoRows && output_row >= end) || h >= p.heads) continue;
+    float sum = denom[half];
+    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+    // Fragment partials keep their numerator and both softmax statistics until the merge.
+    if constexpr (MaySplitDecode) {
+      if (p.fragment_partials) {
+        int64_t idx = (int64_t(output_row) * p.splits + split) * p.heads + h;
+        if (!(lane & 3)) {
+          p.stats[2 * idx] = maximum[half];
+          p.stats[2 * idx + 1] = sum;
+        }
+#pragma unroll
+        for (int k = 0; k < 12; ++k) {
+          int64_t off = ((int64_t(output_row) * p.splits + split) * p.heads * 192) +
+                        ((k * (p.heads / 8) + half) * 32 + lane) * 4;
+          auto z = make_float4(acc[k].x[4 * half], acc[k].x[4 * half + 1], acc[k].x[4 * half + 2],
+                               acc[k].x[4 * half + 3]);
+          *reinterpret_cast<float4*>(p.partial + off) = z;
+        }
+        continue;
+      }
+    }
+    float inv = sum > 0 ? 1.f / sum : 0.f;
+    int64_t idx = (int64_t(output_row) * p.splits + split) * p.heads + h;
+    if (p.splits > 1 && lane % 4 == 0) p.stats[idx] = sum > 0 ? maximum[half] + log2f(sum) : -INFINITY;
+    float gate = 1.f;
+    if (p.gate && p.splits == 1) {
+      float v = __bfloat162float(
+          p.gate[(output_row / p.groups) * p.gs + ((output_row % p.groups) * p.heads + h) * p.gh]);
+      gate = __bfloat162float(__float2bfloat16_rn(1.f / (1.f + __expf(-v))));
+    }
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        int d = 16 * k + lane % 4 + 4 * j;
+        float val = acc[k].x[4 * half + j] * inv;
+        if (p.splits > 1)
+          p.partial[idx * 192 + d] = val;
+        else
+          p.out[int64_t(output_row) * p.os + h * p.oh + d] =
+              __float2bfloat16_rn(__bfloat162float(__float2bfloat16_rn(val)) * gate);
+      }
+    }
+  }
+}
+// Match the AIU 16x64 TSM swizzle when the two physical regions are discontiguous.
+template <int Width, bool Cache = false, bool Wide = false>
+__device__ __forceinline__ void copy_region(Bf* dst, const Bf* src, int64_t stride, int region, int lane,
+                                            int live) {
+  // In the wide layout eight neighbouring lanes cover one 128-byte segment.
+  static_assert(!Wide || Width == 192);
+#pragma unroll
+  for (int band = 0; band < Width / 32; ++band) {
+    int token = Wide ? (band / 3) * 4 + lane / 8 : lane / 4;
+    int vec = Wide ? (band % 3) * 8 + lane % 8 : band * 4 + lane % 4;
+    int slice = (vec / 2) & 3, rot = (slice % 2 * 2 + slice / 2) * 2;
+    int index = (vec / 2) * 256 + region * 128 + (token / 4) * 64 +
+                ((((token % 4 * 2 + vec % 2) ^ (token / 4)) + rot) & 7) * 8;
+    unsigned sm = unsigned(__cvta_generic_to_shared(dst + index));
+    if constexpr (Cache) {
+      asm volatile("ppu.cp.async.ca.shared.global [%0], [%1], 16, %2;" ::"r"(sm),
+                   "l"(src + token * stride + vec * 8), "r"(token < live ? 16 : 0)
+                   : "memory");
+    } else {
+      asm volatile("ppu.cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sm),
+                   "l"(src + token * stride + vec * 8), "r"(token < live ? 16 : 0)
+                   : "memory");
+    }
+  }
+}
+template <bool Trans>
+__device__ __forceinline__ void load_fragment(Operand& b, Bf* stage, int k) {
+  matrix<Trans>(b.x, stage + (k / 4) * 1024, 16, (k % 4) * 32);
+}
+// Packing also pays off when each request's visible KV fits in a short window.
+__device__ __forceinline__ bool prefer_registers(const Args& p, int first, int end) {
+  int last = min(first + 3, end - 1);
+  int64_t count = p.pos[last] < 0 ? 0 : min(int64_t(p.slots), p.pos[last] / 8 + 1);
+  bool short_window = p.pos[last] >= 0 && p.pos[last] / 8 < 2 * int64_t(p.slots);
+  return short_window || 16 * p.counts[first] > 17 * count;
+}
+__device__ __forceinline__ unsigned sort_warp_entry(unsigned entry, int lane);
+
+__device__ __forceinline__ bool valid_warp_partition(const Args& p, const int64_t* owners, int lane) {
+  int begin = lane < p.tile_groups ? p.tiles[lane * p.ts1] : 0;
+  int end = lane < p.tile_groups ? p.tiles[p.ts0 + lane * p.ts1] : 0;
+  int previous = __shfl_up_sync(~0u, end, 1);
+  bool valid = lane >= p.tile_groups ||
+               (begin == (lane ? previous : 0) && begin >= 0 && end > begin && end <= p.rows &&
+                end - begin <= 16 && (lane + 1 != p.tile_groups || end == p.rows));
+  unsigned starts = lane < p.tile_groups && unsigned(begin) < 32 ? 1u << begin : 0u;
+#pragma unroll
+  for (int d = 1; d < 32; d *= 2) starts |= __shfl_xor_sync(~0u, starts, d);
+  int64_t owner = lane < p.rows ? owners[lane] : -1;
+  int64_t previous_owner = __shfl_up_sync(~0u, owner, 1);
+  valid &= lane >= p.rows || (starts & (1u << lane)) || owner == previous_owner;
+  return __all_sync(~0u, valid);
+}
+
+// Each split deduplicates the whole row before it takes its share of the selected regions.
+__device__ __forceinline__ unsigned warp_prefill_entry(const Args& p, int row, int lane, int64_t owner, int owners) {
+  int64_t pos = p.pos[row];
+  int count = pos >= 0 && pos <= 2147483639 ? min(int64_t(p.slots), pos / 8 + 1) : 0;
+  int64_t raw = lane < p.slots && lane >= p.slots - count ? p.region_ids[int64_t(row) * p.ids_stride + lane] : -1;
+  unsigned id = sort_warp_entry(count && raw >= 0 && raw <= pos / 8 ? unsigned(raw) : ~0u, lane);
+  unsigned previous = __shfl_up_sync(~0u, id, 1);
+  int shift = __ffs(p.page / 8) - 1;
+  bool present = id != ~0u && (lane == 0 || id != previous) && owner >= 0 && owner < owners &&
+                 (id >> shift) < unsigned(p.table_width);
+  int page = present ? p.block_table[owner * p.table_stride + (id >> shift)] : -1;
+  if (unsigned(page) >= unsigned(p.pages)) return 0;
+  unsigned tag = (unsigned(page) << shift) | (id & ((1u << shift) - 1));
+  return (tag << 4) | unsigned(min(int64_t(8), pos - 8 * int64_t(id) + 1));
+}
+
+// Four query rows describe their logical selections with at most two words each.
+template <int Words>
+__device__ __forceinline__ int short_tile_regions(const Args& p, int first, int row, int end,
+                                                  const int64_t* owners, int owner_count, uint64_t* entries) {
+  __shared__ unsigned bits[4][Words];
+  __shared__ int positions[4], counts[Words];
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int64_t pos = row < end ? p.pos[row] : -1;
+  const int live = pos >= 0 && pos <= 2147483639 ? min(int64_t(p.slots), pos / 8 + 1) : 0;
+  if (lane < Words) bits[warp][lane] = 0;
+  if (!lane) positions[warp] = live ? int(pos) : -1;
+  __syncwarp();
+  for (int j = p.slots - live + lane; j < p.slots; j += 32) {
+    const int64_t id = p.region_ids[int64_t(row) * p.ids_stride + j];
+    if (id >= 0 && id < 32 * Words && id <= pos / 8) atomicOr(&bits[warp][unsigned(id) / 32], 1u << (id % 32));
+  }
+  __syncthreads();
+
+  uint64_t entry = 0;
+  unsigned mask = 0;
+  if (warp < Words) {
+    const int id = 32 * warp + lane, regions_per_page = p.page / 8;
+    const int64_t owner = owners[first];
+    const int block = id >> (__ffs(regions_per_page) - 1);
+    const int page = owner >= 0 && owner < owner_count && block < p.table_width
+                         ? p.block_table[owner * p.table_stride + block]
+                         : -1;
+    unsigned visible = 0;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      if (bits[q][warp] & (1u << lane))
+        visible |= unsigned(min(8, max(0, positions[q] - 8 * id + 1))) << (4 * q);
+    }
+    const bool valid = visible && unsigned(page) < unsigned(p.pages);
+    mask = __ballot_sync(~0u, valid);
+    if (!lane) counts[warp] = __popc(mask);
+    if (valid) {
+      const uint64_t physical = uint64_t(page) * regions_per_page + (id & (regions_per_page - 1));
+      entry = (physical << 16) | visible;
+    }
+  }
+  __syncthreads();
+  if (entry) {
+    const int prefix = warp == 0 ? 0 : counts[0];
+    entries[prefix + __popc(mask & ((1u << lane) - 1))] = entry;
+  }
+  __syncthreads();
+  if constexpr (Words == 1)
+    return counts[0];
+  else
+    return counts[0] + counts[1];
+}
+
+// Repeated decode IDs must retain their multiplicity in the per-row kernel.
+template <int BQ>
+__device__ __forceinline__ int request_regions(Args p, int row, int end, uint64_t* selected) {
+  constexpr int Words = 17;
+  __shared__ unsigned used[BQ][Words];
+  __shared__ int positions[BQ], duplicate;
+  int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  int first = row - warp;
+  for (int q = warp; q < BQ; q += blockDim.x / 32) {
+    if (lane < Words) used[q][lane] = 0;
+  }
+  if (!threadIdx.x) duplicate = 0;
+  __syncthreads();
+  for (int q = warp; q < BQ; q += blockDim.x / 32) {
+    int r = first + q;
+    int64_t pos = r < end && p.active[r] ? p.pos[r] : -1;
+    if (pos >= 8 * 513 && pos <= 2147483639) {
+      if (!lane) atomicExch(&duplicate, 1);
+      pos = -1;
+    }
+    int last = pos >= 0 && pos < 8 * 513 ? int(pos) / 8 : -1;
+    if (!lane) positions[q] = last >= 0 ? int(pos) : -1;
+    int count = min(last + 1, p.slots);
+    for (int i = lane; i < count; i += 32) {
+      int64_t id = p.request_ids[int64_t(r) * p.ids_stride + (p.slots - count + i)];
+      if (uint64_t(id) < unsigned(last + 1)) {
+        unsigned bit = 1u << (id & 31);
+        if (atomicOr(&used[q][unsigned(id) >> 5], bit) & bit) atomicExch(&duplicate, 1);
+      }
+    }
+  }
+  __syncthreads();
+  if (duplicate) {
+    if (!threadIdx.x) p.request_done[blockIdx.x] = 0;
+    return -1;
+  }
+  int upto = -1;
+#pragma unroll
+  for (int r = 0; r < BQ; ++r) upto = max(upto, positions[r]);
+  int stop = upto < 0 ? 0 : upto / 8 + 1;
+  int per = p.page / 8, shift = __ffs(per) - 1;
+  for (int id = threadIdx.x; id < stop; id += blockDim.x) {
+    unsigned visibility = 0;
+#pragma unroll
+    for (int r = 0; r < BQ; ++r) {
+      if (used[r][id >> 5] & (1u << (id & 31)))
+        visibility |= unsigned(min(8, max(0, positions[r] + 1 - 8 * id))) << (4 * r);
+    }
+    int pg = visibility && (id >> shift) < p.table_width
+                 ? p.request_table[int64_t(blockIdx.x) * p.table_stride + (id >> shift)]
+                 : -1;
+    unsigned region = (unsigned(pg) << shift) + (id & (per - 1));
+    selected[id] = unsigned(pg) < unsigned(p.pages) ? (uint64_t(region) << (4 * BQ)) | visibility : 0;
+  }
+  __syncthreads();
+  if (!threadIdx.x) p.request_done[blockIdx.x] = 1;
+  return stop;
+}
+// An m16 tile holds one 16-head query or two 8-head queries with separate visibility masks.
+template <int BQ, bool Prefill, bool Aligned, bool PairRegions = false, bool Adaptive = false,
+          bool TwoRows = false, bool Joined = false, int SelectionWords = 0, bool SharedDecode = false>
+__global__ void tiled_attention(Args p, const int* unique_count = nullptr, int capacity = 0,
+                                bool pair_tiles = false, const int64_t* owners = nullptr, int owner_count = 0) {
+  if constexpr (Prefill && PairRegions) {
+    p.groups = p.splits = 1;
+    p.gate = nullptr;
+    if constexpr (TwoRows) p.heads = 8;
+    else if constexpr (Adaptive) p.heads = 16;
+  }
+  if constexpr (Adaptive) {
+    if (use_register_rows(p)) return;
+  }
+  constexpr int Frags = 2;
+  const int lane = threadIdx.x % 32;
+  const int warp = __builtin_ppu_to_uniform_b32(threadIdx.x / 32);
+  __shared__ uint64_t selected[SharedDecode ? 513 : SelectionWords ? 32 * SelectionWords : 1];
+  int first, row, end, begin, stop;
+  if constexpr (SharedDecode) {
+    first = blockIdx.x * p.query_length;
+    end = first + p.query_length;
+    row = first + warp;
+    begin = 0;
+    stop = request_regions<BQ>(p, row, end, selected);
+    if (stop < 0) return;
+    if constexpr (TwoRows) row = first + 2 * warp;
+  } else if constexpr (BQ > 1) {
+    if (!*p.good) return;
+    int tile = Adaptive ? p.tile_groups - 1 - blockIdx.x : blockIdx.x;
+    first = p.tiles[tile * p.ts1] + blockIdx.y * BQ;
+    end = p.tiles[p.ts0 + tile * p.ts1];
+    if (first >= end) return;
+    if constexpr (Adaptive) {
+      if constexpr (Joined) {
+        if (first + 8 > end || p.counts[first + 4] >= 0) return;
+      } else {
+        int parent = first - (blockIdx.y % 2) * 4;
+        if (pair_tiles && parent + 8 <= end && p.counts[parent + 4] < 0) return;
+        if (*unique_count <= capacity && prefer_registers(p, first, end)) return;
+      }
+    }
+    row = first + warp * (TwoRows ? 2 : 1);
+    begin = 0;
+    if constexpr (SelectionWords)
+      stop = short_tile_regions<SelectionWords>(p, first, row, end, owners, owner_count, selected);
+    else
+      stop = p.counts[first];
+  } else {
+    if (Prefill && !*p.good) {
+      return;
+    }
+    first = row = blockIdx.x;
+    if (row >= p.rows) return;
+    end = first + 1;
+    const int64_t pos = p.pos[row];
+    const int live =
+        (Prefill || p.active[row]) && pos >= 0 && pos <= 2147483639 ? min(p.slots, int(pos / 8) + 1) : 0;
+    const int chunk = (live + p.splits - 1) / p.splits;
+    begin = (Prefill ? 0 : p.slots - live) + int(blockIdx.y) * chunk;
+    stop = min(begin + chunk, Prefill ? live : p.slots);
+  }
+
+  constexpr int Plane = Frags * 16 * 384;
+  __shared__ __align__(128) Bf stages[2][Plane];
+  const int page_shift = __ffs(p.page / 8) - 1, page_mask = p.page / 8 - 1;
+  const int64_t group_offset = int64_t(first % p.groups) * p.kg;
+  const int head = lane / 4, col = 2 * (lane % 4);
+  Operand q[12];
+  Acc acc[12]{};
+  float maximum[2] = {-INFINITY, -INFINITY}, denom[2] = {0, 0};
+#pragma unroll
+  for (int k = 0; k < 12; ++k) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      int h = TwoRows ? head : head + 8 * (i / 2);
+      int qrow = row + (TwoRows ? i / 2 : 0);
+      q[k].x[i] = 0;
+      if (qrow < end && h < p.heads) {
+        const Bf* src = p.q + int64_t(qrow) * p.qs + h * p.qh + 16 * k + col + 8 * (i % 2);
+        bool aligned_q = PairRegions && ((p.qs | p.qh) & 1) == 0 &&
+                         (reinterpret_cast<uintptr_t>(p.q) & 3u) == 0;
+        q[k].x[i] = aligned_q ? load_aligned_pair(src) : load_pair(src);
+      }
+    }
+  }
+
+  uint64_t cached = 0;
+  unsigned visibility = 0, lane_info = 0;
+  uint64_t lane_offset = 0;
+  auto issue = [&](int base, int slot, uint64_t (&entries)[2 * Frags]) {
+    Bf* stage = stages[slot];
+    if constexpr (PairRegions) {
+      int relative = base - begin;
+      if ((relative & 31) == 0) {
+        int x = base + lane;
+        uint64_t entry =
+            x < stop ? ((SelectionWords || SharedDecode) ? selected[x] : p.meta[int64_t(first) * p.slots + x])
+                     : 0;
+        int64_t tag = entry >> (BQ == 8 ? 32 : 16);
+        uint64_t offset = (tag >> page_shift) * p.kp + group_offset + (tag & page_mask) * 8 * p.kt;
+        // Complete words carry a copy descriptor. The trailing word retains visibility for each row.
+        if (Joined && relative + 32 < stop && p.pos[first] / 8 < 32768) {
+          lane_info = unsigned(entry);
+          lane_offset = offset;
+          visibility = 0x8888u;
+          if (p.kp != int64_t(p.page) * p.kt || (lane_info > 64u && p.kt != 384)) lane_info = 8u;
+          uint64_t peer = __shfl_xor_sync(~0u, offset, 1);
+          if (lane_info != 8u && (lane & 1)) lane_offset = peer;
+        } else {
+          unsigned live = entry & 15;
+#pragma unroll
+          for (int h = 1; h < BQ; ++h) live = max(live, unsigned(entry >> (4 * h)) & 15u);
+          unsigned otherlive = __shfl_xor_sync(~0u, live, 1);
+          uint64_t other = __shfl_xor_sync(~0u, offset, 1);
+          uint64_t first_off = (lane & 1) ? other : offset;
+          uint64_t second_off = (lane & 1) ? offset : other;
+          unsigned left = (lane & 1) ? otherlive : live, right = (lane & 1) ? live : otherlive;
+          bool adj = (left == 8 && second_off == first_off + 8 * p.kt) || right == 0;
+          lane_offset = adj ? first_off : offset;
+          lane_info = adj ? (32u + left + right) : live;
+          unsigned row_count = (entry >> ((TwoRows ? 8 : 4) * warp)) & (TwoRows ? 255u : 15u);
+          visibility = row_count << ((TwoRows ? 8 : 4) * (lane & 3));
+          visibility |= __shfl_xor_sync(~0u, visibility, 1);
+          visibility |= __shfl_xor_sync(~0u, visibility, 2);
+        }
+      }
+      unsigned limits = __builtin_ppu_to_uniform_b32(__shfl_sync(~0u, visibility, relative & 31));
+#pragma unroll
+      for (int r = 0; r < 4; ++r) entries[r] = (limits >> ((TwoRows ? 8 : 4) * r)) & (TwoRows ? 255u : 15u);
+      int source = (relative & 31) + warp % 4;
+      unsigned low = __builtin_ppu_to_uniform_b32(__shfl_sync(~0u, unsigned(lane_offset), source));
+      unsigned high = __builtin_ppu_to_uniform_b32(__shfl_sync(~0u, unsigned(lane_offset >> 32), source));
+      int64_t offset = (uint64_t(high) << 32) | low;
+      unsigned info = __builtin_ppu_to_uniform_b32(__shfl_sync(~0u, lane_info, source));
+      unsigned visible = info & 31;
+      if (Joined && info > 64u) {
+        if (warp < 4) {
+#pragma unroll
+          for (int j = 0; j < 3; ++j) {
+            int d = 2 * j + (warp & 1);
+            copy_region_pair(stage + (warp / 2) * 16 * 384 + d * 1024, p.kv + offset + d * 64,
+                             (info - 64u) * 8);
+          }
+        }
+      } else if (warp < 4 && (info & 32)) {
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+          int d = 2 * j + (warp & 1);
+          copy8(stage + warp / 2 * (16 * 384) + d * 1024, p.kv + offset + d * 64, int(p.kt), visible, 64, 16);
+        }
+      } else if (warp < 4) {
+        copy_region<384>(stage + warp / 2 * (16 * 384), p.kv + offset, p.kt, warp % 2, lane, visible);
+      }
+
+    } else {
+      int relative = base - begin;
+      if ((relative & 31) == 0) {
+        int x = base + lane;
+        cached = x < stop ? p.meta[int64_t(first) * p.slots + x] : 0;
+      }
+#pragma unroll
+      for (int r = 0; r < 2 * Frags; ++r) {
+        int src = (relative & 31) + r;
+
+        unsigned lo = __builtin_ppu_to_uniform_b32(__shfl_sync(0xffffffffu, unsigned(cached), src));
+        unsigned hi = __builtin_ppu_to_uniform_b32(__shfl_sync(0xffffffffu, unsigned(cached >> 32), src));
+        entries[r] = (uint64_t(hi) << 32) | lo;
+      }
+      int64_t offset[Frags * 2];
+      int live[Frags * 2];
+#pragma unroll
+      for (int r = 0; r < Frags * 2; ++r) {
+        uint64_t e = entries[r];
+        int64_t tag = e >> (BQ == 8 ? 32 : BQ > 1 ? 16 : 4);
+        int visible = e & 15;
+#pragma unroll
+        for (int w = 1; w < BQ; ++w) visible = max(visible, int((e >> (4 * w)) & 15));
+        offset[r] = (tag >> page_shift) * p.kp + group_offset + (tag & page_mask) * 8 * p.kt;
+        live[r] = visible;
+      }
+#pragma unroll
+      for (int r = 0; r < 2 * Frags; ++r) {
+        const int token = lane / 4, v = lane % 4;
+        const int vec = (token % 4) * 2 + (v % 2);
+        // Interleave two eight-token regions into one matrix-loadable 16x16 slice.
+        const int addr =
+            (r / 2) * 16 * 384 + (r % 2) * 128 + (v / 2) * 256 + (token / 4) * 64 + (vec ^ (token / 4)) * 8;
+        const bool valid = token < live[r];
+        const Bf* src = p.kv + offset[r] + token * p.kt + v * 8;
+#pragma unroll
+        for (int block = 0; block < (12 + BQ - 1) / BQ; ++block) {
+          int d = block * BQ + warp;
+          if (d >= 12) break;
+          Bf* dst = stage + addr + d * 2 * 256;
+          if constexpr (Aligned) {
+            unsigned sm = unsigned(__cvta_generic_to_shared(dst));
+            asm volatile("ppu.cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sm), "l"(src + d * 32),
+                         "r"(valid ? 16 : 0)
+                         : "memory");
+          } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) dst[i] = valid ? src[d * 32 + i] : __float2bfloat16_rn(0.f);
+          }
+        }
+      }
+    }
+    if constexpr (Aligned) asm volatile("ppu.cp.async.commit_group;" ::: "memory");
+  };
+  uint64_t current[2 * Frags], future[2 * Frags];
+  if (begin < stop) issue(begin, 0, current);
+  int slot = 0;
+  for (int base = begin; base < stop; base += 2 * Frags) {
+    bool next = base + 2 * Frags < stop;
+    if constexpr (PairRegions) {
+      asm volatile("ppu.cp.async.wait_group 0;" ::: "memory");
+      __syncthreads();
+      if (next) issue(base + 2 * Frags, slot ^ 1, future);
+    } else {
+      if (next) issue(base + 2 * Frags, slot ^ 1, future);
+      if constexpr (Aligned) {
+        if (next) {
+          asm volatile("ppu.cp.async.wait_group 1;" ::: "memory");
+        } else {
+          asm volatile("ppu.cp.async.wait_group 0;" ::: "memory");
+        }
+      }
+      if constexpr (BQ == 1) {
+        __syncwarp();
+      } else {
+        __syncthreads();
+      }
+    }
+    Bf* stage = stages[slot];
+    auto& entries = current;
+    Acc score[Frags]{};
+    if constexpr (PairRegions) {
+      constexpr int Lead = BQ == 4 ? 3 : 4;
+      Operand pipe[Lead];
+      auto key = [&](Operand& b, int i) {
+        load_fragment<false>(b, stage + (i % Frags) * 16 * 384, i / Frags);
+      };
+#pragma unroll
+      for (int i = 0; i < Lead; ++i) key(pipe[i], i);
+#pragma unroll
+      for (int i = 0; i < 12 * Frags; ++i) {
+        Operand b = pipe[i % Lead];
+        if (i + Lead < 12 * Frags) key(pipe[i % Lead], i + Lead);
+        mma(score[i % Frags], q[i / Frags], b);
+      }
+    } else {
+#pragma unroll
+      for (int k = 0; k < 12; ++k) {
+#pragma unroll
+        for (int t = 0; t < Frags; ++t) {
+          Operand b;
+          matrix<false>(b.x, stage + t * 16 * 384 + 16 * k * 16, 16, 0);
+          mma(score[t], q[k], b);
+        }
+      }
+    }
+    constexpr int Early = Joined ? 4 : (BQ == 4 ? 6 : 8);
+    Operand early[Early];
+    if constexpr (PairRegions) {
+#pragma unroll
+      for (int k = 0; k < Early; ++k) load_fragment<true>(early[k], stage + (k / 12) * 16 * 384, 12 + k % 12);
+    }
+    Operand weights[Frags];
+    if constexpr (Joined) {
+      // Sorting puts the only potentially partial region in the final tile.
+      if (base + 2 * Frags < stop)
+        update_softmax<Frags, true, true, false, true>(score, weights, acc, entries, 0, lane, p.scale,
+                                                        maximum, denom);
+      else
+        update_softmax<Frags, true, true>(score, weights, acc, entries, 0, lane, p.scale, maximum, denom);
+    } else {
+      update_softmax<Frags, PairRegions, Adaptive || TwoRows || SharedDecode, TwoRows>(
+          score, weights, acc, entries, PairRegions ? 0 : 4 * warp, lane, p.scale, maximum, denom);
+    }
+#pragma unroll
+    for (int t = 0; t < Frags; ++t) {
+#pragma unroll
+      for (int k = 0; k < 12; ++k) {
+        Operand b;
+        if constexpr (PairRegions) {
+          if (12 * t + k < Early)
+            b = early[12 * t + k];
+          else
+            load_fragment<true>(b, stage + t * 16 * 384, 12 + k);
+        } else
+          matrix<true>(b.x, stage + t * 16 * 384 + (192 + 16 * k) * 16, 16, 0);
+        if constexpr (SelectionWords || SharedDecode) {
+          // A neighboring query can see NaNs in tokens masked for this row.
+          const unsigned token = 2 * (lane & 3);
+#pragma unroll
+          for (int half = 0; half < 2; ++half) {
+            const unsigned n = entries[2 * t + half] & 15;
+            const unsigned mask = (token < n ? 0xffffu : 0u) | (token + 1 < n ? 0xffff0000u : 0u);
+            b.x[half] &= mask;
+            b.x[half + 2] &= mask;
+          }
+        }
+        mma(acc[k], weights[t], b);
+      }
+    }
+    if constexpr (!PairRegions && BQ == 1) {
+      __syncwarp();
+    } else if constexpr (!PairRegions) {
+      __syncthreads();
+    }
+    if (next) {
+      slot ^= 1;
+#pragma unroll
+      for (int i = 0; i < 2 * Frags; ++i) current[i] = future[i];
+    }
+  }
+  if (row >= end || (!Prefill && !p.active[row] && !p.clear && p.splits == 1)) return;
+  write_result<TwoRows, !Prefill>(p, row, blockIdx.y, lane, acc, maximum, denom, end);
+}
+
+// 8-row QK/PV Warp-Specialized AIU+TSM Attention (v2: 4-stage AIU wait_group 1 + 50/50 symmetric softmax):
+// 256 threads = 8 warps per CTA:
+//   Warps 0..3 (QK + AIU + rowA softmax): 48 QK MMAs + 16 exp2 + 2 remap, 0.50 tsm.ld.swzl.trans0 / MMA
+//   Warps 4..7 (rowB softmax + PV):       16 exp2 + 2 remap + 48 PV MMAs, 0.50 tsm.ld.swzl.trans1 / MMA
+// Timeline overlap: at start of step, warps 4..7 run SFU (rowB softmax) while warps 0..3 run Tensor (QK);
+//                   at end of step, warps 0..3 run SFU (rowA softmax) while warps 4..7 run Tensor (PV)!
+// 4-stage TSM ring (96 KB, wait_group 1 = 2-step AIU latency hiding!) + wA_sh (8 KB) + sB_sh (16 KB) + denomA (1 KB)
+// = 121 KB <= 128 KB -> 2 CTAs/CU = 16 warps/CU, STACK SIZE == 0!
+template <bool Adaptive, bool Joined>
+__global__ void tiled_attention_ws8(Args p, int* retry_buf) {
+  p.heads = 16;
+  p.groups = p.splits = 1;
+  p.gate = nullptr;
+  if constexpr (Adaptive) {
+    if (use_register_rows(p)) return;
+  }
+  if (!*p.good) return;
+
+  const int lane = threadIdx.x & 31;
+  const int warp = __builtin_ppu_to_uniform_b32(threadIdx.x >> 5);
+
+  const int tile = Adaptive ? p.tile_groups - 1 - blockIdx.x : blockIdx.x;
+  const int first = p.tiles[tile * p.ts1] + blockIdx.y * 8;
+  const int end = p.tiles[p.ts0 + tile * p.ts1];
+  if (first >= end) return;
+  if constexpr (Adaptive && Joined) {
+    if (first + 8 > end || p.counts[first + 4] >= 0) return;
+  }
+  const int stop = p.counts[first];
+  const int num_steps = (stop + 3) >> 2;
+  const int retry_slot = 2 * tile + int(blockIdx.y);
+
+  constexpr int Frags = 2;
+  constexpr int Plane = Frags * 16 * 384;
+  __shared__ __align__(128) Bf stages[4][Plane];          // 96 KB
+  __shared__ __align__(16) uint4 wA_sh[2][4][Frags][32];  //  8 KB
+  __shared__ __align__(16) float4 sB_sh[2][4][Frags][2][32]; // 16 KB (2 float4 = 8 floats = Acc)
+  __shared__ unsigned visB_sh[2][4];                      // 32 B
+  __shared__ float denomA_sh[4][2][32];                   //  1 KB
+  __shared__ int retry_sh[4];                             // 16 B
+
+  const int page_shift = __ffs(p.page / 8) - 1, page_mask = p.page / 8 - 1;
+  const int64_t group_offset = int64_t(first % p.groups) * p.kg;
+  const int head = lane / 4, col = 2 * (lane & 3);
+
+  if (warp < 4) {
+    const int rowA = first + 2 * warp;
+    const int rowB = rowA + 1;
+    Operand qA[12], qB[12];
+    const bool aligned_q = ((p.qs | p.qh) & 1) == 0 && (reinterpret_cast<uintptr_t>(p.q) & 3u) == 0;
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        int h = head + 8 * (i / 2);
+        if (rowA < end) {
+          const Bf* srcA = p.q + int64_t(rowA) * p.qs + h * p.qh + 16 * k + col + 8 * (i % 2);
+          qA[k].x[i] = aligned_q ? load_aligned_pair(srcA) : load_pair(srcA);
+        } else {
+          qA[k].x[i] = 0u;
+        }
+        if (rowB < end) {
+          const Bf* srcB = p.q + int64_t(rowB) * p.qs + h * p.qh + 16 * k + col + 8 * (i % 2);
+          qB[k].x[i] = aligned_q ? load_aligned_pair(srcB) : load_pair(srcB);
+        } else {
+          qB[k].x[i] = 0u;
+        }
+      }
+    }
+
+    float denomA[2] = {0.f, 0.f};
+    unsigned visibility = 0, lane_info = 0;
+    uint64_t lane_offset = 0;
+
+    auto issue = [&](int base, int stage_idx, unsigned& vis_out) {
+      Bf* stage = stages[stage_idx];
+      if ((base & 31) == 0) {
+        int x = base + lane;
+        uint64_t entry = x < stop ? p.meta[int64_t(first) * p.slots + x] : 0;
+        int64_t tag = entry >> 32;
+        uint64_t offset = (tag >> page_shift) * p.kp + group_offset + (tag & page_mask) * 8 * p.kt;
+        if (Joined && base + 32 < stop && p.pos[first] / 8 < 32768) {
+          lane_info = unsigned(entry);
+          lane_offset = offset;
+          visibility = 0x88888888u;
+          uint64_t peer = __shfl_xor_sync(~0u, offset, 1);
+          if (p.kp == int64_t(p.page) * p.kt) {
+            if (lane_info > 64u && p.kt != 384) lane_info = 8u;
+            if (lane_info != 8u && (lane & 1)) lane_offset = peer;
+          } else if (p.kt == 384) {
+            uint64_t first_off = (lane & 1) ? peer : offset;
+            uint64_t second_off = (lane & 1) ? offset : peer;
+            int64_t diff = int64_t(second_off - first_off);
+            if (diff == 8 * 384) {
+              lane_info = 48u;
+              lane_offset = first_off;
+            } else if (diff > 0 && (diff % (8 * 384)) == 0 && (diff / (8 * 384)) <= 4096) {
+              lane_info = 64u + unsigned(diff / (8 * 384));
+              lane_offset = first_off;
+            } else {
+              lane_info = 8u;
+            }
+          } else {
+            lane_info = 8u;
+          }
+        } else {
+          unsigned live = entry & 15;
+#pragma unroll
+          for (int h = 1; h < 8; ++h) live = max(live, unsigned(entry >> (4 * h)) & 15u);
+          unsigned otherlive = __shfl_xor_sync(~0u, live, 1);
+          uint64_t other = __shfl_xor_sync(~0u, offset, 1);
+          uint64_t first_off = (lane & 1) ? other : offset;
+          uint64_t second_off = (lane & 1) ? offset : other;
+          unsigned left = (lane & 1) ? otherlive : live, right = (lane & 1) ? live : otherlive;
+          bool adj = (left == 8 && second_off == first_off + 8 * p.kt) || right == 0;
+          lane_offset = adj ? first_off : offset;
+          lane_info = adj ? (32u + left + right) : live;
+          unsigned pair_count = (entry >> (8 * warp)) & 255u;
+          visibility = pair_count << (8 * (lane & 3));
+          visibility |= __shfl_xor_sync(~0u, visibility, 1);
+          visibility |= __shfl_xor_sync(~0u, visibility, 2);
+        }
+      }
+      vis_out = __builtin_ppu_to_uniform_b32(__shfl_sync(~0u, visibility, base & 31));
+      int source = (base & 31) + warp;
+      unsigned low = __builtin_ppu_to_uniform_b32(__shfl_sync(~0u, unsigned(lane_offset), source));
+      unsigned high = __builtin_ppu_to_uniform_b32(__shfl_sync(~0u, unsigned(lane_offset >> 32), source));
+      int64_t offset = (uint64_t(high) << 32) | low;
+      unsigned info = __builtin_ppu_to_uniform_b32(__shfl_sync(~0u, lane_info, source));
+      unsigned visible = info & 31;
+      if (Joined && info > 64u) {
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+          int d = 2 * j + (warp & 1);
+          copy_region_pair(stage + (warp / 2) * 16 * 384 + d * 1024, p.kv + offset + d * 64,
+                           (info - 64u) * 8);
+        }
+      } else if (info & 32) {
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+          int d = 2 * j + (warp & 1);
+          copy8(stage + (warp / 2) * (16 * 384) + d * 1024, p.kv + offset + d * 64, int(p.kt), visible, 64, 16);
+        }
+      } else {
+        copy_region<384>(stage + (warp / 2) * (16 * 384), p.kv + offset, p.kt, warp & 1, lane, visible);
+      }
+      asm volatile("ppu.cp.async.commit_group;" ::: "memory");
+    };
+
+    // 2-deep AIU prologue: issue step 0 AND step 1, wait_group 1 (or 0 if only 1 step)!
+    unsigned vis0 = 0, vis1 = 0, vis2 = 0;
+    if (num_steps > 0) issue(0, 0, vis0);
+    if (num_steps > 1) {
+      issue(4, 1, vis1);
+      asm volatile("ppu.cp.async.wait_group 1;" ::: "memory");
+    } else if (num_steps > 0) {
+      asm volatile("ppu.cp.async.wait_group 0;" ::: "memory");
+    }
+    __syncthreads();
+
+    for (int step = 0; step <= num_steps; ++step) {
+      if (step + 2 < num_steps) {
+        issue(4 * (step + 2), (step + 2) & 3, vis2);
+      }
+      if (step < num_steps) {
+        Bf* stage = stages[step & 3];
+        Acc sA[Frags]{}, sB[Frags]{};
+        constexpr int LeadK = 5;
+        Operand pipe[6];
+        auto key = [&](Operand& b, int i) {
+          load_fragment<false>(b, stage + (i & 1) * 16 * 384, i >> 1);
+        };
+#pragma unroll
+        for (int i = 0; i < LeadK; ++i) key(pipe[i], i);
+#pragma unroll
+        for (int i = 0; i < 12 * Frags; ++i) {
+          int cur = i % 6;
+          int k = i >> 1, f = i & 1;
+          register_mma(sA[f], qA[k], pipe[cur]);
+          register_mma(sB[f], qB[k], pipe[cur]);
+          if (i + LeadK < 12 * Frags) key(pipe[(i + LeadK) % 6], i + LeadK);
+        }
+        const int buf = step & 1;
+        // Write raw FP32 sB[0..1] to TSM so PV warp handles rowB softmax (50/50 SFU/remap balance!)
+#pragma unroll
+        for (int f = 0; f < Frags; ++f) {
+          sB_sh[buf][warp][f][0][lane] = make_float4(sB[f].x[0], sB[f].x[1], sB[f].x[2], sB[f].x[3]);
+          sB_sh[buf][warp][f][1][lane] = make_float4(sB[f].x[4], sB[f].x[5], sB[f].x[6], sB[f].x[7]);
+        }
+        if (!lane) visB_sh[buf][warp] = vis0;
+
+        // Compute ONLY rowA softmax (16 exp2 + 2 remap) on QK warp!
+        if (vis0 == 0x88888888u) {
+#pragma unroll
+          for (int f = 0; f < Frags; ++f) {
+            Operand wA;
+            fixed_pivot_weights_swzl<true>(sA[f], wA, 8u, 8u, lane, p.scale, denomA);
+            wA_sh[buf][warp][f][lane] = make_uint4(wA.x[0], wA.x[1], wA.x[2], wA.x[3]);
+          }
+        } else {
+#pragma unroll
+          for (int f = 0; f < Frags; ++f) {
+            unsigned b0 = (vis0 >> (16 * f)) & 255u;
+            unsigned b1 = (vis0 >> (16 * f + 8)) & 255u;
+            Operand wA;
+            fixed_pivot_weights_swzl<false>(sA[f], wA, b0 & 15u, b1 & 15u, lane, p.scale, denomA);
+            wA_sh[buf][warp][f][lane] = make_uint4(wA.x[0], wA.x[1], wA.x[2], wA.x[3]);
+          }
+        }
+        vis0 = vis1;
+        vis1 = vis2;
+      }
+      // Wait for step+1's AIU copy (which was issued 2 steps ago!) to be ready for next iteration:
+      if (step + 2 < num_steps) {
+        asm volatile("ppu.cp.async.wait_group 1;" ::: "memory");
+      } else if (step + 1 < num_steps) {
+        asm volatile("ppu.cp.async.wait_group 0;" ::: "memory");
+      }
+      if (step == num_steps) {
+        denomA_sh[warp][0][lane] = denomA[0];
+        denomA_sh[warp][1][lane] = denomA[1];
+      }
+      __syncthreads();
+    }
+    __syncthreads();  // match retry barrier
+  } else {
+    const int pair = __builtin_ppu_to_uniform_b32(warp - 4);
+    const int rowA = first + 2 * pair;
+    const int rowB = rowA + 1;
+    Acc accA[12]{}, accB[12]{};
+    float denomB[2] = {0.f, 0.f};
+
+    __syncthreads();  // match prologue barrier
+
+    for (int step = 0; step <= num_steps; ++step) {
+      if (step > 0) {
+        Bf* stage = stages[(step - 1) & 3];
+        const int buf = (step - 1) & 1;
+        const unsigned visB = __builtin_ppu_to_uniform_b32(visB_sh[buf][pair]);
+        // 1. Run BOTH frag 0 and frag 1 rowB softmax FIRST (preserves 50/50 Tensor/SFU stagger!).
+        // Park wB[1] in dead sB_sh[buf][pair][1][0][lane] so PV only holds 1 wB_cur + 1 wA_cur
+        // -> frees 4 VGPRs for a true 3-slot streaming PV ring (tsmcnt(1) EVERY tile, 2-MMA WAR distance!).
+        Operand wB_cur, wB1;
+        if (visB == 0x88888888u) {
+          float4 sb0 = sB_sh[buf][pair][0][0][lane], sb1 = sB_sh[buf][pair][0][1][lane];
+          Acc sB0{{sb0.x, sb0.y, sb0.z, sb0.w, sb1.x, sb1.y, sb1.z, sb1.w}};
+          fixed_pivot_weights_swzl<true>(sB0, wB_cur, 8u, 8u, lane, p.scale, denomB);
+          float4 sb2 = sB_sh[buf][pair][1][0][lane], sb3 = sB_sh[buf][pair][1][1][lane];
+          Acc sB1{{sb2.x, sb2.y, sb2.z, sb2.w, sb3.x, sb3.y, sb3.z, sb3.w}};
+          fixed_pivot_weights_swzl<true>(sB1, wB1, 8u, 8u, lane, p.scale, denomB);
+        } else {
+          float4 sb0 = sB_sh[buf][pair][0][0][lane], sb1 = sB_sh[buf][pair][0][1][lane];
+          Acc sB0{{sb0.x, sb0.y, sb0.z, sb0.w, sb1.x, sb1.y, sb1.z, sb1.w}};
+          fixed_pivot_weights_swzl<false>(sB0, wB_cur, (visB >> 4) & 15u, (visB >> 12) & 15u, lane, p.scale, denomB);
+          float4 sb2 = sB_sh[buf][pair][1][0][lane], sb3 = sB_sh[buf][pair][1][1][lane];
+          Acc sB1{{sb2.x, sb2.y, sb2.z, sb2.w, sb3.x, sb3.y, sb3.z, sb3.w}};
+          fixed_pivot_weights_swzl<false>(sB1, wB1, (visB >> 20) & 15u, (visB >> 28) & 15u, lane, p.scale, denomB);
+        }
+        // Store wB1 via volatile so LLVM cannot forward it across i=0..11 (frees 4 VGPRs -> 3rd PV slot!).
+        {
+          volatile unsigned* wb1_dst = reinterpret_cast<volatile unsigned*>(&sB_sh[buf][pair][1][0][lane]);
+          wb1_dst[0] = wB1.x[0]; wb1_dst[1] = wB1.x[1]; wb1_dst[2] = wB1.x[2]; wb1_dst[3] = wB1.x[3];
+        }
+
+        // 2. True 3-slot 1-for-1 interleaved streaming PV pipeline across all 24 tiles:
+        //    Prologue: load pipe[0], pipe[1], pipe[2].
+        //    Iter i: mma(pipe[i%3]) -> wait tsmcnt(1); then load pipe[(i-1)%3] (2 MMAs after read -> ZERO TFU WAR!).
+        uint4 wa0 = wA_sh[buf][pair][0][lane];
+        Operand wA_cur{{wa0.x, wa0.y, wa0.z, wa0.w}};
+        Operand pipe[3];
+        auto load_v = [&](Operand& dst, int idx) {
+          load_fragment<true>(dst, stage + (idx / 12) * 16 * 384, 12 + (idx % 12));
+        };
+        load_v(pipe[0], 0);
+        load_v(pipe[1], 1);
+        load_v(pipe[2], 2);
+#pragma unroll
+        for (int i = 0; i < 24; ++i) {
+          if (i == 12) {
+            uint4 wa1 = wA_sh[buf][pair][1][lane];
+            const volatile unsigned* wb1_src = reinterpret_cast<const volatile unsigned*>(&sB_sh[buf][pair][1][0][lane]);
+            wA_cur = Operand{{wa1.x, wa1.y, wa1.z, wa1.w}};
+            wB_cur = Operand{{wb1_src[0], wb1_src[1], wb1_src[2], wb1_src[3]}};
+          }
+          int cur = i % 3;
+          int k = i % 12;
+          asm volatile("" : "+r"(pipe[cur].x[0]), "+r"(pipe[cur].x[1]), "+r"(pipe[cur].x[2]), "+r"(pipe[cur].x[3]) :: "memory");
+          register_mma(accA[k], wA_cur, pipe[cur]);
+          register_mma(accB[k], wB_cur, pipe[cur]);
+          if (i >= 1 && i + 2 < 24) {
+            asm volatile("" :: "f"(accB[k].x[0]) : "memory");
+            load_v(pipe[(i - 1) % 3], i + 2);
+          }
+        }
+      }
+      __syncthreads();
+    }
+
+    float denomA[2] = {denomA_sh[pair][0][lane], denomA_sh[pair][1][lane]};
+    float max_dummy[2] = {kPrefillPivot, kPrefillPivot};
+    int my_retry = 0;
+    if (rowA < end && __any_sync(~0u, needs_online_softmax(accA, denomA, 8 * stop))) my_retry |= 1;
+    if (rowB < end && __any_sync(~0u, needs_online_softmax(accB, denomB, 8 * stop))) my_retry |= 2;
+    if (!lane) retry_sh[pair] = my_retry;
+    __syncthreads();
+
+    int tile_retry = retry_sh[0] | retry_sh[1] | retry_sh[2] | retry_sh[3];
+    if (pair == 0 && !lane && retry_buf) retry_buf[retry_slot] = tile_retry;
+    if (!tile_retry) {
+      if (rowA < end) write_result<false, false>(p, rowA, 0, lane, accA, max_dummy, denomA, end);
+      if (rowB < end) write_result<false, false>(p, rowB, 0, lane, accB, max_dummy, denomB, end);
+    }
+  }
+}
+
+template <bool Adaptive, bool Joined>
+__global__ void tiled_attention_ws8_retry(Args p, const int* retry_buf) {
+  if constexpr (Adaptive) {
+    if (use_register_rows(p)) return;
+  }
+  if (!*p.good || !retry_buf) return;
+  // Parallel 256-thread fast scan: each CTA covers 256 groups in 1 pass (~1.5 us when no retry!).
+  const int g_base = int(blockIdx.x) * 256;
+  const int g_end = min(g_base + 256, p.tile_groups);
+  const int g_me = g_base + int(threadIdx.x);
+  bool me_retry = false;
+  if (g_me < g_end) {
+    const int tile = Adaptive ? p.tile_groups - 1 - g_me : g_me;
+    const int first = p.tiles[tile * p.ts1] + blockIdx.y * 8;
+    const int end = p.tiles[p.ts0 + tile * p.ts1];
+    if (first < end) {
+      bool active = true;
+      if constexpr (Adaptive && Joined) {
+        if (first + 8 > end || p.counts[first + 4] >= 0) active = false;
+      }
+      if (active && retry_buf[2 * tile + int(blockIdx.y)]) me_retry = true;
+    }
+  }
+  if (!__syncthreads_or(me_retry)) return;
+  for (int g = g_base; g < g_end; ++g) {
+    const int tile = Adaptive ? p.tile_groups - 1 - g : g;
+    const int first = p.tiles[tile * p.ts1] + blockIdx.y * 8;
+    const int end = p.tiles[p.ts0 + tile * p.ts1];
+    if (first >= end) continue;
+    if constexpr (Adaptive && Joined) {
+      if (first + 8 > end || p.counts[first + 4] >= 0) continue;
+    }
+    if (!retry_buf[2 * tile + int(blockIdx.y)]) continue;
+    {
+  // Rare fallback: replay this 8-row tile with exact online softmax.
+  p.heads = 16; p.groups = p.splits = 1; p.gate = nullptr;
+  constexpr int Frags = 2, Plane = Frags * 16 * 384;
+  const int lane = threadIdx.x & 31;
+  const int warp = __builtin_ppu_to_uniform_b32(threadIdx.x >> 5);
+  const int row = first + warp;
+  const int stop = p.counts[first];
+  __shared__ __align__(128) Bf stages[2][Plane];
+  const int page_shift = __ffs(p.page / 8) - 1, page_mask = p.page / 8 - 1;
+  const int64_t group_offset = int64_t(first % p.groups) * p.kg;
+  const int head = lane / 4, col = 2 * (lane & 3);
+  Operand q[12];
+  Acc acc[12]{};
+  float maximum[2] = {-INFINITY, -INFINITY}, denom[2] = {0.f, 0.f};
+  const bool aligned_q = ((p.qs | p.qh) & 1) == 0 && (reinterpret_cast<uintptr_t>(p.q) & 3u) == 0;
+#pragma unroll
+  for (int k = 0; k < 12; ++k)
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      int h = head + 8 * (i / 2);
+      q[k].x[i] = 0;
+      if (row < end) {
+        const Bf* src = p.q + int64_t(row) * p.qs + h * p.qh + 16 * k + col + 8 * (i % 2);
+        q[k].x[i] = aligned_q ? load_aligned_pair(src) : load_pair(src);
+      }
+    }
+  unsigned visibility = 0, lane_info = 0;
+  uint64_t lane_offset = 0;
+  auto issue = [&](int base, int slot, uint64_t (&entries)[4]) {
+    Bf* stage = stages[slot];
+    if ((base & 31) == 0) {
+      int x = base + lane;
+      uint64_t entry = x < stop ? p.meta[int64_t(first) * p.slots + x] : 0;
+      int64_t tag = entry >> 32;
+      uint64_t offset = (tag >> page_shift) * p.kp + group_offset + (tag & page_mask) * 8 * p.kt;
+      if (Joined && base + 32 < stop && p.pos[first] / 8 < 32768) {
+        lane_info = unsigned(entry);
+        lane_offset = offset;
+        visibility = 0x8888u;
+        if (p.kp != int64_t(p.page) * p.kt || (lane_info > 64u && p.kt != 384)) lane_info = 8u;
+        uint64_t peer = __shfl_xor_sync(~0u, offset, 1);
+        if (lane_info != 8u && (lane & 1)) lane_offset = peer;
+      } else {
+        unsigned live = entry & 15;
+#pragma unroll
+        for (int h = 1; h < 8; ++h) live = max(live, unsigned(entry >> (4 * h)) & 15u);
+        unsigned otherlive = __shfl_xor_sync(~0u, live, 1);
+        uint64_t other = __shfl_xor_sync(~0u, offset, 1);
+        uint64_t first_off = (lane & 1) ? other : offset;
+        uint64_t second_off = (lane & 1) ? offset : other;
+        unsigned left = (lane & 1) ? otherlive : live, right = (lane & 1) ? live : otherlive;
+        bool adj = (left == 8 && second_off == first_off + 8 * p.kt) || right == 0;
+        lane_offset = adj ? first_off : offset;
+        lane_info = adj ? (32u + left + right) : live;
+        unsigned row_count = (entry >> (4 * warp)) & 15u;
+        visibility = row_count << (4 * (lane & 3));
+        visibility |= __shfl_xor_sync(~0u, visibility, 1);
+        visibility |= __shfl_xor_sync(~0u, visibility, 2);
+      }
+    }
+    unsigned limits = __builtin_ppu_to_uniform_b32(__shfl_sync(~0u, visibility, base & 31));
+#pragma unroll
+    for (int r = 0; r < 4; ++r) entries[r] = (limits >> (4 * r)) & 15u;
+    int source = (base & 31) + (warp & 3);
+    unsigned low = __builtin_ppu_to_uniform_b32(__shfl_sync(~0u, unsigned(lane_offset), source));
+    unsigned high = __builtin_ppu_to_uniform_b32(__shfl_sync(~0u, unsigned(lane_offset >> 32), source));
+    int64_t offset = (uint64_t(high) << 32) | low;
+    unsigned info = __builtin_ppu_to_uniform_b32(__shfl_sync(~0u, lane_info, source));
+    unsigned visible = info & 31;
+    if (warp < 4) {
+      if (Joined && info > 64u) {
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+          int d = 2 * j + (warp & 1);
+          copy_region_pair(stage + (warp / 2) * 16 * 384 + d * 1024, p.kv + offset + d * 64,
+                           (info - 64u) * 8);
+        }
+      } else if (info & 32) {
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+          int d = 2 * j + (warp & 1);
+          copy8(stage + (warp / 2) * (16 * 384) + d * 1024, p.kv + offset + d * 64, int(p.kt), visible, 64, 16);
+        }
+      } else {
+        copy_region<384>(stage + (warp / 2) * (16 * 384), p.kv + offset, p.kt, warp & 1, lane, visible);
+      }
+    }
+    asm volatile("ppu.cp.async.commit_group;" ::: "memory");
+  };
+  uint64_t current[4], future[4];
+  if (0 < stop) issue(0, 0, current);
+  int slot = 0;
+  for (int base = 0; base < stop; base += 4) {
+    bool next = base + 4 < stop;
+    asm volatile("ppu.cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+    if (next) issue(base + 4, slot ^ 1, future);
+    Bf* stage = stages[slot];
+    Acc score[2]{};
+    Operand weights[2];
+#pragma unroll
+    for (int i = 0; i < 24; ++i) {
+      Operand b;
+      load_fragment<false>(b, stage + (i & 1) * 16 * 384, i >> 1);
+      mma(score[i & 1], q[i >> 1], b);
+    }
+    update_softmax<2, true, true>(score, weights, acc, current, 0, lane, p.scale, maximum, denom);
+#pragma unroll
+    for (int t = 0; t < 2; ++t)
+#pragma unroll
+      for (int k = 0; k < 12; ++k) {
+        Operand b;
+        load_fragment<true>(b, stage + t * 16 * 384, 12 + k);
+        mma(acc[k], weights[t], b);
+      }
+    if (next) {
+      slot ^= 1;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) current[i] = future[i];
+    }
+  }
+  if (row < end) write_result<false, false>(p, row, 0, lane, acc, maximum, denom, end);
+
+    }
+    __syncthreads();
+  }
+}
+
+// The fixed base-2 pivot avoids reductions. A warp replays with online maxima when any visible score exceeds
+// the safe interval.
+template <int F>
+__device__ __forceinline__ bool bounded_weights(const Acc (&scores)[F], Operand (&weights)[F],
+                                                const uint64_t (&limits)[2 * F], int shift, int lane,
+                                                float scale, float (&denom)[2]) {
+  bool bad = false;
+  float scale2 = scale * 1.4426950408889634f;
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+#pragma unroll
+    for (int t = 0; t < F; ++t) {
+      Bf w[4];
+      float prob[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        int tok = lane % 4 + 4 * j;
+        bool live = tok % 8 < int((limits[2 * t + tok / 8] >> shift) & 15);
+        float x = scores[t].x[4 * h + j] * scale2;
+        bad |= live && !(fabsf(x) <= 48.f);
+        prob[j] = live ? __exp2f(x - 48.f) : 0.f;
+        w[j] = __float2bfloat16_rn(prob[j]);
+      }
+      denom[h] += (prob[0] + prob[1]) + (prob[2] + prob[3]);
+      weights[t].x[2 * h] = as_operand(pack(w[0], w[1]), lane);
+      weights[t].x[2 * h + 1] = as_operand(pack(w[2], w[3]), lane);
+    }
+  }
+
+  return bad;
+}
+__device__ __forceinline__ unsigned decode_entry(const Args& p, int row, int index, int64_t pos,
+                                                  int shift, int mask) {
+  const int64_t id = p.region_ids[int64_t(row) * p.ids_stride + index];
+  if (id < 0 || id > pos / 8 || (id >> shift) >= p.table_width) return 0;
+  const int owner = row / (p.groups * p.query_length);
+  const int page = p.block_table[int64_t(owner) * p.table_stride + (id >> shift)];
+  if (unsigned(page) >= unsigned(p.pages)) return 0;
+  const unsigned tag = (unsigned(page) << shift) | (unsigned(id) & mask);
+  return (tag << 4) | unsigned(min(int64_t(8), pos - 8 * id + 1));
+}
+
+__device__ __forceinline__ unsigned sort_warp_entry(unsigned entry, int lane) {
+#pragma unroll
+  for (int width = 2; width <= 32; width *= 2) {
+#pragma unroll
+    for (int stride = width / 2; stride; stride /= 2) {
+      unsigned other = __shfl_xor_sync(~0u, entry, stride);
+      bool take_min = bool(lane & width) == bool(lane & stride);
+      entry = take_min ? min(entry, other) : max(entry, other);
+    }
+  }
+  return entry;
+}
+template <bool Striped, int Heads = 0, int Splits = 0, bool Wide = Splits == 3, bool Direct = false,
+          int Groups = 1, bool Dynamic = false>
+__device__ __forceinline__ void run_decode(Args p, Bf (*buf)[3][16 * 192 + 128]) {
+  if constexpr (Heads != 0) {
+    p.heads = Heads;
+    if constexpr (Splits > 0) p.splits = Splits;
+    p.groups = Groups;
+    p.qh = p.oh = 192;
+    p.kt = 384;
+  }
+  constexpr int Warps = Striped ? 1 : 2, Lead = Striped ? 6 : 4;
+  int lane = threadIdx.x & 31, warp = __builtin_ppu_to_uniform_b32(threadIdx.x >> 5);
+  int work = blockIdx.x * Warps + warp;
+  int row = work % p.rows, split = work / p.rows;
+  if constexpr (Dynamic) {
+    bool mixed;
+    if constexpr (Heads == 16 && Groups == 1 && !Direct)
+      mixed = p.row_splits[p.rows];
+    else {
+      const int rows_per_request = p.query_length * p.groups;
+      const int requests = p.rows / rows_per_request;
+      const int probe = lane * (requests - 1) / 31;
+      const int64_t sample = p.pos[int64_t(probe) * rows_per_request];
+      const int short_requests = __popc(__ballot_sync(~0u, sample >= 0 && sample < 512));
+      const bool has_long = __any_sync(~0u, sample >= 1024);
+      mixed = short_requests >= 12 && has_long;
+    }
+    if (mixed) {
+      const int64_t pos = p.pos[row];
+      const bool short_row = !p.active[row] || pos < 512 || pos > 2147483639;
+      p.splits = short_row ? (p.split_capacity == 8 ? 2 : 1) : p.split_capacity;
+    }
+    p.fragment_partials = p.splits > 1;
+    if (!lane && !split) p.row_splits[row] = p.splits;
+  }
+  if (row >= p.rows || split >= p.splits) return;
+  int64_t pos = p.pos[row];
+  int live = p.active[row] && pos >= 0 && pos <= 2147483639 ? min(p.slots, int(pos / 8) + 1) : 0;
+  int ntiles = (live + 1) / 2;
+  constexpr int Stripe = 4;
+  int begin = p.slots - live + 2 * (split * ntiles / p.splits);
+  int stop = p.slots - live + min(live, 2 * ((split + 1) * ntiles / p.splits));
+  if constexpr (Striped) {
+    int period = p.splits * Stripe;
+    int tail = min(Stripe, max(0, ntiles % period - split * Stripe));
+    begin = 0;
+    stop = 2 * (ntiles / period * Stripe + tail);
+  }
+  int shift = __ffs(p.page / 8) - 1, mask = p.page / 8 - 1;
+  int64_t goff = (row % p.groups) * p.kg;
+
+  const int head = lane / 4, col = 2 * (lane % 4);
+  Operand q[12];
+  Acc acc[12]{};
+  float maximum[2] = {-INFINITY, -INFINITY}, denom[2] = {0, 0};
+#pragma unroll
+  for (int k = 0; k < 12; ++k) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      int h = head + 8 * (i / 2);
+      q[k].x[i] = 0;
+      if (h < p.heads) {
+        const Bf* src = p.q + int64_t(row) * p.qs + h * p.qh + 16 * k + col + 8 * (i % 2);
+        q[k].x[i] = Groups > 1 ? load_aligned_pair(src) : load_pair(src);
+      }
+    }
+  }
+
+  auto pass = [&](auto bounded) {
+    bool bad = false;
+    maximum[0] = maximum[1] = decltype(bounded)::value ? 48.f : -INFINITY;
+    denom[0] = denom[1] = 0.f;
+#pragma unroll
+    for (int k = 0; k < 12; ++k) acc[k] = Acc{};
+    uint64_t lane_offset = 0;
+    unsigned lane_count = 0;
+    int lens[2][2];
+    int64_t off[2][2];
+    auto resolve = [&](int base, int st) {
+      int slot = base - begin;
+      if ((slot & 31) == 0) {
+        int index = base + lane;
+        if constexpr (Striped) {
+          int pair = index / 2;
+          index = p.slots - live + 2 * ((pair / Stripe * p.splits + split) * Stripe + pair % Stripe) +
+                  (index & 1);
+        }
+        bool selected = base + lane < stop;
+        if constexpr (Striped) selected &= index < p.slots;
+        uint64_t e;
+        if constexpr (Direct) {
+          // Only live lanes feed the warp sort. Padding sorts after every valid entry.
+          unsigned value = selected ? decode_entry(p, row, index, pos, shift, mask) : ~0u;
+          value = sort_warp_entry(value, lane);
+          e = selected ? value : 0;
+        } else {
+          e = selected ? p.meta[int64_t(row) * p.slots + index] : 0;
+        }
+        int64_t tag = e >> 4;
+        lane_count = e & 15;
+        lane_offset = (tag >> shift) * p.kp + (tag & mask) * 8 * p.kt + goff;
+      }
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        int source = (slot & 31) + r;
+        unsigned lo = __builtin_ppu_to_uniform_b32(__shfl_sync(~0u, unsigned(lane_offset), source));
+        unsigned hi = __builtin_ppu_to_uniform_b32(__shfl_sync(~0u, unsigned(lane_offset >> 32), source));
+        lens[st][r] = __builtin_ppu_to_uniform_b32(__shfl_sync(~0u, lane_count, source));
+        off[st][r] = (uint64_t(hi) << 32) | lo;
+      }
+    };
+    auto copy = [&](bool val, int st) {
+      bool pair = lens[st][1] == 0 || (lens[st][0] == 8 && off[st][1] == off[st][0] + 8 * p.kt);
+      if (pair) {
+#pragma unroll
+        for (int d = 0; d < 3; ++d)
+          copy8(buf[warp][val ? 2 : st] + d * 1024, p.kv + off[st][0] + int(val) * 192 + d * 64, int(p.kt),
+                lens[st][0] + lens[st][1], 64, 16);
+      } else {
+#pragma unroll
+        for (int r = 0; r < 2; ++r)
+          copy_region<192, Striped, Wide>(buf[warp][val ? 2 : st], p.kv + off[st][r] + int(val) * 192, p.kt, r,
+                                    lane, lens[st][r]);
+      }
+      asm volatile("ppu.cp.async.commit_group;" ::: "memory");
+    };
+    if (begin < stop) {
+      resolve(begin, 0);
+      copy(false, 0);
+      copy(true, 0);
+    }
+    for (int base = begin; base < stop; base += 2) {
+      int st = ((base - begin) / 2) & 1;
+      bool next = base + 2 < stop;
+      asm volatile("ppu.cp.async.wait_group 1;" ::: "memory");
+      __syncwarp();
+      Acc score[1]{};
+      {
+        Operand pipe[Lead];
+        auto read = [&](Operand& f, int k) { load_fragment<false>(f, buf[warp][st], k); };
+#pragma unroll
+        for (int k = 0; k < Lead; ++k) read(pipe[k], k);
+#pragma unroll
+        for (int k = 0; k < 12; ++k) {
+          auto f = pipe[k % Lead];
+          if (k + Lead < 12) read(pipe[k % Lead], k + Lead);
+          mma(score[0], q[k], f);
+        }
+      }
+      uint64_t limit[2] = {unsigned(lens[st][0]), unsigned(lens[st][1])};
+      if (next) {
+        resolve(base + 2, st ^ 1);
+        copy(false, st ^ 1);
+      }
+      Operand weights[1];
+      if constexpr (decltype(bounded)::value)
+        bad |= bounded_weights(score, weights, limit, 0, lane, p.scale, denom);
+      else
+        update_softmax(score, weights, acc, limit, 0, lane, p.scale, maximum, denom);
+      if (next) {
+        asm volatile("ppu.cp.async.wait_group 1;" ::: "memory");
+      } else {
+        asm volatile("ppu.cp.async.wait_group 0;" ::: "memory");
+      }
+      __syncwarp();
+      {
+        Operand pipe[Lead];
+        auto read = [&](Operand& f, int k) { load_fragment<true>(f, buf[warp][2], k); };
+#pragma unroll
+        for (int k = 0; k < Lead; ++k) read(pipe[k], k);
+#pragma unroll
+        for (int k = 0; k < 12; ++k) {
+          auto f = pipe[k % Lead];
+          if (k + Lead < 12) read(pipe[k % Lead], k + Lead);
+          mma(acc[k], weights[0], f);
+        }
+      }
+      __syncwarp();
+      if (next) copy(true, st ^ 1);
+    }
+    return bad;
+  };
+  if constexpr (Striped) {
+    bool outside_range = pass(std::true_type{});
+    if (__any_sync(~0u, outside_range)) pass(std::false_type{});
+  } else {
+    pass(std::false_type{});
+  }
+  // The partition count is row-specific. Partial records use a common storage stride.
+  if constexpr (Dynamic) {
+    if (p.splits > 1) p.splits = p.split_capacity;
+  }
+  if (p.active[row] || p.clear || p.splits > 1)
+    write_result<false, true>(p, row, split, lane, acc, maximum, denom);
+}
+template <bool Striped, int Heads = 0, int Splits = 0, bool Wide = Splits == 3, bool Direct = false,
+          int Groups = 1, bool Dynamic = false>
+__global__ void paged_decode(Args p) {
+  constexpr int Warps = Striped ? 1 : 2;
+  __shared__ __align__(128) Bf buf[Warps][3][16 * 192 + 128];
+  run_decode<Striped, Heads, Splits, Wide, Direct, Groups, Dynamic>(p, buf);
+}
+
+// A request outside the shared path keeps the usual per-row lookup and duplicate handling.
+template <bool Direct, int Heads = 0>
+__global__ void decode_remaining(Args p) {
+  constexpr int Warps = Direct ? 1 : 2;
+  int row = blockIdx.x * Warps + threadIdx.x / 32;
+  if (row >= p.rows || p.request_done[row / p.query_length]) return;
+  __shared__ __align__(128) Bf buf[Warps][3][16 * 192 + 128];
+  run_decode<Direct, Heads, 1, Direct, Direct, 1, false>(p, buf);
+}
+
+template <int Base, bool Wide>
+__global__ void prepared_adaptive_decode(Args p) {
+  __shared__ __align__(128) Bf buf[1][3][16 * 192 + 128];
+  if (!p.row_splits[p.rows]) {
+    if (int(blockIdx.x) >= p.rows * Base) return;
+    run_decode<true, 16, Base, Wide, false, 1, false>(p, buf);
+  } else {
+    run_decode<true, 16, 0, Wide, false, 1, true>(p, buf);
+  }
+}
+template <int Heads, int Groups>
+void launch_adaptive_decode(const Args& p, hggcStream_t stream) {
+  int64_t blocks = int64_t(p.rows) * p.split_capacity;
+  if (p.region_ids)
+    paged_decode<true, Heads, 0, true, true, Groups, true><<<blocks, 32, 0, stream>>>(p);
+  else if (Groups > 1 || p.wide_decode || p.splits == 3 || (p.splits == 2 && p.rows >= 64 && p.rows < 192))
+    paged_decode<true, Heads, 0, true, false, Groups, true><<<blocks, 32, 0, stream>>>(p);
+  else
+    paged_decode<true, Heads, 0, false, false, Groups, true><<<blocks, 32, 0, stream>>>(p);
+}
+template <int Groups>
+void launch_grouped_decode(const Args& p, hggcStream_t stream) {
+  int64_t blocks = int64_t(p.rows) * p.splits;
+  if (p.region_ids)
+    paged_decode<true, 16, 0, true, true, Groups><<<blocks, 32, 0, stream>>>(p);
+  else
+    paged_decode<true, 16, 0, true, false, Groups><<<blocks, 32, 0, stream>>>(p);
+}
+template <int Heads>
+void launch_decode_splits(const Args& p, hggcStream_t stream) {
+  int64_t blocks = int64_t(p.rows) * p.splits;
+  switch (p.splits) {
+    case 2:
+      if (p.page == 16 && 64 <= p.rows && p.rows < 192 && p.slots >= 128)
+        paged_decode<true, Heads, 2, true><<<blocks, 32, 0, stream>>>(p);
+      else
+        paged_decode<true, Heads, 2><<<blocks, 32, 0, stream>>>(p);
+      break;
+    case 3: paged_decode<true, Heads, 3><<<blocks, 32, 0, stream>>>(p); break;
+    case 4: paged_decode<true, Heads, 4><<<blocks, 32, 0, stream>>>(p); break;
+  }
+}
+template <int Rows, bool Pre>
+void launch_tile(const Args& p, bool aligned, hggcStream_t stream) {
+  dim3 grid = Rows > 1 ? dim3(p.tile_groups, 16 / Rows) : dim3(p.rows, p.splits);
+  if (aligned)
+    tiled_attention<Rows, Pre, true><<<grid, 32 * Rows, 0, stream>>>(p);
+  else
+    tiled_attention<Rows, Pre, false><<<grid, 32 * Rows, 0, stream>>>(p);
+}
+struct Repack {
+  int *map, *unique, *size, *ids, *counts;
+  uint2* planes;
+  int* common;
+  int capacity, pair_tiles;
+  const int64_t* owners;
+  int span;
+};
+__global__ void selected_rows(Args p, Repack v) {
+  if (!*p.good || (p.row_plan && p.good[1 + 2 * p.tile_groups] != 1)) return;
+  int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  int first = p.tiles[blockIdx.x * p.ts1] + 4 * blockIdx.y;
+  int row = first + warp;
+  if (row >= p.tiles[p.ts0 + blockIdx.x * p.ts1]) return;
+  int end = p.tiles[p.ts0 + blockIdx.x * p.ts1];
+  int parent = first - (blockIdx.y % 2) * 4;
+  if ((v.pair_tiles && parent + 8 <= end && p.counts[parent + 4] < 0) ||
+      !prefer_registers(p, first, end)) {
+    if (lane == 0) v.counts[row] = -1;
+    return;
+  }
+  int written = 0, stop = p.counts[first];
+  for (int off = 0; off < stop; off += 32) {
+    int64_t e = off + lane < stop ? p.meta[int64_t(first) * p.slots + off + lane] : 0;
+    unsigned tag = e >> 16, live = (e >> (4 * warp)) & 15;
+    if (e && warp == 0 && __atomic_load_n(v.map + tag, __ATOMIC_RELAXED) == 0 &&
+        atomicCAS(v.map + tag, 0, -1) == 0) {
+      int loc = atomicAdd(v.size, 1);
+      if (loc < v.capacity) {
+        v.unique[loc] = tag;
+        atomicExch(v.map + tag, loc + 1);
+      }
+    }
+    unsigned bits = __ballot_sync(~0u, live != 0);
+    if (live) v.ids[int64_t(row) * p.slots + written + __popc(bits & ((1u << lane) - 1))] = (tag << 4) | live;
+    written += __popc(bits);
+  }
+  if (lane == 0) v.counts[row] = written;
+}
+__global__ void logical_rows(Args p, Repack v) {
+  constexpr int Words = 32;
+  int lane = threadIdx.x % 32, warp = threadIdx.x / 32, row = blockIdx.x * 4 + warp;
+
+  if (!threadIdx.x && !blockIdx.x) *v.size = v.capacity;
+  if (row >= p.rows || !*p.good) return;
+  int64_t pos = p.pos[row], owner = v.owners[row];
+  if (pos < 0 || pos > 2147483639 || owner < 0 || owner >= v.capacity / v.span) {
+    if (!lane) v.counts[row] = 0;
+    return;
+  }
+  __shared__ unsigned mask[4][Words];
+  for (int j = lane; j < Words; j += 32) mask[warp][j] = 0;
+  __syncwarp();
+  int live = min(int64_t(p.slots), pos / 8 + 1), shift = __ffs(p.page / 8) - 1;
+  for (int j = p.slots - live + lane; j < p.slots; j += 32) {
+    int64_t id = p.region_ids[int64_t(row) * p.ids_stride + j];
+    if (uint64_t(id) < unsigned(v.span) && id <= pos / 8)
+      atomicOr(&mask[warp][unsigned(id) >> 5], 1u << (id & 31));
+  }
+  __syncwarp();
+  int total = 0;
+  for (int j = 0; j < min(v.span, int(pos / 8) + 1); j += 32) {
+    int id = j + lane;
+    bool keep = id < v.span && (mask[warp][j >> 5] & (1u << lane));
+    int page = keep ? p.block_table[owner * p.table_stride + (id >> shift)] : -1;
+    unsigned m = __ballot_sync(~0u, unsigned(page) < unsigned(p.pages));
+    if (m & (1u << lane)) {
+      int out = total + __popc(m & ((1u << lane) - 1));
+      unsigned slot = unsigned(owner) * v.span + id;
+      unsigned n = min(int64_t(8), pos - 8 * int64_t(id) + 1);
+      v.ids[int64_t(row) * p.slots + out] = (slot * 384u << 4) | n;
+    }
+    total += __popc(m);
+  }
+  if (!lane) v.counts[row] = total;
+}
+
+template <bool Contiguous, bool Logical = false>
+__global__ void pack_regions(Args p, Repack v) {
+  if (!Logical && *v.size > v.capacity) return;
+  constexpr int Warps = Contiguous ? 4 : 8;
+  constexpr int TileStride = 392;
+  __shared__ __align__(128) Bf tile[Contiguous ? Warps * 8 * TileStride : 1];
+  int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  for (int ix = blockIdx.x * Warps + warp; ix < (Logical ? v.capacity : min(*v.size, v.capacity));
+       ix += gridDim.x * Warps) {
+    int per = p.page / 8, tag;
+    if constexpr (Logical) {
+      int req = ix / v.span, id = ix % v.span, page = p.block_table[int64_t(req) * p.table_stride + id / per];
+      if (unsigned(page) >= unsigned(p.pages)) continue;
+      tag = page * per + (id % per);
+    } else
+      tag = v.unique[ix];
+    auto* x = p.kv + int64_t(tag / per) * p.kp + int64_t(tag % per) * 8 * p.kt;
+    int64_t stride = p.kt;
+    if constexpr (Contiguous) {
+      // Read the 8 x 384 KV tile in contiguous 16-byte segments before transposing V.
+      Bf* local = tile + warp * 8 * TileStride;
+      auto* source = reinterpret_cast<const uint4*>(x);
+#pragma unroll
+      for (int band = 0; band < 12; ++band) {
+        int vec = 32 * band + lane;
+        *reinterpret_cast<uint4*>(local + (vec / 48) * TileStride + (vec % 48) * 8) = source[vec];
+      }
+      __syncwarp();
+      x = local;
+      stride = TileStride;
+    }
+    int token = 2 * ((lane / 4) % 4) + lane / 16, col = 2 * (lane % 4);
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+      auto* y = x + 16 * k;
+      unsigned a = load_aligned_pair(y + int64_t(token) * stride + col),
+               b = load_aligned_pair(y + int64_t(token) * stride + col + 8);
+      uint2* d = v.planes + int64_t(ix) * 768 + (k / 2) * 64 + lane * 2 + (k & 1);
+      *d = make_uint2(a, b);
+      auto* va = y + 192 + lane / 4 + col * stride;
+      d[384] = make_uint2(pack(va[0], va[stride]), pack(va[8], va[stride + 8]));
+    }
+    if constexpr (Contiguous) __syncwarp();
+  }
+}
+__device__ __forceinline__ unsigned resolve_slot(const Repack& v, unsigned entry) {
+  unsigned slot = v.map[entry >> 4] - 1;
+  return ((384u * slot) << 4) | (entry & 15);
+}
+
+__global__ void resolve_paired_slots(Args p, Repack v) {
+  if (!*p.good || *v.size > v.capacity) return;
+  constexpr int MaxSlots = 513, Chunks = (MaxSlots + 31) / 32, BitmapWords = 32768 / 32;
+  int first = 2 * blockIdx.x, side = threadIdx.x / 32, lane = threadIdx.x % 32, row = first + side;
+  int n0 = first < p.rows ? v.counts[first] : -1;
+  int n1 = first + 1 < p.rows ? v.counts[first + 1] : -1;
+  int n = side ? n1 : n0;
+  int* ids = row < p.rows ? v.ids + int64_t(row) * p.slots : nullptr;
+
+  // A count below -1 identifies a verified dense prefix. Resolve it directly from its owner's pages.
+  if (p.block_table && use_register_rows(p) && __syncthreads_or(n < -1)) {
+    int len0 = n0 < -1 ? int(p.pos[first]) / 8 + 1 : n0;
+    int len1 = n1 < -1 ? int(p.pos[first + 1]) / 8 + 1 : n1;
+    if (n < -1) {
+      const int owner = -2 - n, per_page = p.page / 8, position = int(p.pos[row]);
+      const int length = position / 8 + 1, shift = __ffs(per_page) - 1;
+      for (int id = lane; id < length; id += 32) {
+        unsigned page = p.block_table[int64_t(owner) * p.table_stride + (id >> shift)];
+        unsigned tag = page * per_page + (id & (per_page - 1));
+        unsigned visible = id + 1 == length ? unsigned(position % 8 + 1) : 8u;
+        ids[id] = resolve_slot(v, (tag << 4) | visible);
+      }
+      if (!lane) v.counts[row] = length;
+    } else if (n > 0) {
+      for (int i = lane; i < n; i += 32) ids[i] = resolve_slot(v, ids[i]);
+    }
+    if (!threadIdx.x) {
+      // Both dense rows of the same owner share identical physical slots for 0 .. min(len0, len1) - 2!
+      int c = (n0 < -1 && n1 < -1 && n0 == n1) ? max(0, min(len0, len1) - 1) : 0;
+      v.common[blockIdx.x] = c;
+    }
+    return;
+  }
+
+  int shortest = min(n0, n1);
+  if (shortest < 16 || !use_register_rows(p)) {
+    if (n > 0) {
+      for (int i = lane; i < n; i += 32) ids[i] = resolve_slot(v, ids[i]);
+    }
+    if (!threadIdx.x) v.common[blockIdx.x] = 0;
+    return;
+  }
+
+  // Build exact set of distinct complete (visible==8) physical slots shared by both rows.
+  // Any physical slot appearing more than once in either row is marked in `dup` and kept per-row.
+  __shared__ unsigned selected[2][BitmapWords];
+  __shared__ unsigned dup[BitmapWords];
+  int words = (*v.size + 31) / 32;
+  for (int i = lane; i < words; i += 32) selected[side][i] = 0;
+  for (int i = threadIdx.x; i < words; i += 64) dup[i] = 0;
+  __syncthreads();
+
+  unsigned entries[Chunks], matches[Chunks];
+#pragma unroll
+  for (int j = 0; j < Chunks; ++j) {
+    int i = j * 32 + lane;
+    unsigned entry = i < n ? resolve_slot(v, ids[i]) : 0;
+    entries[j] = entry;
+    if (i < n && (entry & 15) == 8) {
+      unsigned slot = (entry >> 4) / 384;
+      unsigned bit = 1u << (slot & 31);
+      if (atomicOr(&selected[side][slot >> 5], bit) & bit) atomicOr(&dup[slot >> 5], bit);
+    }
+  }
+  __syncthreads();
+
+  int common = 0;
+#pragma unroll
+  for (int j = 0; j < Chunks; ++j) {
+    unsigned entry = entries[j], slot = (entry >> 4) / 384;
+    unsigned bit = 1u << (slot & 31);
+    bool both = (j * 32 + lane < n) && (entry & 15) == 8 &&
+                (selected[side ^ 1][slot >> 5] & bit) && !(dup[slot >> 5] & bit);
+    matches[j] = __ballot_sync(~0u, both);
+    common += __popc(matches[j]);
+  }
+  if (common < 16) {
+#pragma unroll
+    for (int j = 0; j < Chunks; ++j) {
+      int i = 32 * j + lane;
+      if (i < n) ids[i] = entries[j];
+    }
+    if (!threadIdx.x) v.common[blockIdx.x] = 0;
+    return;
+  }
+  if (!threadIdx.x) v.common[blockIdx.x] = common;
+  // Side 0 writes the canonical common list to ids_A[0..common-1] and its unique tail to ids_A[common..n0-1].
+  // Side 1 only needs its unique tail written to ids_B[common..n1-1] (Phase 1 reads ids_A[0..common-1] for both!).
+  int prior = 0;
+#pragma unroll
+  for (int j = 0; j < Chunks; ++j) {
+    int i = 32 * j + lane, rank = prior + __popc(matches[j] & ((1u << lane) - 1));
+    bool m = (matches[j] & (1u << lane)) != 0;
+    if (i < n) {
+      if (m) {
+        ids[rank] = entries[j];
+      } else {
+        ids[common + i - rank] = entries[j];
+      }
+    }
+    prior += __popc(matches[j]);
+  }
+}
+
+__global__ void resolve_register_slots(Args p, Repack v) {
+  if (!*p.good || *v.size > v.capacity) return;
+  int row = blockIdx.x * 8 + threadIdx.x / 32;
+  if (row >= p.rows) return;
+  for (int i = threadIdx.x % 32; i < v.counts[row]; i += 32) {
+    int* entry = v.ids + int64_t(row) * p.slots + i;
+    *entry = resolve_slot(v, *entry);
+  }
+}
+enum class QueryLayout { General, DenseHeads, DenseRows };
+
+template <QueryLayout Layout>
+__global__ void tiled_attention_register(Args p, Repack v) {
+  constexpr int F = 1, W = 4, Look = 3;
+  p.heads = 16;
+  p.groups = p.splits = 1;
+  p.gate = nullptr;
+  if constexpr (Layout != QueryLayout::General) p.qh = p.oh = 192;
+  if constexpr (Layout == QueryLayout::DenseRows) p.qs = p.os = 16 * 192;
+  if (!*p.good || *v.size > v.capacity) return;
+  int lane = threadIdx.x % 32, warp = __builtin_ppu_to_uniform_b32(threadIdx.x / 32);
+  // Interleave four blocks per tensor CU so nearby query rows can reuse packed KV.
+  constexpr int TensorCUs = 20, BlocksPerCU = 4, Batch = TensorCUs * BlocksPerCU;
+  int block = blockIdx.x, first = block / Batch * Batch, offset = block % Batch;
+  if (first + Batch <= (p.rows + W - 1) / W)
+    block = first + offset % TensorCUs * BlocksPerCU + offset / TensorCUs;
+  int row = block * W + warp;
+  if (row >= p.rows) return;
+  int stop = v.counts[row];
+  if (stop < 0) return;
+  int head = lane / 4, col = 2 * (lane % 4);
+  Operand q[12];
+  Acc acc[12]{};
+  float maximum[2] = {-INFINITY, -INFINITY}, denom[2]{};
+#pragma unroll
+  for (int k = 0; k < 12; ++k) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      int h = head + 8 * (i / 2);
+      const Bf* src = p.q + int64_t(row) * p.qs + h * p.qh + 16 * k + col + 8 * (i % 2);
+      q[k].x[i] = h < p.heads ? (Layout == QueryLayout::General ? load_pair(src) : load_aligned_pair(src)) : 0;
+    }
+  }
+  auto pass = [&](auto fixed) {
+    maximum[0] = maximum[1] = decltype(fixed)::value ? kPrefillPivot : -INFINITY;
+    denom[0] = denom[1] = 0;
+#pragma unroll
+    for (int k = 0; k < 12; ++k) acc[k] = Acc{};
+    unsigned slot = 0, visible = 0;
+    auto step = [&](int base, auto full) {
+      constexpr bool Full = decltype(full)::value;
+
+      if ((base & 31) == 0) {
+        uint32_t e = base + lane < stop ? v.ids[int64_t(row) * p.slots + base + lane] : 0;
+        visible = e & 15;
+        slot = e >> 4;
+      }
+      const uint2* ptr[2 * F];
+      uint64_t limits[2 * F];
+      unsigned vm[2 * F];
+#pragma unroll
+      for (int r = 0; r < 2 * F; ++r) {
+        unsigned offset = __builtin_ppu_to_uniform_b32(__shfl_sync(~0u, slot, (base & 31) + r));
+        unsigned n = Full ? 8 : __shfl_sync(~0u, visible, (base & 31) + r);
+        limits[r] = n;
+        ptr[r] = v.planes + int64_t(offset) * 2 + lane * 2;
+        vm[r] = (col < n ? 0xffff : 0) | (col + 1 < n ? 0xffff0000u : 0);
+      }
+
+      Acc scores[1]{}, odd{};
+      auto read4 = [&](const uint2* ptr, int b) {
+        const uint4* x = reinterpret_cast<const uint4*>(ptr) + b * 32;
+        return *x;
+      };
+      auto k2 = [&](Operand& a, Operand& b, int j) {
+        uint4 x = read4(ptr[0], j), y = read4(ptr[1], j);
+        a = {{x.x, x.y, y.x, y.y}};
+        b = {{x.z, x.w, y.z, y.w}};
+      };
+      Operand pipe[2 * Look];
+#pragma unroll
+      for (int j = 0; j < Look; ++j) k2(pipe[2 * j], pipe[2 * j + 1], j);
+#pragma unroll
+      for (int j = 0; j < 6; ++j) {
+        auto a = pipe[2 * (j % Look)], b = pipe[2 * (j % Look) + 1];
+        if (j + Look < 6) k2(pipe[2 * (j % Look)], pipe[2 * (j % Look) + 1], j + Look);
+        register_mma(scores[0], q[2 * j], a);
+        register_mma(odd, q[2 * j + 1], b);
+      }
+#pragma unroll
+      for (int i = 0; i < 8; ++i) scores[0].x[i] += odd.x[i];
+      Operand weights[1];
+      if constexpr (decltype(fixed)::value)
+        fixed_pivot_weights<Full>(scores[0], weights[0], limits, lane, p.scale, denom);
+      else
+        update_softmax<1, true, true, false, Full, true>(scores, weights, acc, limits, 0, lane, p.scale, maximum,
+                                                   denom);
+      {
+        auto v2 = [&](Operand& a, Operand& b, int j) {
+          uint4 x = read4(ptr[0] + 384, j), y = read4(ptr[1] + 384, j);
+          if constexpr (!Full) {
+            x.x &= vm[0];
+            x.y &= vm[0];
+            x.z &= vm[0];
+            x.w &= vm[0];
+            y.x &= vm[1];
+            y.y &= vm[1];
+            y.z &= vm[1];
+            y.w &= vm[1];
+          }
+          a = {{x.x, y.x, x.y, y.y}};
+          b = {{x.z, y.z, x.w, y.w}};
+        };
+#pragma unroll
+        for (int j = 0; j < Look; ++j) v2(pipe[2 * j], pipe[2 * j + 1], j);
+#pragma unroll
+        for (int j = 0; j < 6; ++j) {
+          auto a = pipe[2 * (j % Look)], b = pipe[2 * (j % Look) + 1];
+          if (j + Look < 6) v2(pipe[2 * (j % Look)], pipe[2 * (j % Look) + 1], j + Look);
+          register_mma(acc[2 * j], weights[0], a);
+          register_mma(acc[2 * j + 1], weights[0], b);
+        }
+      }
+    };
+    int base = 0;
+    if constexpr (decltype(fixed)::value) {
+      // Interleave two independent QK products. The last pair retains its causal mask.
+      for (; base + 4 < stop; base += 4) {
+        if (!(base & 31)) {
+          unsigned entry = base + lane < stop ? v.ids[int64_t(row) * p.slots + base + lane] : 0;
+          slot = entry >> 4;
+          visible = entry & 15;
+        }
+        const uint4* planes[2][2];
+        Acc score[2]{};
+        Operand weights[2];
+        const uint64_t full[2] = {8, 8};
+#pragma unroll
+        for (int pair = 0; pair < 2; ++pair) {
+#pragma unroll
+          for (int r = 0; r < 2; ++r) {
+            unsigned offset = __builtin_ppu_to_uniform_b32(__shfl_sync(~0u, slot, (base & 31) + 2 * pair + r));
+            planes[pair][r] = reinterpret_cast<const uint4*>(v.planes + int64_t(offset) * 2) + lane;
+          }
+        }
+#pragma unroll
+        for (int j = 0; j < 6; ++j) {
+#pragma unroll
+          for (int pair = 0; pair < 2; ++pair) {
+            uint4 a = planes[pair][0][32 * j], b = planes[pair][1][32 * j];
+            register_mma(score[pair], q[2 * j], Operand{{a.x, a.y, b.x, b.y}});
+            register_mma(score[pair], q[2 * j + 1], Operand{{a.z, a.w, b.z, b.w}});
+          }
+        }
+#pragma unroll
+        for (int pair = 0; pair < 2; ++pair)
+          fixed_pivot_weights<true>(score[pair], weights[pair], full, lane, p.scale, denom);
+#pragma unroll
+        for (int group = 0; group < 6; group += 2) {
+#pragma unroll
+          for (int pair = 0; pair < 2; ++pair) {
+#pragma unroll
+            for (int inner = 0; inner < 2; ++inner) {
+              const int j = group + inner;
+              uint4 a = planes[pair][0][192 + 32 * j], b = planes[pair][1][192 + 32 * j];
+              register_mma(acc[2 * j], weights[pair], Operand{{a.x, b.x, a.y, b.y}});
+              register_mma(acc[2 * j + 1], weights[pair], Operand{{a.z, b.z, a.w, b.w}});
+            }
+          }
+        }
+      }
+    }
+    for (; base + 2 < stop; base += 2) step(base, std::true_type{});
+    if (base < stop) step(base, std::false_type{});
+  };
+  pass(std::true_type{});
+  if (__any_sync(~0u, needs_online_softmax(acc, denom, 8 * stop))) pass(std::false_type{});
+  write_result(p, row, 0, lane, acc, maximum, denom);
+}
+
+
+template <int S, int N, int W, bool Dynamic = false>
+__device__ __forceinline__ void run_merge(Args p) {
+  int row = blockIdx.x, half = blockIdx.y;
+  int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, group = lane >> 2;
+  // Each warp reads contiguous float4 accumulators for eight heads.
+  int k0 = (blockIdx.z * W + warp) * N;
+  if (k0 >= 12) return;
+  int h = half * 8 + group;
+  if (!p.active[row] && !p.clear) return;
+  int parts = Dynamic ? p.row_splits[row] : S;
+  if constexpr (Dynamic)
+    if (parts == 1) return;
+  int slot = lane & 3;
+  constexpr int Bands = (S + 3) / 4;
+  float2 stats[Bands];
+  float factor[Bands];
+  float m = -INFINITY, den = 0;
+#pragma unroll
+  for (int b = 0; b < Bands; ++b) {
+    int i = b * 4 + slot;
+    stats[b] = make_float2(-INFINITY, 0);
+    if (i < parts) {
+      auto ix = (int64_t(row) * S + i) * p.heads + h;
+      stats[b] = reinterpret_cast<const float2*>(p.stats)[ix];
+      if (stats[b].y > 0) m = fmaxf(m, stats[b].x);
+    }
+  }
+  m = fmaxf(m, __shfl_xor_sync(~0u, m, 1));
+  m = fmaxf(m, __shfl_xor_sync(~0u, m, 2));
+#pragma unroll
+  for (int b = 0; b < Bands; ++b) {
+    auto st = stats[b];
+    factor[b] = st.y > 0 ? (m == st.x ? 1.f : __exp2f(st.x - m)) : 0.f;
+    den += factor[b] * st.y;
+  }
+  den += __shfl_xor_sync(~0u, den, 1);
+  den += __shfl_xor_sync(~0u, den, 2);
+  float inv = den > 0 ? 1.f / den : 0.f;
+  float gate = 1.f;
+  if (p.gate) {
+    float x = __bfloat162float(p.gate[(row / p.groups) * p.gs + ((row % p.groups) * p.heads + h) * p.gh]);
+    gate = __bfloat162float(__float2bfloat16_rn(1.f / (1.f + __expf(-x))));
+  }
+  float4 ans[N]{};
+#pragma unroll
+  for (int sp = 0; sp < S; ++sp) {
+    if constexpr (Dynamic)
+      if (sp >= parts) break;
+    float w = __shfl_sync(~0u, factor[sp / 4], (lane & ~3) + sp % 4);
+#pragma unroll
+    for (int j = 0; j < N; ++j) {
+      int k = k0 + j;
+      int64_t off = (int64_t(row) * S + sp) * p.heads * 48 + ((k * (p.heads / 8) + half) * 32 + lane);
+      float4 v = reinterpret_cast<const float4*>(p.partial)[off];
+      ans[j].x = fmaf(w, v.x, ans[j].x);
+      ans[j].y = fmaf(w, v.y, ans[j].y);
+      ans[j].z = fmaf(w, v.z, ans[j].z);
+      ans[j].w = fmaf(w, v.w, ans[j].w);
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < N; ++j) {
+    float v[4] = {ans[j].x, ans[j].y, ans[j].z, ans[j].w};
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      Bf value = __float2bfloat16_rn(v[l] * inv);
+      p.out[int64_t(row) * p.os + h * p.oh + 16 * (k0 + j) + slot + 4 * l] =
+          p.gate ? __float2bfloat16_rn(__bfloat162float(value) * gate) : value;
+    }
+  }
+}
+template <int S, int N, int W, bool Dynamic = false>
+__global__ void merge_fragments(Args p) {
+  if constexpr (Dynamic) {
+    if (p.heads == 16 && p.groups == 1 && !p.region_ids && !p.row_splits[p.rows]) {
+      if (p.splits == 2)
+        run_merge<2, N, W>(p);
+      else if (p.splits == 3)
+        run_merge<3, N, W>(p);
+      else
+        run_merge<4, N, W>(p);
+      return;
+    }
+  }
+  run_merge<S, N, W, Dynamic>(p);
+}
+__global__ void short_prefill_attention(Args p, const int64_t* owners, int owner_count) {
+  constexpr int Warps = 4;
+  int row = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x & 31;
+  __shared__ unsigned picked[32], count;
+  __shared__ __align__(128) Bf buf[Warps][16 * 384 + 64];
+  bool ok = valid_warp_partition(p, owners, lane);
+  if (!row && !warp && !lane) *p.good = ok;
+  if (!ok) return;
+  if (!warp) {
+    unsigned e = warp_prefill_entry(p, row, lane, owners[row], owner_count);
+    unsigned mask = __ballot_sync(~0u, e != 0);
+    if (e) picked[__popc(mask & ((1u << lane) - 1))] = e;
+    if (!lane) count = __popc(mask);
+  }
+  __syncthreads();
+  Operand q[12];
+  Acc acc[12]{};
+  int head = lane / 4, col = 2 * (lane & 3);
+#pragma unroll
+  for (int k = 0; k < 12; ++k) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      int h = head + 8 * (i / 2);
+      q[k].x[i] =
+          h < p.heads ? load_pair(p.q + int64_t(row) * p.qs + h * p.qh + k * 16 + col + 8 * (i % 2)) : 0;
+    }
+  }
+  float maximum[2], denom[2];
+  int shift = __ffs(p.page / 8) - 1, mask = p.page / 8 - 1;
+  auto pass = [&](auto fixed) {
+    bool bad = false;
+    denom[0] = denom[1] = 0;
+    maximum[0] = maximum[1] = decltype(fixed)::value ? 48.f : -INFINITY;
+#pragma unroll
+    for (int k = 0; k < 12; ++k) acc[k] = Acc{};
+    for (int at = warp * 2; at < count; at += 2 * Warps) {
+      uint64_t lim[2];
+      int64_t off[2];
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        unsigned e = at + j < count ? picked[at + j] : 0, tag = e >> 4;
+        lim[j] = e & 15;
+        off[j] = int64_t(tag >> shift) * p.kp + int64_t(tag & mask) * 8 * p.kt;
+      }
+      if (lim[1] == 0 || (lim[0] == 8 && off[0] + 8 * p.kt == off[1])) {
+#pragma unroll
+        for (int d = 0; d < 6; ++d)
+          copy8(buf[warp] + d * 1024, p.kv + off[0] + d * 64, int(p.kt), lim[0] + lim[1], 64, 16);
+      } else {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) copy_region<384>(buf[warp], p.kv + off[j], p.kt, j, lane, lim[j]);
+      }
+      asm volatile("ppu.cp.async.commit_group; ppu.cp.async.wait_group 0;" ::: "memory");
+      __syncwarp();
+      Acc sc[1]{};
+      Operand w[1];
+#pragma unroll
+      for (int k = 0; k < 12; ++k) {
+        Operand a;
+        load_fragment<false>(a, buf[warp], k);
+        register_mma(sc[0], q[k], a);
+      }
+      if constexpr (decltype(fixed)::value)
+        bad |= bounded_weights(sc, w, lim, 0, lane, p.scale, denom);
+      else
+        update_softmax(sc, w, acc, lim, 0, lane, p.scale, maximum, denom);
+#pragma unroll
+      for (int k = 0; k < 12; ++k) {
+        Operand b;
+        load_fragment<true>(b, buf[warp], 12 + k);
+        register_mma(acc[k], w[0], b);
+      }
+      __syncwarp();
+    }
+    return bad;
+  };
+  bool retry = pass(std::true_type{});
+  if (__any_sync(~0u, retry)) pass(std::false_type{});
+  // After all KV copies finish, the four warps reuse their staging tiles for the softmax merge.
+  auto* scratch = reinterpret_cast<float*>(buf[warp]);
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    float d = denom[h];
+    d += __shfl_xor_sync(~0u, d, 1);
+    d += __shfl_xor_sync(~0u, d, 2);
+    if (!(lane & 3)) reinterpret_cast<float2*>(scratch + 3072)[h * 8 + head] = make_float2(maximum[h], d);
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+      auto z = acc[k].x + 4 * h;
+      reinterpret_cast<float4*>(scratch)[(k * 2 + h) * 32 + lane] = make_float4(z[0], z[1], z[2], z[3]);
+    }
+  }
+  __syncthreads();
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    int gh = 8 * h + head;
+    if (gh >= p.heads) break;
+    float m = -INFINITY, w[Warps], den = 0;
+    float2 sts[Warps];
+#pragma unroll
+    for (int n = 0; n < Warps; ++n) {
+      sts[n] = reinterpret_cast<float2*>(reinterpret_cast<float*>(buf[n]) + 3072)[gh];
+      if (sts[n].y > 0) m = fmaxf(m, sts[n].x);
+    }
+#pragma unroll
+    for (int n = 0; n < Warps; ++n) {
+      w[n] = sts[n].y > 0 ? (m == sts[n].x ? 1.f : __exp2f(sts[n].x - m)) : 0.f;
+      den += w[n] * sts[n].y;
+    }
+    float inv = den > 0 ? 1.f / den : 0.f;
+#pragma unroll
+    for (int k = warp; k < 12; k += Warps) {
+      float4 val{};
+#pragma unroll
+      for (int n = 0; n < Warps; ++n) {
+        float4 z = reinterpret_cast<float4*>(buf[n])[(k * 2 + h) * 32 + lane];
+        val.x = fmaf(z.x, w[n], val.x);
+        val.y = fmaf(z.y, w[n], val.y);
+        val.z = fmaf(z.z, w[n], val.z);
+        val.w = fmaf(z.w, w[n], val.w);
+      }
+      auto dst = p.out + int64_t(row) * p.os + gh * p.oh + k * 16 + (lane & 3);
+      dst[0] = __float2bfloat16_rn(val.x * inv);
+      dst[4] = __float2bfloat16_rn(val.y * inv);
+      dst[8] = __float2bfloat16_rn(val.z * inv);
+      dst[12] = __float2bfloat16_rn(val.w * inv);
+    }
+  }
+}
+
+
+__global__ void normalized_merge_kernel(Args p, bool prefill) {
+  if (prefill && !*p.good) return;
+  const int row = blockIdx.x, head = blockIdx.y;
+  if (!prefill && !p.active[row] && !p.clear) return;
+  const int tid = threadIdx.x;  // 0..191
+  const int S = p.splits;
+  __shared__ float w_sh[128], inv_sh, gate_sh;
+  __shared__ float warp_red[6];
+
+  const int warp = tid >> 5, lane = tid & 31;
+  float lse = -INFINITY;
+  if (tid < S) {
+    int64_t idx = (int64_t(row) * S + tid) * p.heads + head;
+    lse = p.stats[idx];
+  }
+  float mx = lse;
+#pragma unroll
+  for (int d = 16; d; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, d));
+  if (lane == 0) warp_red[warp] = mx;
+  __syncthreads();
+  float pivot = warp_red[0];
+#pragma unroll
+  for (int w = 1; w < 6; ++w) pivot = fmaxf(pivot, warp_red[w]);
+  __syncthreads();
+  float w = (tid < S) ? __exp2f(lse - (pivot == -INFINITY ? 0.f : pivot)) : 0.f;
+  if (tid < S) w_sh[tid] = w;
+  float sum = w;
+#pragma unroll
+  for (int d = 16; d; d >>= 1) sum += __shfl_xor_sync(~0u, sum, d);
+  if (lane == 0) warp_red[warp] = sum;
+  __syncthreads();
+  if (tid == 0) {
+    float norm = 0.f;
+#pragma unroll
+    for (int i = 0; i < 6; ++i) norm += warp_red[i];
+    inv_sh = norm > 0.f ? 1.f / norm : 1.f;
+    float g = 1.f;
+    if (p.gate) {
+      float v = __bfloat162float(
+          p.gate[(row / p.groups) * p.gs + ((row % p.groups) * p.heads + head) * p.gh]);
+      g = __bfloat162float(__float2bfloat16_rn(1.f / (1.f + __expf(-v))));
+    }
+    gate_sh = g;
+  }
+  __syncthreads();
+
+  float acc = 0.f;
+  const int64_t base = (int64_t(row) * S * p.heads + head) * 192 + tid;
+  const int64_t step = int64_t(p.heads) * 192;
+  for (int s = 0; s < S; ++s) {
+    acc = fmaf(p.partial[base + int64_t(s) * step], w_sh[s], acc);
+  }
+  Bf ans = __float2bfloat16_rn(acc * inv_sh);
+  if (p.gate) ans = __float2bfloat16_rn(__bfloat162float(ans) * gate_sh);
+  p.out[int64_t(row) * p.os + head * p.oh + tid] = ans;
+}
+
+template <int N, int W>
+__global__ void merge_fragments_var(Args p) {
+  constexpr int MaxS = 16;
+  int row = blockIdx.x, half = blockIdx.y;
+  int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, group = lane >> 2;
+  int k0 = (blockIdx.z * W + warp) * N;
+  if (k0 >= 12) return;
+  int h = half * 8 + group;
+  if (!p.active[row] && !p.clear) return;
+  int parts = p.splits;
+  int slot = lane & 3;
+  constexpr int Bands = MaxS / 4;
+  float2 stats[Bands];
+  float factor[Bands];
+  float m = -INFINITY, den = 0;
+#pragma unroll
+  for (int b = 0; b < Bands; ++b) {
+    int i = b * 4 + slot;
+    stats[b] = make_float2(-INFINITY, 0);
+    if (i < parts) {
+      auto ix = (int64_t(row) * parts + i) * p.heads + h;
+      stats[b] = reinterpret_cast<const float2*>(p.stats)[ix];
+      if (stats[b].y > 0) m = fmaxf(m, stats[b].x);
+    }
+  }
+  m = fmaxf(m, __shfl_xor_sync(~0u, m, 1));
+  m = fmaxf(m, __shfl_xor_sync(~0u, m, 2));
+#pragma unroll
+  for (int b = 0; b < Bands; ++b) {
+    auto st = stats[b];
+    factor[b] = st.y > 0 ? (m == st.x ? 1.f : __exp2f(st.x - m)) : 0.f;
+    den += factor[b] * st.y;
+  }
+  den += __shfl_xor_sync(~0u, den, 1);
+  den += __shfl_xor_sync(~0u, den, 2);
+  float inv = den > 0 ? 1.f / den : 0.f;
+  float gate = 1.f;
+  if (p.gate) {
+    float x = __bfloat162float(p.gate[(row / p.groups) * p.gs + ((row % p.groups) * p.heads + h) * p.gh]);
+    gate = __bfloat162float(__float2bfloat16_rn(1.f / (1.f + __expf(-x))));
+  }
+  float4 ans[N]{};
+  for (int sp = 0; sp < parts; ++sp) {
+    float w = __shfl_sync(~0u, factor[sp / 4], (lane & ~3) + sp % 4);
+#pragma unroll
+    for (int j = 0; j < N; ++j) {
+      int k = k0 + j;
+      int64_t off = (int64_t(row) * parts + sp) * p.heads * 48 + ((k * (p.heads / 8) + half) * 32 + lane);
+      float4 v = reinterpret_cast<const float4*>(p.partial)[off];
+      ans[j].x = fmaf(w, v.x, ans[j].x);
+      ans[j].y = fmaf(w, v.y, ans[j].y);
+      ans[j].z = fmaf(w, v.z, ans[j].z);
+      ans[j].w = fmaf(w, v.w, ans[j].w);
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < N; ++j) {
+    float v[4] = {ans[j].x, ans[j].y, ans[j].z, ans[j].w};
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      Bf value = __float2bfloat16_rn(v[l] * inv);
+      p.out[int64_t(row) * p.os + h * p.oh + 16 * (k0 + j) + slot + 4 * l] =
+          p.gate ? __float2bfloat16_rn(__bfloat162float(value) * gate) : value;
+    }
+  }
+}
+
+}  // namespace
+extern "C" int step5_tc01_tiny_prefill(const Args* p, const int64_t* owners, int owner_count, hggcStream_t stream) {
+  if (p->rows > 32) {
+    dim3 grid(p->tile_groups, 4);
+    if (p->table_width * (p->page / 8) <= 32)
+      tiled_attention<4, true, true, true, false, false, false, 1>
+          <<<grid, 128, 0, stream>>>(*p, nullptr, 0, false, owners, owner_count);
+    else
+      tiled_attention<4, true, true, true, false, false, false, 2>
+          <<<grid, 128, 0, stream>>>(*p, nullptr, 0, false, owners, owner_count);
+    return hggcGetLastError();
+  }
+  short_prefill_attention<<<p->rows, 128, 0, stream>>>(*p, owners, owner_count);
+  return hggcGetLastError();
+}
+extern "C" int step5_tc01_launch_attention(const Args* p, int tile, bool pre, hggcStream_t stream) {
+  bool aligned = (reinterpret_cast<uintptr_t>(p->kv) % 16 == 0 && ((p->kp | p->kg | p->kt) & 7) == 0);
+  if (!pre) {
+    if (p->request_done) {
+      int requests = p->rows / p->query_length;
+      if (p->query_length <= 4)
+        tiled_attention<4, false, true, true, false, false, false, 0, true><<<requests, 128, 0, stream>>>(*p);
+      else
+        tiled_attention<8, false, true, true, false, false, false, 0, true><<<requests, 32*p->query_length, 0, stream>>>(*p);
+      if (!p->region_ids) {
+        decode_remaining<false><<<(p->rows + 1) / 2, 64, 0, stream>>>(*p);
+      } else if (p->kt == 384 && p->qh == 192 && p->oh == 192) {
+        if (p->heads == 16)
+          decode_remaining<true, 16><<<p->rows, 32, 0, stream>>>(*p);
+        else
+          decode_remaining<true, 8><<<p->rows, 32, 0, stream>>>(*p);
+      } else {
+        decode_remaining<true><<<p->rows, 32, 0, stream>>>(*p);
+      }
+      return hggcGetLastError();
+    }
+    // tc01's AIU row stride is a signed 32-bit descriptor field.
+    if (aligned && p->kt <= 2147483647) {
+      int64_t blocks = (int64_t(p->rows) * p->splits + 1) / 2;
+      bool striped = p->rows >= 32 && p->slots >= 64 && p->splits > 1;
+      bool packed_layout = p->kt == 384 && p->qh == 192 && p->oh == 192;
+      bool packed_kv = packed_layout && p->groups == 1;
+      bool grouped = packed_layout && p->heads == 16 && (p->region_ids || striped) &&
+                     (p->qs & 1) == 0 && (reinterpret_cast<uintptr_t>(p->q) & 3u) == 0;
+      if (p->row_splits && p->heads == 16 && p->groups == 1 && !p->region_ids) {
+        int blocks = p->rows * p->split_capacity;
+        if (p->splits == 2)
+          prepared_adaptive_decode<2, true><<<blocks, 32, 0, stream>>>(*p);
+        else if (p->splits == 3)
+          prepared_adaptive_decode<3, true><<<blocks, 32, 0, stream>>>(*p);
+        else if (p->wide_decode)
+          prepared_adaptive_decode<4, true><<<blocks, 32, 0, stream>>>(*p);
+        else
+          prepared_adaptive_decode<4, false><<<blocks, 32, 0, stream>>>(*p);
+        return hggcGetLastError();
+      }
+      if (p->row_splits) {
+        if (p->heads == 16 && p->groups == 4)
+          launch_adaptive_decode<16, 4>(*p, stream);
+        else if (p->heads == 16 && p->groups == 2)
+          launch_adaptive_decode<16, 2>(*p, stream);
+        else if (p->heads == 16)
+          launch_adaptive_decode<16, 1>(*p, stream);
+        else
+          launch_adaptive_decode<8, 1>(*p, stream);
+        return hggcGetLastError();
+      }
+      if (grouped && p->groups == 2)
+        launch_grouped_decode<2>(*p, stream);
+      else if (grouped && p->groups == 4)
+        launch_grouped_decode<4>(*p, stream);
+      else if (p->region_ids && packed_kv && p->heads == 16)
+        paged_decode<true, 16, 0, true, true><<<int64_t(p->rows) * p->splits, 32, 0, stream>>>(*p);
+      else if (p->region_ids && packed_kv && p->heads == 8)
+        paged_decode<true, 8, 0, true, true><<<int64_t(p->rows) * p->splits, 32, 0, stream>>>(*p);
+      else if (p->region_ids)
+        paged_decode<true, 0, 0, true, true><<<int64_t(p->rows) * p->splits, 32, 0, stream>>>(*p);
+      else if (p->wide_decode)
+        paged_decode<true, 16, 4, true><<<int64_t(p->rows) * 4, 32, 0, stream>>>(*p);
+      else if (striped && packed_kv && p->splits <= 4 && p->heads == 16)
+        launch_decode_splits<16>(*p, stream);
+      else if (striped && packed_kv && p->splits <= 4 && p->heads == 8)
+        launch_decode_splits<8>(*p, stream);
+      else if (striped)
+        paged_decode<true><<<int64_t(p->rows) * p->splits, 32, 0, stream>>>(*p);
+      else
+        paged_decode<false><<<blocks, 64, 0, stream>>>(*p);
+    } else
+      launch_tile<1, false>(*p, false, stream);
+  } else if (tile == 8 && aligned && p->kt <= 2147483647 && p->scale > 0.f &&
+             std::isnormal(p->scale * 1.4426950408889634f)) {
+    if (p->heads == 8)
+      tiled_attention<8, true, true, true, false, true><<<dim3(p->tile_groups, 2), 128, 0, stream>>>(*p);
+    else if (p->heads == 16 && p->groups == 1 && !p->gate && p->request_done) {
+      tiled_attention_ws8<false, false><<<dim3(p->tile_groups, 2), 256, 0, stream>>>(*p, p->request_done);
+      tiled_attention_ws8_retry<false, false><<<dim3((p->tile_groups + 255) / 256, 2), 256, 0, stream>>>(*p, p->request_done);
+    } else
+      tiled_attention<8, true, true, true><<<dim3(p->tile_groups, 2), 256, 0, stream>>>(*p);
+  } else if (tile == 8)
+    launch_tile<8, true>(*p, aligned, stream);
+  else if (tile == 4 && aligned && p->kt <= 2147483647 && p->scale > 0.f &&
+           std::isnormal(p->scale * 1.4426950408889634f))
+    tiled_attention<4, true, true, true><<<dim3(p->tile_groups, 4), 128, 0, stream>>>(*p);
+  else if (tile == 4)
+    launch_tile<4, true>(*p, aligned, stream);
+  else if (tile == 2)
+    launch_tile<2, true>(*p, aligned, stream);
+  else
+    launch_tile<1, true>(*p, aligned, stream);
+  return hggcGetLastError();
+}
+
+extern "C" int step5_tc01_repack_op(const Args* p, const Repack* v, bool prepare, hggcStream_t stream) {
+  if (prepare && v->span) {
+    logical_rows<<<(p->rows + 3) / 4, 128, 0, stream>>>(*p, *v);
+    if (p->kt == 384)
+      pack_regions<true, true><<<min(512, (v->capacity + 3) / 4), 128, 0, stream>>>(*p, *v);
+    else
+      pack_regions<false, true><<<min(512, (v->capacity + 7) / 8), 256, 0, stream>>>(*p, *v);
+    return hggcGetLastError();
+  }
+  if (prepare) {
+    selected_rows<<<dim3(p->tile_groups, 4), 128, 0, stream>>>(*p, *v);
+    if (p->kt == 384)
+      pack_regions<true><<<512, 128, 0, stream>>>(*p, *v);
+    else
+      pack_regions<false><<<512, 256, 0, stream>>>(*p, *v);
+    if (p->row_plan && p->slots <= 513 && v->capacity <= 32768)
+      resolve_paired_slots<<<(p->rows + 1) / 2, 64, 0, stream>>>(*p, *v);
+    else
+      resolve_register_slots<<<(p->rows + 7) / 8, 256, 0, stream>>>(*p, *v);
+  } else {
+    bool aligned_heads = p->qh == 192 && p->oh == 192 && (p->qs & 1) == 0 &&
+                         (reinterpret_cast<uintptr_t>(p->q) & 3u) == 0;
+    int blocks = (p->rows + 3) / 4;
+    if (aligned_heads && p->qs == 16 * 192 && p->os == 16 * 192)
+      tiled_attention_register<QueryLayout::DenseRows><<<blocks, 128, 0, stream>>>(*p, *v);
+    else if (aligned_heads)
+      tiled_attention_register<QueryLayout::DenseHeads><<<blocks, 128, 0, stream>>>(*p, *v);
+    else
+      tiled_attention_register<QueryLayout::General><<<blocks, 128, 0, stream>>>(*p, *v);
+    if (v->span) return hggcGetLastError();
+    if (v->pair_tiles) {
+      if (p->heads == 16 && p->groups == 1 && !p->gate && v->common) {
+        tiled_attention_ws8<true, true><<<dim3(p->tile_groups, 2), 256, 0, stream>>>(*p, v->common);
+        tiled_attention_ws8_retry<true, true><<<dim3((p->tile_groups + 255) / 256, 2), 256, 0, stream>>>(*p, v->common);
+      } else {
+        tiled_attention<8, true, true, true, true, false, true>
+            <<<dim3(p->tile_groups, 2), 256, 0, stream>>>(*p, v->size, v->capacity);
+      }
+    }
+    tiled_attention<4, true, true, true, true>
+        <<<dim3(p->tile_groups, 4), 128, 0, stream>>>(*p, v->size, v->capacity, v->pair_tiles);
+  }
+  return hggcGetLastError();
+}
+extern "C" int step5_tc01_launch_fragment_merge(const Args* p, hggcStream_t stream) {
+  constexpr int N = 2, W = 4;
+  dim3 grid(p->rows, p->heads / 8, (12 / N + W - 1) / W);
+  if (p->split_capacity == 8)
+    merge_fragments<8, N, W, true><<<grid, 32 * W, 0, stream>>>(*p);
+  else if (p->split_capacity == 4)
+    merge_fragments<4, N, W, true><<<grid, 32 * W, 0, stream>>>(*p);
+  else if (p->splits == 2)
+    merge_fragments<2, N, W><<<grid, 32 * W, 0, stream>>>(*p);
+  else if (p->splits == 3)
+    merge_fragments<3, N, W><<<grid, 32 * W, 0, stream>>>(*p);
+  else if (p->splits == 4)
+    merge_fragments<4, N, W><<<grid, 32 * W, 0, stream>>>(*p);
+  else if (p->splits >= 5 && p->splits <= 16)
+    merge_fragments_var<N, W><<<grid, 32 * W, 0, stream>>>(*p);
+  else
+    return 1;
+  return hggcGetLastError();
+}
+extern "C" int step5_tc01_launch_normalized_merge(const Args* p, bool prefill, hggcStream_t stream) {
+  if (p->splits > 128) return 1;
+  dim3 grid(p->rows, p->heads);
+  normalized_merge_kernel<<<grid, 192, 0, stream>>>(*p, prefill);
+  return hggcGetLastError();
+}
+#endif  // !defined(__HGGC_ARCH__) || __HGGC_ARCH__ == 100

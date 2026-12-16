@@ -6,20 +6,22 @@ import hashlib
 import importlib.metadata
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 TORCH_OVERRIDE = {
-    "torch_archive_url": "https://art-pub.eng.t-head.cn/artifactory/apackage/daily/ppu.2v2_release/latest/PPU_SDK_PYPI/pytorch/ppu_sdk_hggcrt3-pytorch2.13.0-ubuntu2404-py312.tar.gz",
     "torch_archive_sha256": "63e23fedca52f1039b2deac29aa37d7b88d8ba7413f9b5600d223ffb095ec1f7",
     "torch_wheel_sha256": "24a95ab1e6bbc9d8dd61a4347020dd1975e7bdfb06e2110bbc618874a8675760",
 }
+TORCH_ARCHIVE_ENV = "PPU_TORCH_ARCHIVE_URL"
 
 PROTECTED_PACKAGES = (
     "torch",
@@ -114,19 +116,58 @@ def constraints_text(versions):
     )
 
 
-def copy_verified(source, destination, expected):
+class _DigestMismatch(ValueError):
+    pass
+
+
+def copy_verified(source, destination, expected, *, component):
     digest = hashlib.sha256()
     with destination.open("wb") as target:
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(chunk)
             target.write(chunk)
     if digest.hexdigest() != expected:
-        raise ValueError(
-            f"SHA256 mismatch for {destination.name}: {digest.hexdigest()}"
-        )
+        raise _DigestMismatch(f"SHA256 mismatch for Torch {component}")
+
+
+def _archive_url_error(url):
+    if not url:
+        return f"{TORCH_ARCHIVE_ENV} is required for prepare"
+    invalid = f"{TORCH_ARCHIVE_ENV} must be a valid URL"
+    if re.search(r"[^A-Za-z0-9:/?\[\]@!$&'()*+,;=._~%-]|%(?![0-9a-fA-F]{2})", url):
+        return invalid
+    try:
+        parts = urllib.parse.urlsplit(url)
+        if not parts.scheme:
+            return invalid
+        if parts.scheme != "https":
+            return f"{TORCH_ARCHIVE_ENV} must use HTTPS"
+        if "@" in parts.netloc:
+            return f"{TORCH_ARCHIVE_ENV} must not contain inline credentials"
+        label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+        if not re.fullmatch(
+            rf"(?:{label}(?:\.{label})*\.?|\[[a-f0-9:.]+\])(?::[0-9]+)?",
+            parts.netloc,
+            re.IGNORECASE,
+        ) or (parts.port is not None and parts.port == 0):
+            return invalid
+    except ValueError:
+        return invalid
+    return None
+
+
+class _HTTPSRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if _archive_url_error(newurl):
+            raise ValueError("Invalid Torch archive redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def install_torch(sdk):
+    url = os.environ.get(TORCH_ARCHIVE_ENV)
+    if error := _archive_url_error(url):
+        raise ValueError(error)
+
     def preserved():
         return {
             "sdk_sha256": tree_digest(sdk, excluded=("rtccache",)),
@@ -136,40 +177,36 @@ def install_torch(sdk):
     before = preserved()
     with tempfile.TemporaryDirectory(prefix="ppu-torch-") as temporary:
         archive = Path(temporary) / "torch.tar.gz"
-        print(
-            f"torch_archive_url={TORCH_OVERRIDE['torch_archive_url']}",
-            file=sys.stderr,
-            flush=True,
-        )
+        opener = urllib.request.build_opener(_HTTPSRedirect())
         for attempt in range(3):
             try:
-                with urllib.request.urlopen(
-                    TORCH_OVERRIDE["torch_archive_url"], timeout=90
-                ) as source:
+                with opener.open(url, timeout=90) as source:
                     copy_verified(
-                        source, archive, TORCH_OVERRIDE["torch_archive_sha256"]
+                        source,
+                        archive,
+                        TORCH_OVERRIDE["torch_archive_sha256"],
+                        component="archive",
                     )
                 break
-            except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
-                if isinstance(error, urllib.error.HTTPError) and error.code not in (
-                    408,
-                    429,
-                    500,
-                    502,
-                    503,
-                    504,
-                ):
-                    raise
-                if attempt == 2:
-                    raise
-                delay = 2**attempt
-                print(
-                    f"Torch download attempt {attempt + 1}/3 failed: {error}; "
-                    f"retrying in {delay}s",
-                    file=sys.stderr,
-                    flush=True,
+            except _DigestMismatch:
+                raise
+            except Exception as error:
+                # Download exceptions may contain signed URLs or derived secrets.
+                retryable = isinstance(
+                    error, urllib.error.URLError | TimeoutError | ConnectionError
+                ) and (
+                    not isinstance(error, urllib.error.HTTPError)
+                    or error.code in (408, 429, 500, 502, 503, 504)
                 )
-                time.sleep(delay)
+            if not retryable or attempt == 2:
+                raise ValueError("Torch archive download failed")
+            delay = 2**attempt
+            print(
+                f"Torch download attempt {attempt + 1}/3 failed; retrying in {delay}s",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(delay)
         with tarfile.open(archive, "r:gz") as source:
             wheels = [
                 member
@@ -184,9 +221,15 @@ def install_torch(sdk):
                 )
             wheel = Path(temporary) / Path(wheels[0].name).name
             with source.extractfile(wheels[0]) as stream:
-                copy_verified(stream, wheel, TORCH_OVERRIDE["torch_wheel_sha256"])
+                copy_verified(
+                    stream,
+                    wheel,
+                    TORCH_OVERRIDE["torch_wheel_sha256"],
+                    component="wheel",
+                )
         env = dict(os.environ)
         env.pop("PIP_CONSTRAINT", None)
+        env.pop(TORCH_ARCHIVE_ENV, None)
         subprocess.run(
             [
                 sys.executable,
@@ -254,6 +297,11 @@ def main():
             for key, value in TORCH_OVERRIDE.items():
                 print(f"{key}={value}")
     else:
+        if replaced:
+            # Accept the historical source field without comparing or republishing it.
+            before.pop("torch_archive_url", None)
+        if before.keys() - observed.keys():
+            raise ValueError("image stack changed: unexpected fields")
         verify_unchanged(before, observed)
         print("stack_unchanged=true")
 

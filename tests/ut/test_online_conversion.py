@@ -332,13 +332,15 @@ def test_upstream_model_config_resolution(
         OnlineQuantizationConfig=type("Online", (), {}),
     )
     verified = []
+    model_path = upstream_source_root / "vllm/config/model.py"
     verify = function(
-        upstream_source_root / "vllm/config/model.py",
+        model_path,
         "ModelConfig._verify_quantization",
         {
             "me_quant": registry,
             "cast": cast,
             "get_args": get_args,
+            "_quantizes_weights": function(model_path, "_quantizes_weights", {}),
             "current_platform": SimpleNamespace(verify_quantization=verified.append),
         },
     )

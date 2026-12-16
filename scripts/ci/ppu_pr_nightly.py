@@ -10,7 +10,7 @@ import sys
 import urllib.error
 from pathlib import Path
 
-from scripts.ci import ppu_e2e_select, ppu_recipe_diagnostics
+from scripts.ci import ppu_recipe_diagnostics
 from scripts.ci.ppu_ci_command import (
     HELP,
     Controller,
@@ -28,7 +28,7 @@ MAX_CASES = 16
 MAX_CASE_SPEC_LEN = 150
 USAGE = (
     f"Use `{COMMAND} <case>`, `{COMMAND} <case1>,<case2>`, or `{COMMAND} all` "
-    "with Recipe policy slugs or legacy accuracy case IDs."
+    "with Recipe model_sanity policy slugs."
 )
 NIGHTLY_HELP = f"{HELP}, `{COMMAND} <case[,case...]|all>`"
 TITLE = re.compile(
@@ -133,9 +133,9 @@ def _run_candidate_recipe_select(source, models_csv):
 
 def resolve_cases(source, case_spec, recipe_enabled):
     cases = parse_case_spec(case_spec)
+    if not recipe_enabled:
+        raise Rejected("Recipe model sanity is disabled.")
     if cases == ("all",):
-        if not recipe_enabled:
-            raise Rejected("Recipe model sanity is disabled.")
         selected = _run_candidate_recipe_select(source, "")
         recipe_cases = []
         seen_recipe = set()
@@ -150,60 +150,26 @@ def resolve_cases(source, case_spec, recipe_enabled):
             recipe_cases.append(key)
         if not recipe_cases:
             raise Rejected("No Recipe model sanity cases available.")
-        return recipe_cases, {"include": selected}, []
+        return recipe_cases, {"include": selected}
 
-    catalog = json.loads((source / "scripts/ci/ppu_e2e_models.json").read_text())
-    recipe_cases = []
-    legacy_cases = []
     for case in cases:
-        catalog_matches = [entry for entry in catalog if entry.get("key") == case]
-        if len(catalog_matches) > 1:
-            raise Rejected(f"Duplicate catalog key: {case}.")
-        legacy = bool(
-            catalog_matches and catalog_matches[0].get("category") == "accuracy"
-        )
         policy = source / f"tests/ppu/policy/models/{case}.yaml"
-        if policy.is_file():
-            if legacy:
-                raise Rejected(
-                    f"Case {case} is ambiguous across Recipe and legacy accuracy."
-                )
-            if not recipe_enabled:
-                raise Rejected("Recipe model sanity is disabled.")
-            recipe_cases.append(case)
-        elif legacy:
-            legacy_cases.append(case)
-        else:
+        if not policy.is_file():
             raise Rejected(
-                f"Unknown Nightly accuracy case: {case}. See tests/ppu/README.md."
+                f"Unknown Nightly Recipe policy: {case}. See tests/ppu/README.md."
             )
 
-    recipe_matrix = None
-    if recipe_cases:
-        selected = _run_candidate_recipe_select(source, ",".join(recipe_cases))
-        if (
-            len(selected) != len(recipe_cases)
-            or not all(isinstance(row, dict) for row in selected)
-            or [row.get("key") for row in selected] != recipe_cases
-        ):
-            raise Rejected(
-                f"Expected exact Recipe model sanity cases: {','.join(recipe_cases)}."
-            )
-        recipe_matrix = {"include": selected}
-
-    if legacy_cases:
-        try:
-            selected_legacy = ppu_e2e_select.build_accuracy_matrix(
-                catalog, ",".join(legacy_cases)
-            )["include"]
-        except ValueError as exc:
-            raise Rejected(str(exc)) from exc
-        if [row["case_id"] for row in selected_legacy] != legacy_cases:
-            raise Rejected(
-                f"Expected exact legacy accuracy cases: {','.join(legacy_cases)}."
-            )
-
-    return recipe_cases, recipe_matrix, legacy_cases
+    recipe_cases = list(cases)
+    selected = _run_candidate_recipe_select(source, ",".join(recipe_cases))
+    if (
+        len(selected) != len(recipe_cases)
+        or not all(isinstance(row, dict) for row in selected)
+        or [row.get("key") for row in selected] != recipe_cases
+    ):
+        raise Rejected(
+            f"Expected exact Recipe model sanity cases: {','.join(recipe_cases)}."
+        )
+    return recipe_cases, {"include": selected}
 
 
 def public_result(path):
@@ -339,14 +305,9 @@ class NightlyController(Controller):
         ):
             raise Rejected("No matching PR Nightly request comment.")
 
-    def _summary_path(self, lane, case, attempt=None):
+    def _summary_path(self, case, attempt=None):
         summary_dir = self.env.get("SUMMARY_DIR")
         if summary_dir:
-            prefix = (
-                "ppu-recipe-model_sanity"
-                if lane == "recipe"
-                else "ppu-pr-nightly-legacy"
-            )
             run_id = self.env["GITHUB_RUN_ID"]
             resolved_attempt = (
                 str(attempt)
@@ -355,7 +316,7 @@ class NightlyController(Controller):
             )
             return (
                 Path(summary_dir)
-                / f"{prefix}-{case}-{run_id}-{resolved_attempt}"
+                / f"ppu-recipe-model_sanity-{case}-{run_id}-{resolved_attempt}"
                 / "summary.json"
             )
         return Path(self.env["SUMMARY_PATH"])
@@ -392,41 +353,34 @@ class NightlyController(Controller):
             ):
                 continue
             leaf = name.rsplit("/", 1)[-1].strip()
-            if leaf.startswith("Accuracy "):
-                case = leaf.removeprefix("Accuracy ").strip()
-                lane = "legacy"
-            elif leaf.startswith("Model sanity & micro-E2E "):
+            if leaf.startswith("Model sanity & micro-E2E "):
                 case = leaf.removeprefix("Model sanity & micro-E2E ").strip()
-                lane = "recipe"
             else:
                 continue
             if valid_case(case):
-                key = (lane, case)
-                prev = mapping.get(key)
+                prev = mapping.get(case)
                 if prev is None or attempt >= prev[0]:
-                    mapping[key] = (attempt, job.get("conclusion"))
+                    mapping[case] = (attempt, job.get("conclusion"))
         return mapping
 
-    def _resolve_case_summary(
-        self, lane, case, lane_result, current_attempt, latest_jobs
-    ):
-        job_info = latest_jobs.get((lane, case))
+    def _resolve_case_summary(self, case, recipe_result, current_attempt, latest_jobs):
+        job_info = latest_jobs.get(case)
         if job_info is not None:
             attempt, conclusion = job_info
-            result = public_result(self._summary_path(lane, case, attempt=attempt))
+            result = public_result(self._summary_path(case, attempt=attempt))
             return result, conclusion
-        result = public_result(self._summary_path(lane, case, attempt=current_attempt))
+        result = public_result(self._summary_path(case, attempt=current_attempt))
         if (
             any(item is not None for item in result)
             or current_attempt <= 1
-            or lane_result != "success"
+            or recipe_result != "success"
             or not self.env.get("SUMMARY_DIR")
         ):
             return result, None
-        # Fallback only when job metadata is unavailable and the lane succeeded:
+        # Fallback only when job metadata is unavailable and Recipe succeeded:
         # accept only the latest prior passing summary, never a stale failure.
         for attempt in range(current_attempt - 1, 0, -1):
-            candidate = public_result(self._summary_path(lane, case, attempt=attempt))
+            candidate = public_result(self._summary_path(case, attempt=attempt))
             if candidate[0] == "pass":
                 return candidate, None
         return result, None
@@ -435,12 +389,8 @@ class NightlyController(Controller):
         inputs = self.inputs()
         needs = json.loads(self.env["NEEDS"])
         select_outputs = needs["select"].get("outputs", {})
-        legacy_cases = _split_output_cases(select_outputs.get("legacy_models", ""))
         recipe_cases = _split_output_cases(select_outputs.get("recipe_models", ""))
-        selected_cases = [
-            *((case, "legacy") for case in legacy_cases),
-            *((case, "recipe") for case in recipe_cases),
-        ]
+        recipe_result = needs.get("recipe", {}).get("result")
         failure = {
             "select": "Case selection failed",
             "build": "Wheel build failed",
@@ -456,52 +406,44 @@ class NightlyController(Controller):
                 }.get(stage, f"{job.capitalize()} did not run")
                 break
         else:
-            lane_results = []
-            if legacy_cases:
-                lane_results.append(needs.get("legacy", {}).get("result"))
-            if recipe_cases:
-                lane_results.append(needs.get("recipe", {}).get("result"))
-            if not lane_results:
+            if not recipe_cases:
                 outcome = "Case did not run"
-            elif "failure" in lane_results:
+            elif recipe_result == "failure":
                 outcome = "Failed"
-            elif "cancelled" in lane_results:
+            elif recipe_result == "cancelled":
                 outcome = "Cancelled"
-            elif all(res == "success" for res in lane_results):
+            elif recipe_result == "success":
                 outcome = "Passed"
             else:
                 outcome = "Case did not run"
 
         case_spec, sha = inputs["case_id"], inputs["head_sha"]
-        single_mode = (
-            not setup_failed and len(selected_cases) == 1 and case_spec != "all"
-        )
+        single_mode = not setup_failed and len(recipe_cases) == 1 and case_spec != "all"
         current_attempt = self._current_attempt()
         latest_jobs = (
             self._latest_case_jobs(current_attempt)
-            if not setup_failed and selected_cases
+            if not setup_failed and recipe_cases
             else {}
         )
-        if setup_failed or not selected_cases:
+        if setup_failed or not recipe_cases:
             lines = [
                 f"PR Nightly `{case_spec}` at `{sha}` — **{outcome}**",
                 f"[Run, case logs and summary]({self.execution_url})",
             ]
         elif single_mode:
-            case, lane = selected_cases[0]
-            lane_result = needs.get(lane, {}).get("result")
+            case = recipe_cases[0]
             _, reason, score, samples, micro = (None,) * 5
             if outcome in ("Passed", "Failed"):
                 (_, reason, score, samples, micro), _ = self._resolve_case_summary(
-                    lane, case, lane_result, current_attempt, latest_jobs
+                    case, recipe_result, current_attempt, latest_jobs
                 )
             lines = [
                 f"PR Nightly `{case}` at `{sha}` — **{outcome}**",
                 f"[Run, case logs and summary]({self.execution_url})",
             ]
-            if reason and lane_result == "failure":
+            if reason and recipe_result == "failure":
                 lines.append(f"- Failure reason: `{reason}`")
-            elif lane_result == "failure":
+            elif recipe_result == "failure":
                 lines.append("- Failure reason: unavailable")
             if score is not None:
                 lines.append(
@@ -513,15 +455,14 @@ class NightlyController(Controller):
         else:
             rows = []
             passed = 0
-            for case, lane in selected_cases:
-                lane_result = needs.get(lane, {}).get("result")
+            for case in recipe_cases:
                 conclusion = None
-                if lane_result in ("success", "failure", "cancelled"):
+                if recipe_result in ("success", "failure", "cancelled"):
                     (
                         (status, reason, score, samples, micro),
                         conclusion,
                     ) = self._resolve_case_summary(
-                        lane, case, lane_result, current_attempt, latest_jobs
+                        case, recipe_result, current_attempt, latest_jobs
                     )
                 else:
                     status, reason, score, samples, micro = (None,) * 5
@@ -529,7 +470,7 @@ class NightlyController(Controller):
                     status = {
                         "cancelled": "cancelled",
                         "skipped": "not_run",
-                    }.get(conclusion or lane_result, "unavailable")
+                    }.get(conclusion or recipe_result, "unavailable")
                 if status == "pass":
                     passed += 1
                 reason_cell = (
@@ -538,12 +479,12 @@ class NightlyController(Controller):
                     else ("unavailable" if status == "fail" else "—")
                 )
                 rows.append(
-                    f"| `{case}` | {lane} | {status} | "
+                    f"| `{case}` | recipe | {status} | "
                     f"{_format_gsm8k(score, samples)} | {micro or '—'} | {reason_cell} |"
                 )
             lines = [
                 f"PR Nightly `{case_spec}` at `{sha}` — **{outcome}** "
-                f"({passed}/{len(selected_cases)} passed)",
+                f"({passed}/{len(recipe_cases)} passed)",
                 f"[Run, case logs and summary]({self.execution_url})",
                 "",
                 "| Case | Lane | Result | GSM8K | Micro-E2E | Failure reason |",
@@ -565,14 +506,10 @@ class NightlyController(Controller):
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["select"]:
-        recipe_cases, matrix, legacy_cases = resolve_cases(
+        recipe_cases, matrix = resolve_cases(
             Path(sys.argv[2]), sys.argv[3], sys.argv[4] == "true"
         )
         print("recipe_models=" + ",".join(recipe_cases))
-        print("legacy_models=" + ",".join(legacy_cases))
-        print(
-            "recipe_matrix="
-            + (json.dumps(matrix, separators=(",", ":")) if matrix is not None else "")
-        )
+        print("recipe_matrix=" + json.dumps(matrix, separators=(",", ":")))
     else:
         raise SystemExit(ci_main(controller=NightlyController))

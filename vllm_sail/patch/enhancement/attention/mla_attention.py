@@ -301,15 +301,21 @@ def _forward_impl_body(
                 "Group FP8 output quant requested but "
                 "quant_group_size not passed through custom op"
             )
-            finfo = torch.finfo(_FP8_DTYPE)
+            # PPU MODIFICATION: begin
+            # Older providers do not bind this helper in their module globals.
+            from vllm.model_executor.layers.quantization.utils.quant_utils import (
+                get_fp8_min_max,
+            )
+            # PPU MODIFICATION: end
+            fp8_min, fp8_max = get_fp8_min_max()
             torch.ops._C.per_token_group_fp8_quant(
                 actual,
                 quant_output[:quant_idx],
                 output_block_scale[:quant_idx],
                 quant_group_size,
                 1e-10,  # eps
-                finfo.min,
-                finfo.max,
+                fp8_min,
+                fp8_max,
                 quant_scale_ue8m0,
                 quant_col_major,
                 quant_tma_aligned,

@@ -32,7 +32,12 @@ jobs:
   validate:
     name: Verify PR Nightly request
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    runs-on: ubuntu-latest
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 5
     permissions:
       contents: read
@@ -46,18 +51,24 @@ jobs:
       - name: Verify head, requester and original PR comment
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          INPUTS_JSON: ${{ toJSON(inputs) }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: python3 -m scripts.ci.ppu_pr_nightly validate
 
   select:
     name: Resolve requested Nightly cases
     needs: validate
-    runs-on: ubuntu-latest
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 10
     permissions:
       contents: read
     outputs:
       recipe_models: ${{ steps.select.outputs.recipe_models }}
-      legacy_models: ${{ steps.select.outputs.legacy_models }}
       recipe_matrix: ${{ steps.select.outputs.recipe_matrix }}
     steps:
       - uses: actions/checkout@v4
@@ -69,10 +80,34 @@ jobs:
           ref: ${{ inputs.head_sha }}
           path: candidate
           persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: python -m pip install --no-cache-dir PyYAML==6.0.3
+      - run: |
+          set -euo pipefail
+          if ! python3 -I -c 'import yaml' >/dev/null 2>&1; then
+            if python3 -m pip --version >/dev/null 2>&1; then
+              elevate=()
+              if (( EUID != 0 )); then elevate=(/usr/bin/sudo -n -H); fi
+              (cd / && "${elevate[@]}" python3 -m pip install --quiet --no-cache-dir --break-system-packages PyYAML==6.0.3)
+            else
+              apt_prefix=()
+              if (( EUID != 0 )); then apt_prefix=(/usr/bin/sudo -n); fi
+              (
+                cd / &&
+                (
+                  "${apt_prefix[@]}" env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update -qq ||
+                  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+                    "${apt_prefix[@]}" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+                    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update -qq
+                ) &&
+                (
+                  "${apt_prefix[@]}" env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends python3-yaml ||
+                  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+                    "${apt_prefix[@]}" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+                    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends python3-yaml
+                )
+              )
+            fi
+          fi
+          python3 -I -c 'import yaml'
       - name: Resolve requested cases from the verified candidate
         id: select
         env:
@@ -80,8 +115,9 @@ jobs:
           CASE_ID: ${{ inputs.case_id }}
           RECIPE_ENABLED: ${{ vars.PPU_RECIPE_PUBLIC_ENABLED }}
         run: |
-          test "$(git -C candidate rev-parse HEAD)" = "$HEAD_SHA"
-          python -m scripts.ci.ppu_pr_nightly select candidate "$CASE_ID" "$RECIPE_ENABLED" >> "$GITHUB_OUTPUT"
+          candidate_dir="$(realpath candidate)"
+          test "$(git -c safe.directory="$candidate_dir" -C "$candidate_dir" rev-parse HEAD)" = "$HEAD_SHA"
+          python3 -m scripts.ci.ppu_pr_nightly select candidate "$CASE_ID" "$RECIPE_ENABLED" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build the PR head wheels
@@ -93,24 +129,9 @@ jobs:
     with:
       pr_head_sha: ${{ inputs.head_sha }}
 
-  legacy:
-    name: PR Nightly legacy accuracy
-    needs: [select, build]
-    if: needs.select.outputs.legacy_models != ''
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/_ppu-accuracy-tests.yaml
-    with:
-      pr_mode: true
-      pr_head_sha: ${{ inputs.head_sha }}
-      wheel_source_sha: ${{ inputs.head_sha }}
-      build_run_id: ${{ github.run_id }}
-      models: ${{ needs.select.outputs.legacy_models }}
-
   recipe:
     name: PR Nightly Recipe
-    needs: [select, build, legacy]
+    needs: [select, build]
     if: >-
       !cancelled() &&
       needs.select.result == 'success' &&
@@ -132,9 +153,14 @@ jobs:
 
   report:
     name: Report the Nightly results
-    needs: [validate, select, build, legacy, recipe]
+    needs: [validate, select, build, recipe]
     if: always() && needs.validate.result == 'success'
-    runs-on: ubuntu-latest
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 5
     permissions:
       contents: read
@@ -153,16 +179,11 @@ jobs:
         with:
           pattern: ppu-recipe-model_sanity-*-${{ github.run_id }}-*
           path: ${{ runner.temp }}/nightly-case-summaries
-      - name: Read allowlisted legacy summaries
-        if: needs.select.outputs.legacy_models != '' && needs.build.result == 'success'
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          pattern: ppu-pr-nightly-legacy-*-${{ github.run_id }}-*
-          path: ${{ runner.temp }}/nightly-case-summaries
       - name: Publish result for the tested PR head
         env:
           GITHUB_TOKEN: ${{ github.token }}
           NEEDS: ${{ toJSON(needs) }}
+          INPUTS_JSON: ${{ toJSON(inputs) }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           SUMMARY_DIR: ${{ runner.temp }}/nightly-case-summaries
         run: python3 -m scripts.ci.ppu_pr_nightly report

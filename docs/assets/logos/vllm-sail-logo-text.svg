@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="176" viewBox="0 0 1280 176"
+     role="img" aria-labelledby="title">
+  <title id="title">vLLM × T-HEAD SAIL</title>
+  <style>
+    .shadow { fill: #d9d9d9 }
+    .llm { fill: #434343 }
+    .ink { fill: #101114 }
+    .ai { fill: #7893b7 }
+    @media (prefers-color-scheme: dark) {
+      .shadow { fill: #434343 }
+      .llm, .ink { fill: #f3f3f3 }
+      .ai { fill: #9eb9e6 }
+    }
+  </style>
+  <defs>
+    <linearGradient id="mainsail" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#3966a2"/>
+      <stop offset="1" stop-color="#a4bff1"/>
+    </linearGradient>
+    <linearGradient id="bow" x1=".12" y1=".88" x2=".86" y2=".06">
+      <stop stop-color="#37639d"/>
+      <stop offset="1" stop-color="#a1bced"/>
+    </linearGradient>
+    <linearGradient id="stern" x1=".18" y1="1" x2="1" y2=".65">
+      <stop stop-color="#a1bced"/>
+      <stop offset="1" stop-color="#5d83bd"/>
+    </linearGradient>
+  </defs>
+
+  <!-- vLLM wordmark, based on vllm-project/vllm docs/assets/logos. -->
+  <g transform="translate(28 38)">
+    <path class="shadow" d="M1.4 43H31V101.8ZM31 101.8H54L74 26.5 47 41Z"/>
+    <path fill="#fdb516" d="M0 41.5H29.6V100.5Z"/>
+    <path fill="#30a2ff" d="M29.6 100.5H52.7L72.5 25.2 45.2 39.8Z"/>
+    <g class="llm">
+      <path d="M88.6 0H102V88.2H152V100H88.6Z"/>
+      <path d="M164.8 0H178.2V88.2H228.2V100H164.8Z"/>
+      <path d="M241 100V0H259.3L285.6 54.8 311.3 0H330V100H316.5V14.5L289 74.5H281.2L253.6 14.5V100Z"/>
+    </g>
+  </g>
+
+  <path class="ink" transform="translate(439 88)"
+        d="M-25-20L-22-23Q-20-25-17-22L0-5 17-22Q20-25 22-23L25-20 5 0 25 20 22 23Q20 25 17 22L0 5-17 22Q-20 25-22 23L-25 20-5 0Z"/>
+
+  <g transform="translate(513 9) scale(1.7)">
+    <path fill="url(#mainsail)" d="M14 68Q28 35 28 0Q48 22 52.3 51.5L44.5 57.6Q43.2 39 33.2 20.5Q32 47.5 14 68Z"/>
+    <path fill="url(#bow)" d="M0 92L11.4 73.6Q34.7 69.7 52.2 56Q32 82 0 92Z"/>
+    <path fill="url(#stern)" d="M28.6 83.5Q42.2 78.3 54.5 68.2L52.3 80.7Q41 83.3 28.6 83.5Z"/>
+  </g>
+
+  <!-- T-HEAD SAIL -->
+  <g transform="translate(632 62.8) scale(2.1)" class="ink">
+    <path d="M0 0H25.5V4.2H15V24H10.5V4.2H0Z"/>
+    <path d="M33 9.5H45.5V14H33Z"/>
+    <path d="M54.5 0H59V9.5H75.5V0H80V24H75.5V14H59V24H54.5Z"/>
+    <path d="M89 0H112.5V4.2H93.5V19.8H112.5V24H89ZM97.5 9.5H106.5V14H97.5Z"/>
+    <path d="M120 24L131.5 0H136L147.5 24H142.5L133.75 5.4 125 24Z"/>
+    <path d="M154.5 0H168A12 12 0 0 1 168 24H154.5V9.5H159V19.8H168A7.5 7.8 0 0 0 168 4.2H154.5Z"/>
+    <path d="M224 0V4.2H205.2A2.7 2.7 0 0 0 205.2 9.6H218A7.2 7.2 0 0 1 218 24H199V19.8H218A2.9 2.9 0 0 0 218 14H205.2A7 7 0 0 1 205.2 0Z"/>
+    <path class="ai" d="M230 24L241.5 0H246L257.5 24H252.5L243.75 5.4 235 24ZM263.5 0H268V24H263.5Z"/>
+    <path d="M274.5 0H279V19.8H295.5V24H274.5Z"/>
+  </g>
+</svg>

@@ -26,6 +26,96 @@ import torch
 logger = logging.getLogger(__name__)
 
 _ext_state: dict[str, bool | None] = {"_C": None, "_moe_C": None}
+_LORA_FAKES_REGISTERED = False
+_PPU_LORA_OPS = (
+    "ppu_bgmv_shrink",
+    "ppu_bgmv_expand_slice",
+    "ppu_sgmv_shrink",
+    "ppu_sgmv_expand_slice",
+)
+
+
+def _has_ppu_lora_ops() -> bool:
+    ns = getattr(torch.ops, "_ppu_C", None)
+    if ns is None:
+        return False
+    return all(hasattr(ns, op_name) for op_name in _PPU_LORA_OPS)
+
+
+def _register_ppu_lora_fakes() -> bool:
+    """Register FakeTensor impls under ``_ppu_C::`` once during extension init."""
+    global _LORA_FAKES_REGISTERED
+    if _LORA_FAKES_REGISTERED:
+        return True
+    if not _has_ppu_lora_ops():
+        return False
+
+    try:
+
+        @torch.library.register_fake("_ppu_C::ppu_bgmv_shrink")
+        def _ppu_bgmv_shrink_fake(
+            x,
+            lora_a_list,
+            y_list,
+            lora_indices,
+            no_lora_flag_cpu,
+            scale,
+            add_inputs,
+        ):
+            return None
+
+        @torch.library.register_fake("_ppu_C::ppu_bgmv_expand_slice")
+        def _ppu_bgmv_expand_slice_fake(
+            x_list,
+            lora_b_list,
+            y,
+            lora_indices,
+            no_lora_flag_cpu,
+            slice_offsets,
+            slice_sizes,
+            scale,
+            add_inputs,
+            cast_acc_before_add,
+        ):
+            return None
+
+        @torch.library.register_fake("_ppu_C::ppu_sgmv_shrink")
+        def _ppu_sgmv_shrink_fake(
+            x,
+            lora_a_list,
+            y_list,
+            seg_indptr,
+            seg_lens,
+            lora_indices,
+            token_indices_sorted,
+            no_lora_flag_cpu,
+            scale,
+            add_inputs,
+        ):
+            return None
+
+        @torch.library.register_fake("_ppu_C::ppu_sgmv_expand_slice")
+        def _ppu_sgmv_expand_slice_fake(
+            x_list,
+            lora_b_list,
+            y,
+            seg_indptr,
+            seg_lens,
+            lora_indices,
+            token_indices_sorted,
+            no_lora_flag_cpu,
+            slice_offsets,
+            slice_sizes,
+            scale,
+            add_inputs,
+            cast_acc_before_add,
+        ):
+            return None
+    except (AttributeError, RuntimeError):
+        return False
+
+    _LORA_FAKES_REGISTERED = True
+    return True
 
 
 def _ext_loaded(name: str) -> bool:
@@ -38,6 +128,8 @@ def _ext_loaded(name: str) -> bool:
     if loaded is None:
         try:
             importlib.import_module(f"vllm_sail.{name}")
+            if name == "_C":
+                _register_ppu_lora_fakes()
             loaded = True
         except ImportError as exc:
             logger.info(
@@ -46,6 +138,22 @@ def _ext_loaded(name: str) -> bool:
             loaded = False
         _ext_state[name] = loaded
     return bool(loaded)
+
+
+def ensure_lora_ops_initialized() -> bool:
+    """Ensure ``_ppu_C`` Multi-LoRA schemas and FakeTensor impls are registered.
+
+    Called during platform startup so ``torch.compile(fullgraph=True)`` never
+    encounters lazy op or FakeTensor registration on the hot path. Returns
+    ``False`` cleanly if ``vllm_sail._C`` is unavailable or predates the LoRA
+    ops so ``PPUPlatform.get_punica_wrapper()`` can fall back safely.
+    """
+    try:
+        if not _ext_loaded("_C") and not _has_ppu_lora_ops():
+            return False
+        return _register_ppu_lora_fakes()
+    except (ImportError, AttributeError, RuntimeError):
+        return False
 
 
 def is_available() -> bool:
@@ -60,6 +168,11 @@ def _require(name: str, op: str) -> None:
             "not built. Rebuild vllm-sail with PPU_SDK set (see setup.py); "
             "CPU-only installs cannot run PPU kernels."
         )
+
+
+def step5_uniform_random(ids, weights, generator, padding=None) -> None:
+    _require("_C", "step5_uniform_random")
+    torch.ops._ppu_C.step5_uniform_random(ids, weights, generator, padding)
 
 
 def ep_scatter_2_cuda(
@@ -118,7 +231,7 @@ def step5_dsa_native_prefill(
     )
     if reason is not None:
         raise ValueError("native prefill unsupported: " + reason)
-    op = dsa_native.compiled_op("prefill")
+    op = dsa_native.compiled_op(dsa_native.prefill_op_kind(query.device))
     if op is None:
         raise RuntimeError("native prefill precompiled op is unavailable")
     op(
@@ -157,7 +270,7 @@ def step5_dsa_native_decode(
     )
     if reason is not None:
         raise ValueError("native decode unsupported: " + reason)
-    op = dsa_native.compiled_op("decode")
+    op = dsa_native.compiled_op(dsa_native.decode_op_kind(query.device))
     if op is None:
         raise RuntimeError("native decode precompiled op is unavailable")
     op(
@@ -184,6 +297,13 @@ def step5_dsa_native_op(kind: str):
     return op
 
 
+def step5_dsa_fp8_prefill_op():
+    """Return the optional compiled FP8 prefill op."""
+    if _ext_loaded("_C"):
+        return getattr(torch.ops._ppu_C, "step5_dsa_fp8_prefill", None)
+    return None
+
+
 def step5_dsa_selector_v2(
     scores,
     positions,
@@ -196,6 +316,7 @@ def step5_dsa_selector_v2(
     topk,
     packed,
     threads,
+    sorted=None,
 ) -> None:
     """Step5 selector v2 raw candidate selection (prebuilt op)."""
     _require("_C", "step5_dsa_selector_v2")
@@ -211,6 +332,7 @@ def step5_dsa_selector_v2(
         topk,
         packed,
         threads,
+        sorted,
     )
 
 
@@ -229,4 +351,106 @@ def top_k_per_row_prefill_bf16(
     _require("_C", "top_k_per_row_prefill_bf16")
     torch.ops._ppu_C.top_k_per_row_prefill_bf16(
         logits, row_starts, row_ends, indices, num_rows, stride0, stride1, top_k
+    )
+
+
+def ppu_bgmv_shrink(
+    x: torch.Tensor,
+    lora_a_list: list[torch.Tensor],
+    y_list: list[torch.Tensor],
+    lora_indices: torch.Tensor,
+    no_lora_flag_cpu: torch.Tensor,
+    scale: float,
+    add_inputs: bool = False,
+) -> None:
+    """Decode multi-LoRA shrink under ``torch.ops._ppu_C`` (fullgraph-safe)."""
+    torch.ops._ppu_C.ppu_bgmv_shrink(
+        x, lora_a_list, y_list, lora_indices, no_lora_flag_cpu, scale, add_inputs
+    )
+
+
+def ppu_bgmv_expand_slice(
+    x_list: list[torch.Tensor],
+    lora_b_list: list[torch.Tensor],
+    y: torch.Tensor,
+    lora_indices: torch.Tensor,
+    no_lora_flag_cpu: torch.Tensor,
+    slice_offsets: list[int],
+    slice_sizes: list[int],
+    scale: float,
+    add_inputs: bool = True,
+    cast_acc_before_add: bool = True,
+) -> None:
+    """Decode multi-LoRA expand slice under ``torch.ops._ppu_C`` (fullgraph-safe)."""
+    torch.ops._ppu_C.ppu_bgmv_expand_slice(
+        x_list,
+        lora_b_list,
+        y,
+        lora_indices,
+        no_lora_flag_cpu,
+        slice_offsets,
+        slice_sizes,
+        scale,
+        add_inputs,
+        cast_acc_before_add,
+    )
+
+
+def ppu_sgmv_shrink(
+    x: torch.Tensor,
+    lora_a_list: list[torch.Tensor],
+    y_list: list[torch.Tensor],
+    seg_indptr: torch.Tensor,
+    seg_lens: torch.Tensor,
+    lora_indices: torch.Tensor,
+    token_indices_sorted: torch.Tensor,
+    no_lora_flag_cpu: torch.Tensor,
+    scale: float,
+    add_inputs: bool = False,
+) -> None:
+    """Prefill segmented multi-LoRA shrink under ``torch.ops._ppu_C`` (fullgraph-safe)."""
+    torch.ops._ppu_C.ppu_sgmv_shrink(
+        x,
+        lora_a_list,
+        y_list,
+        seg_indptr,
+        seg_lens,
+        lora_indices,
+        token_indices_sorted,
+        no_lora_flag_cpu,
+        scale,
+        add_inputs,
+    )
+
+
+def ppu_sgmv_expand_slice(
+    x_list: list[torch.Tensor],
+    lora_b_list: list[torch.Tensor],
+    y: torch.Tensor,
+    seg_indptr: torch.Tensor,
+    seg_lens: torch.Tensor,
+    lora_indices: torch.Tensor,
+    token_indices_sorted: torch.Tensor,
+    no_lora_flag_cpu: torch.Tensor,
+    slice_offsets: list[int],
+    slice_sizes: list[int],
+    scale: float,
+    add_inputs: bool = True,
+    cast_acc_before_add: bool = True,
+) -> None:
+    """Prefill segmented multi-LoRA expand slice under ``torch.ops._ppu_C`` (fullgraph-safe)."""
+    torch.ops._ppu_C.ppu_sgmv_expand_slice(
+        x_list,
+        lora_b_list,
+        y,
+        seg_indptr,
+        seg_lens,
+        lora_indices,
+        token_indices_sorted,
+        no_lora_flag_cpu,
+        slice_offsets,
+        slice_sizes,
+        scale,
+        add_inputs,
+        cast_acc_before_add,
     )

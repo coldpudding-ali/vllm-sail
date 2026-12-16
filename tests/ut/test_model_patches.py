@@ -20,8 +20,11 @@ from __future__ import annotations
 import ast
 import importlib
 import importlib.util
+import json
+import os
 import pathlib
 import py_compile
+import subprocess
 import sys
 import types
 from enum import Enum
@@ -31,11 +34,13 @@ import pytest
 
 from tests.support.modules import load_patch
 from tests.support.source import (
+    PACKAGE_ROOT,
     assert_accepts_upstream_keywords,
     definition,
     function,
     load_moe_oracle,
 )
+from tests.ut.test_step5_decode_score_v2 import _direct_launch_fixture
 
 MODELS_PATCH_DIR = (
     pathlib.Path(__file__).parents[2] / "vllm_sail" / "patch" / "enhancement" / "models"
@@ -55,9 +60,11 @@ EXPECTED_MODULES = {
     "deepseek_v41_indexer",
     "deepseek_v41_int8",
     "deepseek_v41_mega_mhc",
+    "glm_moe_dsa",
     "glm5_next",
     "glm5_next_indexer",
     "glm5_next_mtp",
+    "hy_v4_flash",
     "kimi_k25_processor",
     "kimi_k3",
     "kimi_k3_dsa_indexer",
@@ -70,6 +77,7 @@ EXPECTED_MODULES = {
     "qwen3_moe",
     "qwen3_next",
     "qwen4_exp_mega_moe",
+    "qwen4_exp_cutedsl",
     "qwen4_exp_qsa",
     "qwen4_exp_qsa_fp4",
     "step5_dsa_backend",
@@ -398,8 +406,6 @@ _EXPECTED_TARGETS = {
     ),
     ("vllm.models.kimi_k3.nvidia.latent_moe_runner.LatentMoERunner._select_tail_tier"),
     "vllm.models.kimi_k3.nvidia.latent_moe_runner.LatentMoERunner.__init__",
-    "vllm.models.kimi_k3.nvidia.model.KimiMoE.__init__",
-    "vllm.models.kimi_k3.nvidia.model.KimiMoE.forward",
     "vllm.models.kimi_k3.nvidia.model.KimiRoutedOutputTransform.forward",
     "vllm.models.kimi_k3.nvidia.ops.dsa_indexer.indexer_k_norm_quant_insert",
     "vllm.models.kimi_k3.nvidia.ops.dsa_indexer.indexer_q_quant_fold_weights",
@@ -527,168 +533,6 @@ def test_kimi_k3_quantized_up_proj_forces_tier_one(
     )
 
 
-@pytest.mark.requires_runtime
-def test_kimi_k3_moe_sequence_parallel_default_on_preserves_shared_contract(
-    installed_model_patches, monkeypatch
-) -> None:
-    """Default-on MoE-local SP preserves the upstream shared-expert contract."""
-    from types import SimpleNamespace
-
-    from vllm.platforms import current_platform
-
-    from vllm_sail.patch.enhancement.models import kimi_k3 as patch_module
-
-    monkeypatch.setattr(type(current_platform), "is_ppu", lambda self=None: True)
-    monkeypatch.delenv("VLLM_SAIL_KIMI_K3_MOE_SEQUENCE_PARALLEL", raising=False)
-    # No environment override: the default must enable eligible PP>1 MoE-local SP.
-    calls = []
-
-    def fake_init(self, *args, **kwargs):
-        use_sp = (
-            args[5] if len(args) > 5 else kwargs.get("use_sequence_parallel", False)
-        )
-        calls.append((args, kwargs))
-        self.use_mega_moe = True
-        self.tp_size = 8
-        self.use_sequence_parallel = use_sp
-        self.routed_output_transform = SimpleNamespace()
-
-    monkeypatch.setattr(patch_module, "_upstream_moe_init", fake_init)
-    config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            pipeline_parallel_size=2,
-            enable_expert_parallel=True,
-            tensor_parallel_size=8,
-        ),
-        kernel_config=SimpleNamespace(moe_backend="deep_gemm_mega_moe"),
-    )
-
-    keyword_moe = SimpleNamespace()
-    patch_module.moe_init(
-        keyword_moe,
-        vllm_config=config,
-        use_sequence_parallel=False,
-        run_gemm_rs_ar=True,
-    )
-    assert keyword_moe._moe_sequence_parallel is True
-    assert calls[-1][1]["use_sequence_parallel"] is True
-    assert calls[-1][1]["run_gemm_rs_ar"] is False
-
-    positional_moe = SimpleNamespace()
-    patch_module.moe_init(positional_moe, object(), config, None, "", 0, False, True)
-    assert positional_moe._moe_sequence_parallel is True
-    assert calls[-1][0][5] is True
-    assert calls[-1][0][6] is False
-    assert "use_sequence_parallel" not in calls[-1][1]
-    assert "run_gemm_rs_ar" not in calls[-1][1]
-
-    # Existing model-level SP already owns sharding; do not wrap it twice.
-    config.parallel_config.pipeline_parallel_size = 1
-    model_sp_moe = SimpleNamespace()
-    patch_module.moe_init(
-        model_sp_moe,
-        vllm_config=config,
-        use_sequence_parallel=True,
-        run_gemm_rs_ar=True,
-    )
-    assert model_sp_moe._moe_sequence_parallel is False
-    assert calls[-1][1]["use_sequence_parallel"] is True
-    assert calls[-1][1]["run_gemm_rs_ar"] is True
-
-    # Explicit opt-out preserves the upstream initializer arguments.
-    monkeypatch.setenv("VLLM_SAIL_KIMI_K3_MOE_SEQUENCE_PARALLEL", "0")
-    config.parallel_config.pipeline_parallel_size = 2
-    baseline_moe = SimpleNamespace()
-    patch_module.moe_init(
-        baseline_moe,
-        vllm_config=config,
-        use_sequence_parallel=False,
-        run_gemm_rs_ar=True,
-    )
-    assert baseline_moe._moe_sequence_parallel is False
-    assert calls[-1][1]["use_sequence_parallel"] is False
-    assert calls[-1][1]["run_gemm_rs_ar"] is True
-
-
-@pytest.mark.requires_runtime
-def test_kimi_k3_moe_forward_shards_gathers_and_restores_padding(
-    installed_model_patches, monkeypatch
-) -> None:
-    """The wrapper crops SP padding and restores the full padding mask."""
-    from types import SimpleNamespace
-
-    import torch
-    from vllm.models.common.ops import sequence_parallel as sp_ops
-    from vllm.models.kimi_k3.nvidia.model import KimiMoE
-
-    from vllm_sail.patch.enhancement.models import kimi_k3 as patch_module
-
-    hidden_states = torch.arange(10).reshape(5, 2)
-    local_states = hidden_states[:3]
-    local_output = local_states + 100
-    gathered = torch.arange(12).reshape(6, 2)
-    full_padding = torch.tensor([False, False, True, False, True])
-    local_padding = torch.tensor([False, False, True])
-    context = SimpleNamespace(is_padding=full_padding)
-    seen = {}
-
-    def fake_upstream(self, value):
-        seen["input"] = value
-        seen["padding"] = context.is_padding
-        return local_output
-
-    def fake_all_gather(value):
-        assert value is local_output
-        return gathered
-
-    monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "1")
-    monkeypatch.setattr(patch_module, "_upstream_moe_forward", fake_upstream)
-    monkeypatch.setattr(sp_ops, "get_tensor_model_parallel_world_size", lambda: 2)
-    monkeypatch.setattr(sp_ops, "get_tensor_model_parallel_rank", lambda: 0)
-    monkeypatch.setattr(patch_module, "sp_all_gather", fake_all_gather)
-    monkeypatch.setattr(patch_module, "is_forward_context_available", lambda: True)
-    monkeypatch.setattr(patch_module, "get_forward_context", lambda: context)
-
-    moe = SimpleNamespace(_moe_sequence_parallel=True)
-    output = KimiMoE.forward(moe, hidden_states)
-    assert torch.equal(seen["input"], local_states)
-    assert torch.equal(seen["padding"], local_padding)
-    assert context.is_padding is full_padding
-    assert torch.equal(output, gathered[:5])
-
-    def fail_upstream(self, value):
-        raise RuntimeError("stop after local mask installation")
-
-    monkeypatch.setattr(patch_module, "_upstream_moe_forward", fail_upstream)
-    with pytest.raises(RuntimeError, match="stop after"):
-        KimiMoE.forward(moe, hidden_states)
-    assert context.is_padding is full_padding
-
-
-@pytest.mark.requires_runtime
-def test_kimi_k3_moe_forward_disabled_delegates_without_collectives(
-    installed_model_patches, monkeypatch
-) -> None:
-    from types import SimpleNamespace
-
-    from vllm.models.kimi_k3.nvidia.model import KimiMoE
-
-    from vllm_sail.patch.enhancement.models import kimi_k3 as patch_module
-
-    expected = object()
-    monkeypatch.setattr(
-        patch_module, "_upstream_moe_forward", lambda self, value: expected
-    )
-
-    def fail_if_called(*args):
-        raise AssertionError("baseline must not enter the SP path")
-
-    for name in ("sp_shard", "sp_all_gather", "is_forward_context_available"):
-        monkeypatch.setattr(patch_module, name, fail_if_called)
-    moe = SimpleNamespace(_moe_sequence_parallel=False)
-    assert KimiMoE.forward(moe, object()) is expected
-
-
 def test_kimi_k3_megamoe_uses_already_reduced_shared_residual() -> None:
     def unexpected_reduction(tensor):
         raise AssertionError("the eager shared expert already reduced its output")
@@ -737,8 +581,8 @@ def test_kimi_k3_low_latency_linear_patch_reaches_by_name_importers(
     patched name from the provider.
     """
     import torch
-
     from vllm.models.kimi_k3.nvidia import dsa, low_latency_gemm, mla
+
     from vllm_sail.patch.utils import PATCH_MARKER, PATCH_REGISTRY, original_of
 
     # Load the patch module in isolation, like the fixture does for models/:
@@ -905,6 +749,77 @@ def test_step5_fp16_joint_prepare_keeps_main_query_contract(upstream_source_root
     assert ast.dump(local) == ast.dump(upstream)
 
 
+@pytest.mark.parametrize(
+    "q_dtype,q_scale,native",
+    [
+        (None, 1.0, False),
+        ("bf16", 1.0, False),
+        ("fp8", 1.0, True),
+        (None, 0.5, True),
+        ("bf16", 0.5, True),
+    ],
+)
+def test_step5_qknorm_respects_035_query_output_contract(q_dtype, q_scale, native):
+    """The BF16 fusion defers FP8 query requests; fallback keeps all kwargs."""
+    calls = []
+    output = (object(), object(), object())
+
+    def original(
+        *args,
+        q_dtype=None,
+        kv_cache_dtype="auto",
+        q_scale=1.0,
+        k_scale=None,
+        v_scale=None,
+    ):
+        calls.append((q_dtype, kv_cache_dtype, q_scale, k_scale, v_scale))
+        return output
+
+    class QKV:
+        dtype = "bf16"
+
+        def __getitem__(self, key):
+            return output[2]
+
+    torch = NS(
+        bfloat16="bf16",
+        ops=NS(
+            vllm=NS(
+                ppu_step5_qknorm_rope_cache=lambda *args: output[:2],
+            )
+        ),
+    )
+    fused = function(
+        "vllm_sail/patch/performance/step5_qknorm_rope_cache.py",
+        "fused_qknorm_rope_cache",
+        {
+            "torch": torch,
+            "current_platform": NS(
+                is_ppu=lambda: True, has_device_capability=lambda _: True
+            ),
+            "envs": NS(VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV=True),
+            "_supported": lambda *args: True,
+            "_original": original,
+        },
+    )
+    k_scale, v_scale = object(), object()
+    got = fused(
+        QKV(),
+        *([object()] * 7),
+        8,
+        2,
+        192,
+        64,
+        1e-6,
+        q_dtype=q_dtype,
+        q_scale=q_scale,
+        k_scale=k_scale,
+        v_scale=v_scale,
+    )
+    assert got == output
+    assert calls == ([(q_dtype, "auto", q_scale, k_scale, v_scale)] if native else [])
+
+
 def test_step5_native_prefill_accepts_the_single_group_planners_offsets():
     native = object()
     called = []
@@ -918,7 +833,11 @@ def test_step5_native_prefill_accepts_the_single_group_planners_offsets():
                 candidate_reason=lambda *args: None,
                 NativePrefill=lambda *args, **kwargs: native,
             ),
-            "envs": NS(VLLM_SAIL_STEP5_DSA_PREFILL_BATCH_ATTENTION=False),
+            "envs": NS(
+                VLLM_SAIL_STEP5_DSA_PREFILL_BATCH_ATTENTION=False,
+                VLLM_SAIL_STEP5_DSA_PREFILL_FP8=False,
+                VLLM_SAIL_STEP5_DSA_PREFILL_QUERY_TILE=0,
+            ),
             "original_prepare": lambda *args, **kwargs: called.append(kwargs),
         },
     )
@@ -1108,7 +1027,7 @@ def test_step5_fp16_switch_selects_triton_scorer_off_ppu(
 
 def _load_step5_soft_bodies(names, namespace):
     """Run the real production bodies; CPU numeric tests import no device module."""
-    path = MODELS_PATCH_DIR.parents[2] / "models/step5/ops/soft_fp8.py"
+    path = PACKAGE_ROOT / "vllm_sail/models/step5/ops/soft_fp8.py"
     tree = ast.parse(path.read_text(), filename=str(path))
     bodies = [
         node
@@ -1247,6 +1166,625 @@ def test_step5_kernel_launch_modes_are_lazy_on_cpu(monkeypatch, ppu, half):
         assert args[0].dtype == ("byte" if not half and ppu else query.dtype)
         assert args[1] is main_cache
         assert kw == {"sentinel": 3}
+
+
+def _joint_launch_fixture(
+    *, tokens=32, ppu=True, capability=(8, 9), logs=None, fp8_cache=True, optimized=True
+):
+    from types import SimpleNamespace
+
+    from vllm_sail import envs
+
+    class Tensor:
+        def __init__(self, dtype, shape):
+            self.dtype, self.shape = dtype, shape
+            self.ndim, self.is_cuda, self.device = len(shape), True, "cuda:0"
+            self.contiguous = True
+            self.strides = []
+            size = 1
+            for extent in reversed(shape):
+                self.strides.insert(0, size)
+                size *= extent
+
+        def stride(self, index):
+            return self.strides[index]
+
+        def is_contiguous(self):
+            return self.contiguous
+
+        def view(self, dtype):
+            return Tensor(dtype, self.shape)
+
+    class Kernel:
+        def __init__(self, name):
+            self.__name__ = name
+            self.calls = []
+
+        def __getitem__(self, grid):
+            def run(*args, **kw):
+                self.calls.append((grid, args, kw))
+                return grid, args, kw
+
+            return run
+
+    namespace = dict(
+        torch=SimpleNamespace(
+            Tensor=Tensor,
+            float16="half",
+            bfloat16="bf16",
+            int64="int64",
+            float8_e4m3fn="fp8",
+            uint8="byte",
+            float32="float",
+            cuda=SimpleNamespace(get_device_capability=lambda device: capability),
+        ),
+        current_platform=SimpleNamespace(is_ppu=lambda: ppu),
+        envs=envs,
+        logger=SimpleNamespace(
+            info=lambda message, *values: (
+                logs.append(message % values) if logs is not None else None
+            )
+        ),
+    )
+    _load_step5_soft_bodies(["ByteFP8Launch"], namespace)
+    path = PACKAGE_ROOT / "vllm_sail/models/step5/ops/joint_prepare.py"
+    tree = ast.parse(path.read_text(), filename=str(path))
+    body = next(n for n in tree.body if isinstance(n, ast.ClassDef))
+    exec(
+        compile(ast.Module(body=[body], type_ignores=[]), str(path), "exec"), namespace
+    )
+    # vLLM 0.35 appends FP8_QUERY and QScale to _joint_prepare.
+    args = [None] * 62
+    shapes = {
+        0: ("bf16", (tokens, 1024)),
+        1: ("bf16", (tokens, 256)),
+        2: ("bf16", (tokens, 4)),
+        3: ("bf16", (256,)),
+        4: ("bf16", (256,)),
+        5: ("bf16", (256,)),
+        6: ("bf16", (65544, 32)),
+        7: ("int64", (tokens,)),
+        8: ("fp8", (1, tokens, 8, 256)),
+        9: ("bf16", (tokens, 1, 256)),
+        10: ("float", (1, tokens, 8)),
+        35: ("bf16", (tokens, 3456)),
+        36: ("float", (192,)),
+        37: ("float", (192,)),
+        38: ("bf16", (65544, 64)),
+        39: ("int64", (tokens,)),
+        40: ("bf16", (tokens, 3072)),
+        41: ("bf16", (tokens, 192)),
+        42: ("bf16", (tokens, 192)),
+        43: ("fp8" if fp8_cache else "bf16", (tokens + 2, 64, 1, 192)),
+        44: ("fp8" if fp8_cache else "bf16", (tokens + 2, 64, 1, 192)),
+        57: ("float", ()),
+        58: ("float", ()),
+    }
+    for index, (dtype, shape) in shapes.items():
+        args[index] = Tensor(dtype, shape)
+    args[16:35] = [
+        False,
+        0,
+        0,
+        0,
+        8,
+        0,
+        8,
+        1024,
+        256,
+        4,
+        4,
+        8,
+        1,
+        tokens,
+        32,
+        32,
+        1e-5,
+        1.0,
+        False,
+    ]
+    args[45:57] = [16, 1, 3456, 64, 64, tokens, 64, 12288, 192, 192, 1e-5, 1.0]
+    args[59] = fp8_cache
+    args[60] = False
+    args[61] = 1.0
+    launch = namespace["JointPrepareLaunch"](
+        Kernel("upstream"),
+        Kernel("baseline"),
+        (8,),
+        optimized=Kernel("lane_streaming") if optimized else None,
+    )
+    return launch, args
+
+
+@pytest.mark.parametrize(
+    "tokens,bf16_warps",
+    [
+        (8, 8),
+        (9, 8),
+        (10, 8),
+        (11, 8),
+        (12, 8),
+        (13, 8),
+        (14, 4),
+        (15, 4),
+        (16, 4),
+        (17, 4),
+        (22, 4),
+        (23, 8),
+        (24, 8),
+        (25, 8),
+        (26, 4),
+        (31, 4),
+        (32, 4),
+        (48, 4),
+        (62, 4),
+        (63, 8),
+        (64, 8),
+        (65, 8),
+        (66, 4),
+        (96, 4),
+        (128, 4),
+        (191, 4),
+        (192, 4),
+        (193, 4),
+        (256, 4),
+        (512, 4),
+        (1023, 4),
+        (1024, 4),
+    ],
+)
+@pytest.mark.parametrize("fp8_cache", [False, True])
+def test_joint_switch_is_lazy_and_preserves_arguments(
+    monkeypatch, tokens, bf16_warps, fp8_cache
+):
+    monkeypatch.delenv("VLLM_SAIL_STEP5_JOINT_PREPARE", raising=False)
+    monkeypatch.delenv("VLLM_PPU_STEP5_JOINT_PREPARE", raising=False)
+    launch, args = _joint_launch_fixture(tokens=tokens, fp8_cache=fp8_cache)
+    run = launch[(tokens, 12)]
+    for raw in (None, "0", "1", "0", "1", None):
+        if raw is None:
+            monkeypatch.delenv("VLLM_SAIL_STEP5_JOINT_PREPARE", raising=False)
+        else:
+            monkeypatch.setenv("VLLM_SAIL_STEP5_JOINT_PREPARE", raw)
+        enabled = raw != "0"
+        grid, actual, kwargs = run(*args, num_warps=4, enable_fp_fusion=False)
+        assert grid == (tokens, 12)
+        assert actual[8].dtype == "byte"
+        assert all(actual[i] is args[i] for i in range(62) if i != 8)
+        selected = (8 if fp8_cache else bf16_warps) if enabled else 4
+        assert launch._eligible(
+            grid, tuple(args), dict(num_warps=4, enable_fp_fusion=False)
+        ) is bool(enabled)
+        assert kwargs == {"num_warps": selected, "enable_fp_fusion": False}
+        kernel = launch.optimized.ppu if enabled else launch.ppu
+        assert kernel.calls[-1] == (grid, actual, kwargs)
+    assert len(launch.optimized.ppu.calls) == 4
+    assert len(launch.ppu.calls) == 2
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "platform",
+        "capability",
+        "tokens",
+        "grid",
+        "count",
+        "kwargs",
+        "csa",
+        "fp8_query",
+        "q_scale",
+        "eps",
+        "rotary",
+        "half",
+        "dtype",
+        "device",
+        "stride",
+        "outputs",
+        "cache",
+        "cache_stride",
+        "rope",
+        "slots",
+    ],
+)
+@pytest.mark.parametrize("fp8_cache", [False, True])
+def test_joint_unvalidated_contract_keeps_baseline(monkeypatch, invalid, fp8_cache):
+    monkeypatch.setenv("VLLM_SAIL_STEP5_JOINT_PREPARE", "1")
+    launch, args = _joint_launch_fixture(
+        ppu=invalid != "platform",
+        capability=(8, 0) if invalid == "capability" else (8, 9),
+        fp8_cache=fp8_cache,
+    )
+    grid, options = (32, 12), dict(num_warps=4, enable_fp_fusion=False)
+    if invalid == "tokens":
+        grid = (7, 12)
+    elif invalid == "grid":
+        grid = (32, 14)
+    elif invalid == "count":
+        args.append(None)
+    elif invalid == "kwargs":
+        options["debug"] = True
+    elif invalid == "csa":
+        args[16] = True
+    elif invalid == "fp8_query":
+        args[60] = True
+    elif invalid == "q_scale":
+        args[61] = 0.5
+    elif invalid == "eps":
+        args[32] = 1e-6
+    elif invalid == "rotary":
+        args[48] = 192
+    elif invalid == "half":
+        args[8].dtype = "half"
+    elif invalid == "dtype":
+        args[36].dtype = "bf16"
+    elif invalid == "device":
+        args[1].device = "cuda:1"
+    elif invalid == "stride":
+        args[23] += 1
+    elif invalid == "outputs":
+        args[40].contiguous = False
+    elif invalid == "cache":
+        args[44].dtype = "byte"
+    elif invalid == "cache_stride":
+        args[52] += 1
+    elif invalid == "rope":
+        args[38].shape = (65544, 192)
+    elif invalid == "slots":
+        args[50] = 16
+    assert not launch._eligible(grid, tuple(args), options)
+    _, actual, kwargs = launch[grid](*args, **options)
+    assert kwargs == options
+    assert actual[43] is args[43] and actual[44] is args[44]
+    assert not launch.optimized.ppu.calls
+    assert len((launch.ppu if invalid != "platform" else launch.upstream).calls) == 1
+
+
+@pytest.mark.parametrize("fp8_cache", [False, True])
+@pytest.mark.parametrize(
+    "invalid", ["mode", "mixed", "half", "float", "byte", "layout", "device"]
+)
+def test_joint_main_cache_contract_keeps_baseline(monkeypatch, fp8_cache, invalid):
+    monkeypatch.setenv("VLLM_SAIL_STEP5_JOINT_PREPARE", "1")
+    launch, args = _joint_launch_fixture(fp8_cache=fp8_cache)
+    if invalid == "mode":
+        args[59] = not fp8_cache
+    elif invalid == "mixed":
+        args[44].dtype = "bf16" if fp8_cache else "fp8"
+    elif invalid in ("half", "float", "byte"):
+        args[43].dtype = args[44].dtype = invalid
+    elif invalid == "layout":
+        args[44].strides[-1] = 2
+    elif invalid == "device":
+        args[44].device = "cuda:1"
+    options = dict(num_warps=4, enable_fp_fusion=False)
+    assert not launch._eligible((32, 12), tuple(args), options)
+    _, actual, kwargs = launch[(32, 12)](*args, **options)
+    assert kwargs == options
+    assert actual[43] is args[43] and actual[44] is args[44]
+
+
+@pytest.mark.parametrize("mode", [None, 0, 1, "False", "True"])
+def test_joint_main_cache_mode_requires_bool(monkeypatch, mode):
+    monkeypatch.setenv("VLLM_SAIL_STEP5_JOINT_PREPARE", "1")
+    launch, args = _joint_launch_fixture()
+    args[59] = mode
+    options = dict(num_warps=4, enable_fp_fusion=False)
+    assert (
+        launch._fallback_reason((32, 12), tuple(args), options)
+        == "main_rope_or_cache_mode"
+    )
+    assert launch[(32, 12)](*args, **options)[2] == options
+
+
+@pytest.mark.parametrize("tokens", [0, 1, 7, 1025, 4096, True, 32.0])
+def test_joint_out_of_range_tokens_keep_baseline(monkeypatch, tokens):
+    monkeypatch.setenv("VLLM_SAIL_STEP5_JOINT_PREPARE", "1")
+    launch, args = _joint_launch_fixture()
+    options = dict(num_warps=4, enable_fp_fusion=False)
+    assert launch._fallback_reason((tokens, 12), tuple(args), options) == "tokens"
+    assert launch[(tokens, 12)](*args, **options)[2] == options
+
+
+@pytest.mark.parametrize("sail", [None, "0", "", "1"])
+@pytest.mark.parametrize("fp8_cache", [False, True])
+def test_joint_sail_switch_overrides_ppu_alias(monkeypatch, sail, fp8_cache):
+    monkeypatch.setenv("VLLM_PPU_STEP5_JOINT_PREPARE", "1")
+    if sail is None:
+        monkeypatch.delenv("VLLM_SAIL_STEP5_JOINT_PREPARE", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_SAIL_STEP5_JOINT_PREPARE", sail)
+    launch, args = _joint_launch_fixture(tokens=192, fp8_cache=fp8_cache)
+    _, _, options = launch[(192, 12)](*args, num_warps=4, enable_fp_fusion=False)
+    assert options["num_warps"] == (8 if fp8_cache and sail in (None, "1") else 4)
+    assert launch._eligible(
+        (192, 12), tuple(args), dict(num_warps=4, enable_fp_fusion=False)
+    ) is (sail in (None, "1"))
+
+
+def test_joint_reports_selection_once_and_disabled_is_silent(monkeypatch):
+    monkeypatch.setenv("VLLM_SAIL_STEP5_JOINT_PREPARE", "0")
+    logs = []
+    launch, args = _joint_launch_fixture(tokens=192, logs=logs)
+    run = launch[(192, 12)]
+    run(*args, num_warps=4, enable_fp_fusion=False)
+    assert not logs
+    monkeypatch.setenv("VLLM_SAIL_STEP5_JOINT_PREPARE", "1")
+    for _ in range(3):
+        run(*args, num_warps=4, enable_fp_fusion=False)
+    assert len(logs) == 1
+    assert "wrapper=JointPrepareLaunch" in logs[0]
+    assert "grid=(192, 12) route=tuned reason=eligible" in logs[0]
+    assert "selected_num_warps=8 compiled_num_warps=None" in logs[0]
+    args[8].dtype = "half"
+    for _ in range(3):
+        run(*args, num_warps=4, enable_fp_fusion=False)
+    assert len(logs) == 2
+    assert "route=baseline reason=dtype_or_device_8" in logs[1]
+    assert "selected_num_warps=4" in logs[1]
+
+
+@pytest.mark.parametrize("tokens", [8, 192])
+def test_joint_logs_distinguish_cache_dtypes_at_the_same_grid(monkeypatch, tokens):
+    monkeypatch.setenv("VLLM_SAIL_STEP5_JOINT_PREPARE", "1")
+    logs = []
+    launch, args = _joint_launch_fixture(tokens=tokens, logs=logs)
+    run = launch[(tokens, 12)]
+    for fp8_cache in (True, False, True, False):
+        args[59] = fp8_cache
+        args[43].dtype = args[44].dtype = "fp8" if fp8_cache else "bf16"
+        _, _, options = run(*args, num_warps=4, enable_fp_fusion=False)
+        assert options["num_warps"] == (8 if fp8_cache or tokens == 8 else 4)
+    assert len(logs) == 2
+    assert "route=tuned reason=eligible" in logs[0]
+    assert "route=tuned reason=eligible" in logs[1]
+    assert "main_cache=fp8" in logs[0]
+    assert "main_cache=bf16" in logs[1]
+
+
+def test_joint_reports_actual_compiled_warps(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("VLLM_SAIL_STEP5_JOINT_PREPARE", "1")
+    logs = []
+    launch, args = _joint_launch_fixture(logs=logs)
+    compiled = SimpleNamespace(metadata=SimpleNamespace(num_warps=8))
+
+    class CompiledKernel:
+        __name__ = "_joint_prepare"
+
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: compiled
+
+    launch.optimized.ppu = CompiledKernel()
+    assert launch[(32, 12)](*args, num_warps=4, enable_fp_fusion=False) is compiled
+    assert "kernel=_joint_prepare" in logs[0]
+    assert "selected_num_warps=8 compiled_num_warps=8" in logs[0]
+
+
+def test_joint_selection_log_is_bounded(monkeypatch):
+    monkeypatch.setenv("VLLM_SAIL_STEP5_JOINT_PREPARE", "1")
+    logs = []
+    launch, args = _joint_launch_fixture(logs=logs)
+    for tokens in range(80):
+        launch[(tokens, 12)](*args, num_warps=4, enable_fp_fusion=False)
+    assert len(logs) == len(launch._reported) == 64
+
+
+@pytest.mark.parametrize("optimized", [False, True])
+def test_joint_launch_errors_propagate(monkeypatch, optimized):
+    monkeypatch.setenv("VLLM_SAIL_STEP5_JOINT_PREPARE", "1")
+    launch, args = _joint_launch_fixture(optimized=optimized)
+
+    class Broken:
+        def __getitem__(self, grid):
+            def run(*args, **kwargs):
+                raise RuntimeError("JIT failure")
+
+            return run
+
+    if optimized:
+        launch.optimized.ppu = Broken()
+    else:
+        launch.ppu = Broken()
+    with pytest.raises(RuntimeError, match="JIT failure"):
+        launch[(32, 12)](*args, num_warps=4, enable_fp_fusion=False)
+    assert not launch._reported
+
+
+@pytest.mark.upstream_source
+@pytest.mark.parametrize("name", ["_prepare_main", "_joint_prepare"])
+def test_joint_borrowed_bodies_preserve_unmodified_upstream(upstream_source_root, name):
+    from tests.support.source import definition
+
+    local = definition(
+        PACKAGE_ROOT / "vllm_sail/models/step5/ops/joint_prepare.py", name
+    )
+    original = definition(
+        upstream_source_root / "vllm/models/step5/nvidia/ops/qkv_indexer_norm_rope.py",
+        name,
+    )
+    if name == "_prepare_main":
+        for body in (local, original):
+            body.body = [
+                node
+                for node in body.body
+                if not (
+                    isinstance(node, ast.Assign)
+                    and any(
+                        isinstance(t, ast.Name) and t.id in ("raw", "x")
+                        for t in node.targets
+                    )
+                )
+                and not (
+                    isinstance(node, ast.For)
+                    and ast.unparse(node.iter) == "tl.static_range(VALUES)"
+                )
+            ]
+    assert ast.dump(local) == ast.dump(original)
+
+
+def _sm80_direct_fixture(
+    monkeypatch, *, storage="half", tokens=8, groups=1, query_len=1
+):
+    launch, _, base = _direct_launch_fixture(monkeypatch, capability=(8, 0))
+    namespace = base._eligible.__globals__
+    torch = namespace["torch"]
+    torch.int32, torch.int64, torch.bool = "i32", "i64", "bool"
+    tensor = torch.Tensor
+    rows, requests, capacity = tokens * groups, tokens // query_len, 131072
+    args = [
+        tensor(storage, (tokens, groups, 8, 256), (groups * 2048, 2048, 256, 1)),
+        tensor("float", (tokens, groups, 8), (groups * 8, 8, 1)),
+        tensor("half" if storage == "half" else "byte", (100, 8, 256), (2048, 256, 1)),
+        tensor("i32", (requests, 16384), (16384, 1)),
+        tensor("i64", (tokens,), (2,)),
+        tensor("i64", (requests,), (2,)),
+        tensor("float", (rows, capacity), (capacity, 1)),
+        *[
+            tensor(dtype, (rows,), (1,))
+            for dtype in ("bool", "i64", "i64", "i32", "i32")
+        ],
+        groups * 2048,
+        2048,
+        groups * 8,
+        8,
+        16384,
+        16384,
+        2,
+        2,
+        100,
+        8,
+        2048,
+        capacity,
+        capacity,
+        8,
+        128,
+        16,
+        groups,
+        query_len,
+    ]
+    path = PACKAGE_ROOT / "vllm_sail/models/step5/ops/direct_scores_sm80.py"
+    node = next(
+        n
+        for n in ast.parse(path.read_text()).body
+        if isinstance(n, ast.ClassDef) and n.name == "SM80DirectScoresLaunch"
+    )
+    exec(
+        compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace
+    )
+    cls = namespace["SM80DirectScoresLaunch"]
+    monkeypatch.setattr(
+        cls, "_sm80_kernel", staticmethod(lambda: type(launch.ppu)("sm80"))
+    )
+    return cls(launch.upstream, launch.ppu, (0,)), args
+
+
+@pytest.mark.parametrize("storage", ["half", "fp8", "byte"])
+@pytest.mark.parametrize(
+    "tokens,groups,query_len", [(1, 1, 1), (64, 1, 4), (128, 3, 4)]
+)
+def test_sm80_direct_mode_is_lazy_and_preserves_arguments(
+    monkeypatch, storage, tokens, groups, query_len
+):
+    launch, args = _sm80_direct_fixture(
+        monkeypatch, storage=storage, tokens=tokens, groups=groups, query_len=query_len
+    )
+    original = tuple(args)
+    run = launch[(16, tokens * groups)]
+    for mode in ("v0", "v1", "v2", "v1", "v0"):
+        monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORE_DECODE", mode)
+        name, grid, actual, options = run(
+            *args, num_warps=8, num_stages=3, enable_fp_fusion=False
+        )
+        fast = mode == "v1"
+        assert name == ("sm80" if fast else "software")
+        assert grid == ((16 * tokens * groups,) if fast else (16, tokens * groups))
+        assert actual[0].dtype == ("half" if storage == "half" else "byte")
+        assert options == dict(
+            num_warps=4 if fast else 8,
+            num_stages=(1 if storage == "half" else 2) if fast else 3,
+            enable_fp_fusion=False,
+        )
+        assert tuple(args) == original
+        assert all(actual[i] is args[i] for i in range(1, 30) if i != 27)
+
+
+@pytest.mark.parametrize("index", list(range(12, 30)))
+def test_sm80_direct_unverified_scalar_contract_keeps_baseline(monkeypatch, index):
+    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORE_DECODE", "v1")
+    launch, args = _sm80_direct_fixture(monkeypatch)
+    args[index] += 1
+    assert launch[(16, 8)](*args, num_warps=4)[0] == "software"
+
+
+@pytest.mark.parametrize(
+    "index,attribute,value",
+    [
+        (0, "dtype", "bf16"),
+        (1, "dtype", "half"),
+        (2, "dtype", "byte"),
+        (3, "strides", (16384, 2)),
+        (4, "shape", (7,)),
+        (5, "dtype", "float"),
+        (6, "strides", (131072, 2)),
+        (7, "dtype", "i64"),
+        (8, "strides", (2,)),
+        (9, "device", "cuda:1"),
+        (10, "shape", (7,)),
+        (11, "is_cuda", False),
+    ],
+)
+def test_sm80_direct_unverified_tensor_contract_keeps_baseline(
+    monkeypatch, index, attribute, value
+):
+    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORE_DECODE", "v1")
+    launch, args = _sm80_direct_fixture(monkeypatch)
+    setattr(args[index], attribute, value)
+    assert launch[(16, 8)](*args, num_warps=4)[0] == "software"
+
+
+@pytest.mark.parametrize(
+    "capability,ppu,expected",
+    [(80, True, "sm80"), (89, True, "original"), (80, False, "original")],
+)
+def test_direct_installs_architecture_once_without_changing_sm89(
+    monkeypatch, capability, ppu, expected
+):
+    import sys
+    from types import SimpleNamespace
+
+    def factory(label):
+        return lambda *args, **kwargs: (label, args, kwargs)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_sail.models.step5.ops.direct_scores_sm80",
+        SimpleNamespace(SM80DirectScoresLaunch=factory("sm80")),
+    )
+    path = PACKAGE_ROOT / "vllm_sail/patch/enhancement/models/step5_soft_fp8.py"
+    node = next(
+        n
+        for n in ast.parse(path.read_text()).body
+        if isinstance(n, ast.FunctionDef) and n.name == "_direct_launcher"
+    )
+    namespace = dict(
+        current_platform=SimpleNamespace(
+            is_ppu=lambda: ppu, is_device_capability=lambda c: c == capability
+        ),
+        soft_fp8=SimpleNamespace(
+            DirectScoresLaunch=factory("original"), _direct_scores="baseline"
+        ),
+    )
+    exec(
+        compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace
+    )
+    name, args, kwargs = namespace["_direct_launcher"]("upstream")
+    assert (name, args, kwargs) == (
+        expected,
+        ("upstream", "baseline"),
+        {"byte_args": (0,)},
+    )
 
 
 def _mock_is_ppu(platform, value: bool):
@@ -1539,9 +2077,14 @@ def _marlin_boundary(modules, root, preloaded):
         for consumer in nvfp4_consumers:
             modules(consumer, init_nvfp4_linear_kernel=upstream_init_nvfp4)
     probes = []
+    fp8_layout = (
+        "fp8"
+        if (root / "vllm/model_executor/kernels/linear/fp8").is_dir()
+        else "scaled_mm"
+    )
     for bits, consumer in (
         (4, "vllm.model_executor.kernels.linear.nvfp4.marlin"),
-        (8, "vllm.model_executor.kernels.linear.scaled_mm.marlin"),
+        (8, f"vllm.model_executor.kernels.linear.{fp8_layout}.marlin"),
     ):
         name = f"is_fp{bits}_marlin_supported"
         provider = modules(
@@ -1770,6 +2313,7 @@ def test_real_mxfp4_oracle_rejects_marlin_compute_and_keeps_auto_fallback(
                 "BATCHED_MARLIN",
                 "EMULATION",
                 "FALLBACK",
+                "HUMMING",
                 "NONE",
                 "XPU",
             )
@@ -1784,6 +2328,7 @@ def test_real_mxfp4_oracle_rejects_marlin_compute_and_keeps_auto_fallback(
         moe_backend="marlin" if explicit else "auto",
         is_lora_enabled=False,
         activation_format=fmt.BatchedExperts if batched else fmt.Standard,
+        qat_activation_key=None,
     )
     admission = function(
         upstream_source_root / "vllm/model_executor/layers/fused_moe/modular_kernel.py",
@@ -1802,6 +2347,7 @@ def test_real_mxfp4_oracle_rejects_marlin_compute_and_keeps_auto_fallback(
         "kMxfp4Static": object(),
         "TRTLLM_BACKENDS": (),
         "_resolve_activation_key": lambda key: key,
+        "_user_moe_activation_override_is_set": lambda: False,
         "_backend_activation_key": lambda b: None,
         "_get_requested_backends": lambda *a: [backend.MARLIN],
         "map_mxfp4_backend": lambda *a: [backend.MARLIN],
@@ -2031,8 +2577,8 @@ def test_marlin_gate_static_inventory_resolves_all_compute_and_consumer_targets(
     required = {target for target in _EXPECTED_TARGETS if "marlin" in target.lower()}
     selector = "vllm.model_executor.kernels.linear.init_nvfp4_linear_kernel"
     assert required | {selector} <= targets
-    assert len(hooks) == 14 and len(targets) == 14
-    assert len([hook for hook in hooks if hook.conditional_alias]) == 8
+    assert len(hooks) == 15 and len(targets) == 15
+    assert len([hook for hook in hooks if hook.conditional_alias]) == 9
     assert all(isinstance(hook.node, ast.FunctionDef) for hook in hooks)
     assert not any(target.endswith("._check_marlin_supported") for target in targets)
 
@@ -2834,11 +3380,20 @@ def test_glm_mtp_real_mro_applies_rename_only_mapping_before_predictor(
 @pytest.mark.parametrize("sequence_parallel", [False, True])
 def test_glm_real_decoder_keeps_mtp_topk_layout_and_unsummed_residual(
     upstream_source_root,
+    modules,
     is_mtp,
     sequence_parallel,
 ):
     """Full real decoder constructor/forward; attention, MLP, and norm are explicit numerical boundaries."""
     torch = pytest.importorskip("torch")
+    modules(
+        "vllm.model_executor.layers.quantization.fp8",
+        Fp8Config=type("Fp8Config", (), {}),
+    )
+    modules(
+        "vllm.model_executor.layers.quantization.quark.quark",
+        QuarkConfig=type("QuarkConfig", (), {}),
+    )
     attention_calls, mlp_calls, kda_calls = [], [], []
 
     class Attention(torch.nn.Module):
@@ -2933,3 +3488,184 @@ def test_glm_real_decoder_keeps_mtp_topk_layout_and_unsummed_residual(
     expected = hidden * (2 if is_mtp else 3) + 3
     assert torch.equal(result, expected) and residual is hidden
     assert post is None and comb is None
+
+
+@pytest.mark.parametrize("sequence_parallel", [False, True])
+@pytest.mark.parametrize(
+    "first,last", [(True, False), (False, False), (False, True), (True, True)]
+)
+@pytest.mark.parametrize("tokens", [7, 8, 65536])
+@pytest.mark.parametrize("deferred", [False, True])
+def test_step5_pipeline_forward_preserves_sp_rows(
+    sequence_parallel, first, last, tokens, deferred
+):
+    """PP stages keep local shards; attention and final output recover all tokens."""
+    tp = 4
+    local_rows = (tokens + tp - 1) // tp if sequence_parallel else tokens
+    shard_calls, gather_calls, padding_sources, layer_calls = [], [], [], []
+    shared, padding = object(), object()
+
+    class Rows:
+        def __init__(self, count):
+            self.shape = (count, 4096)
+
+        def __getitem__(self, index):
+            return Rows(len(range(*index.indices(self.shape[0]))))
+
+    def shard(rows):
+        shard_calls.append(rows.shape[0])
+        return Rows((rows.shape[0] + tp - 1) // tp)
+
+    def gather(rows):
+        gather_calls.append(rows.shape[0])
+        return Rows(rows.shape[0] * tp)
+
+    def sp_padding(positions):
+        padding_sources.append(positions)
+        return padding
+
+    class Norm:
+        pass
+
+    class Layer:
+        use_moe = deferred
+        moe = NS(fuse_all_reduce=False)
+        input_layernorm = Norm()
+
+        def __call__(self, positions, hidden, residual, *, padding, **kwargs):
+            layer_calls.append((hidden.shape[0], kwargs.get("_shared_input")))
+            assert padding is (globals_padding if sequence_parallel else None)
+            attention_input = (
+                gather(hidden)[: positions.shape[0]] if sequence_parallel else hidden
+            )
+            assert attention_input.shape[0] == positions.shape[0], "RoPE token mismatch"
+            if kwargs.get("_defer_shared"):
+                return hidden, hidden, shared
+            return hidden, hidden
+
+        @staticmethod
+        def _add_for_residual(hidden, residual):
+            return hidden
+
+    globals_padding = padding
+    forward = function(
+        "vllm_sail/patch/_upstream/step5_small_kernels.py",
+        "Step5Model.forward",
+        {
+            "get_pp_group": lambda: NS(is_first_rank=first, is_last_rank=last),
+            "_step5_sp_padding": sp_padding,
+            "sp_shard": shard,
+            "sp_all_gather": gather,
+            "Step5RMSNorm": Norm,
+            "current_platform": NS(is_ppu=lambda: True),
+            "IntermediateTensors": dict,
+        },
+    )
+    positions = Rows(tokens)
+    model = NS(
+        use_sequence_parallel=sequence_parallel,
+        embed_input_ids=lambda _: Rows(tokens),
+        _cast_for_residual=lambda rows: rows,
+        start_layer=0,
+        end_layer=2,
+        layers=[Layer(), Layer()],
+    )
+    result = forward(
+        model,
+        None,
+        positions,
+        intermediate_tensors={"hidden_states": Rows(local_rows)},
+    )
+    assert layer_calls == [
+        (local_rows, None),
+        (local_rows, shared if deferred else None),
+    ]
+    assert padding_sources == ([positions] if sequence_parallel else [])
+    assert shard_calls == ([tokens] if sequence_parallel and first else [])
+    assert gather_calls == ([local_rows] * (2 + last) if sequence_parallel else [])
+    if last:
+        assert result.shape[0] == tokens
+    else:
+        assert result["hidden_states"].shape[0] == local_rows
+
+
+@pytest.mark.parametrize("has_extra", [False, True])
+def test_step5_soft_fp8_imports_with_triton_placeholder_and_real_libdevice(
+    tmp_path: pathlib.Path, has_extra: bool
+) -> None:
+    """soft_fp8 must import when tl is a placeholder without tl.extra."""
+    fake_site = tmp_path / "fake_site"
+    fake_site.mkdir()
+
+    (fake_site / "torch.py").write_text(
+        "class dtype: pass\nfloat16 = 'fp16'\nfloat8_e4m3fn = 'fp8'\n",
+        encoding="utf-8",
+    )
+
+    vllm_pkg = fake_site / "vllm"
+    for sub in (
+        vllm_pkg,
+        vllm_pkg / "models",
+        vllm_pkg / "models" / "step5",
+        vllm_pkg / "models" / "step5" / "common",
+        vllm_pkg / "models" / "step5" / "common" / "ops",
+    ):
+        sub.mkdir()
+        (sub / "__init__.py").write_text("", encoding="utf-8")
+
+    (vllm_pkg / "platforms.py").write_text(
+        "current_platform = object()\n", encoding="utf-8"
+    )
+    (
+        vllm_pkg / "models" / "step5" / "common" / "ops" / "indexer_norm_rope.py"
+    ).write_text(
+        "def _layer_norm_stats(*a, **kw): pass\ndef _rms_norm_variance(*a, **kw): pass\n",
+        encoding="utf-8",
+    )
+    (vllm_pkg / "models" / "step5" / "common" / "ops" / "summary_update.py").write_text(
+        "def _maximum(*a, **kw): pass\ndef _update_decode_values(*a, **kw): pass\n",
+        encoding="utf-8",
+    )
+
+    triton_utils_dir = vllm_pkg / "triton_utils"
+    triton_utils_dir.mkdir()
+    extra_block = (
+        "tl.extra = types.SimpleNamespace("
+        "cuda=types.SimpleNamespace(libdevice='REAL_CUDA_LIBDEVICE'))\n"
+        if has_extra
+        else ""
+    )
+    (triton_utils_dir / "__init__.py").write_text(
+        "import types\n"
+        "tl = types.ModuleType('triton.language')\n"
+        f"{extra_block}"
+        "tldevice = 'PLACEHOLDER_TLDEVICE'\n"
+        "def _jit(*args, **kwargs):\n"
+        "    if args and callable(args[0]):\n"
+        "        return args[0]\n"
+        "    return lambda fn: fn\n"
+        "triton = types.SimpleNamespace(jit=_jit)\n",
+        encoding="utf-8",
+    )
+
+    repo_root = pathlib.Path(__file__).resolve().parents[2]
+    check_code = (
+        "import json\n"
+        "from vllm_sail.models.step5.ops import soft_fp8\n"
+        "print(json.dumps({'libdevice': soft_fp8.libdevice}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", check_code],
+        cwd=str(tmp_path),
+        env={
+            **{k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONPATH": f"{fake_site}{os.pathsep}{repo_root}",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    result = json.loads(proc.stdout)
+    expected_libdevice = "REAL_CUDA_LIBDEVICE" if has_extra else "PLACEHOLDER_TLDEVICE"
+    assert result == {"libdevice": expected_libdevice}

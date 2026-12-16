@@ -371,7 +371,6 @@ def flash_attn_varlen_func(
             raise NotImplementedError("FA3 does not support mask_mod")
         if aux_tensors is not None:
             raise NotImplementedError("FA3 does not support aux_tensors")
-        # [Note]: Aone#75639039
         # PPU FA3 use max_seqlen_k to choose tile
         # max_seqlen_k is needed when cu_seqlens_k on prefill
         if cu_seqlens_k is None:

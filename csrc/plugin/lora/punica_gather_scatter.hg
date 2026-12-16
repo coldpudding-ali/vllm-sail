@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: Apache-2.0
+// Pure HGGC active-segment gather/scatter helper for Multi-LoRA SGMV.
+#include "punica_gather_scatter.h"
+#include "punica_ppu.h"
+
+#include <hggc_runtime.h>
+#include <stdint.h>
+
+namespace {
+
+struct ScopedDeviceGuard {
+  int prev_dev = -1;
+  bool switched = false;
+  hggcError_t err = hggcSuccess;
+
+  explicit ScopedDeviceGuard(int target_dev) {
+    err = hggcGetDevice(&prev_dev);
+    if (err != hggcSuccess) return;
+    if (prev_dev != target_dev) {
+      err = hggcSetDevice(target_dev);
+      if (err == hggcSuccess) {
+        switched = true;
+      }
+    }
+  }
+
+  ~ScopedDeviceGuard() {
+    if (switched && prev_dev >= 0) {
+      (void)hggcSetDevice(prev_dev);
+    }
+  }
+
+  ScopedDeviceGuard(const ScopedDeviceGuard&) = delete;
+  ScopedDeviceGuard& operator=(const ScopedDeviceGuard&) = delete;
+};
+
+__device__ __forceinline__ int64_t load_idx(const void* ptr, int64_t i,
+                                            int is_int64) {
+  return is_int64 ? reinterpret_cast<const int64_t*>(ptr)[i]
+                  : static_cast<int64_t>(
+                        reinterpret_cast<const int32_t*>(ptr)[i]);
+}
+
+template <bool kIsScatter>
+__global__ void active_segment_row_copy_kernel(
+    const uint8_t* __restrict__ src,
+    int64_t src_stride_bytes,
+    uint8_t* __restrict__ dst,
+    int64_t dst_stride_bytes,
+    const void* __restrict__ seg_indptr,
+    const void* __restrict__ seg_lens,
+    const void* __restrict__ lora_indices,
+    const void* __restrict__ token_indices_sorted,
+    int idx_is_int64,
+    int sorted_idx_is_int64,
+    int M_total,
+    int64_t row_bytes) {
+  const int s = blockIdx.x;
+  const int64_t lora_id = load_idx(lora_indices, s, idx_is_int64);
+  const int64_t seg_len = load_idx(seg_lens, s, idx_is_int64);
+  const int64_t seg_start = load_idx(seg_indptr, s, idx_is_int64);
+  // Overflow-free segment bounds check (safe even if seg_len == INT64_MAX):
+  if (lora_id < 0 || seg_start < 0 || seg_start >= M_total || seg_len <= 0) {
+    return;
+  }
+  const int64_t max_len = static_cast<int64_t>(M_total) - seg_start;
+  const int64_t eff_len = (seg_len <= max_len) ? seg_len : max_len;
+
+  for (int64_t off = blockIdx.y; off < eff_len; off += gridDim.y) {
+    const int64_t k = seg_start + off;
+    const int64_t orig_row =
+        load_idx(token_indices_sorted, k, sorted_idx_is_int64);
+    if (orig_row < 0 || orig_row >= M_total) continue;
+
+    const uint8_t* s_row = src + (kIsScatter ? k : orig_row) * src_stride_bytes;
+    uint8_t* d_row = dst + (kIsScatter ? orig_row : k) * dst_stride_bytes;
+
+    const bool aligned16 =
+        ((row_bytes & 15) == 0) &&
+        ((reinterpret_cast<uintptr_t>(s_row) & 15) == 0) &&
+        ((reinterpret_cast<uintptr_t>(d_row) & 15) == 0);
+    if (aligned16) {
+      const int64_t n_vec = row_bytes >> 4;
+      const uint4* sv = reinterpret_cast<const uint4*>(s_row);
+      uint4* dv = reinterpret_cast<uint4*>(d_row);
+      for (int64_t j = threadIdx.x; j < n_vec; j += blockDim.x) {
+        dv[j] = sv[j];
+      }
+    } else {
+      const int64_t n_u16 = row_bytes >> 1;
+      const uint16_t* su = reinterpret_cast<const uint16_t*>(s_row);
+      uint16_t* du = reinterpret_cast<uint16_t*>(d_row);
+      for (int64_t j = threadIdx.x; j < n_u16; j += blockDim.x) {
+        du[j] = su[j];
+      }
+    }
+  }
+}
+
+template <bool kIsScatter>
+int launch_active_segment_copy(
+    int device_id,
+    void* stream,
+    const void* src,
+    int64_t src_stride_m,
+    void* dst,
+    int64_t dst_stride_m,
+    const void* seg_indptr,
+    const void* seg_lens,
+    const void* lora_indices,
+    const void* token_indices_sorted,
+    int idx_is_int64,
+    int sorted_idx_is_int64,
+    int num_segs,
+    int M_total,
+    int cols,
+    int elem_bytes) {
+  if (num_segs <= 0 || M_total <= 0 || cols <= 0) return PPU_PUNICA_OK;
+  if (!src || !dst || !seg_indptr || !seg_lens || !lora_indices ||
+      !token_indices_sorted) {
+    return PPU_PUNICA_ERR_INVALID_ARG;
+  }
+  if ((elem_bytes != 2 && elem_bytes != 4) || src_stride_m < cols ||
+      dst_stride_m < cols) {
+    return PPU_PUNICA_ERR_INVALID_ARG;
+  }
+  ScopedDeviceGuard guard(device_id);
+  if (guard.err != hggcSuccess) {
+    return PPU_PUNICA_ERR_RUNTIME;
+  }
+  const dim3 grid(static_cast<unsigned int>(num_segs), 4u, 1u);
+  const dim3 block(256u, 1u, 1u);
+  active_segment_row_copy_kernel<kIsScatter>
+      <<<grid, block, 0, static_cast<hggcStream_t>(stream)>>>(
+          reinterpret_cast<const uint8_t*>(src),
+          src_stride_m * elem_bytes,
+          reinterpret_cast<uint8_t*>(dst),
+          dst_stride_m * elem_bytes,
+          seg_indptr,
+          seg_lens,
+          lora_indices,
+          token_indices_sorted,
+          idx_is_int64,
+          sorted_idx_is_int64,
+          M_total,
+          static_cast<int64_t>(cols) * elem_bytes);
+  return (hggcGetLastError() == hggcSuccess) ? PPU_PUNICA_OK
+                                             : PPU_PUNICA_ERR_RUNTIME;
+}
+
+}  // namespace
+
+extern "C" int ppu_punica_gather_active_segments(
+    int device_id,
+    void* stream,
+    const void* src,
+    int64_t src_stride_m,
+    void* dst,
+    int64_t dst_stride_m,
+    const void* seg_indptr,
+    const void* seg_lens,
+    const void* lora_indices,
+    const void* token_indices_sorted,
+    int idx_is_int64,
+    int sorted_idx_is_int64,
+    int num_segs,
+    int M_total,
+    int cols,
+    int elem_bytes) {
+  return launch_active_segment_copy<false>(
+      device_id, stream, src, src_stride_m, dst, dst_stride_m, seg_indptr,
+      seg_lens, lora_indices, token_indices_sorted, idx_is_int64,
+      sorted_idx_is_int64, num_segs, M_total, cols, elem_bytes);
+}
+
+extern "C" int ppu_punica_scatter_active_segments(
+    int device_id,
+    void* stream,
+    const void* src,
+    int64_t src_stride_m,
+    void* dst,
+    int64_t dst_stride_m,
+    const void* seg_indptr,
+    const void* seg_lens,
+    const void* lora_indices,
+    const void* token_indices_sorted,
+    int idx_is_int64,
+    int sorted_idx_is_int64,
+    int num_segs,
+    int M_total,
+    int cols,
+    int elem_bytes) {
+  return launch_active_segment_copy<true>(
+      device_id, stream, src, src_stride_m, dst, dst_stride_m, seg_indptr,
+      seg_lens, lora_indices, token_indices_sorted, idx_is_int64,
+      sorted_idx_is_int64, num_segs, M_total, cols, elem_bytes);
+}

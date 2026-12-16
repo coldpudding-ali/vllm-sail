@@ -239,8 +239,5 @@ def test_ignored_kv_scale_preserves_string_name(install_loader):
     )
     assert model.load_weights(
         [(ignored_name, object()), (ordinary_name, object())]
-    ) == {
-        ignored_name,
-        ordinary_name,
-    }
+    ) == {ordinary_name}
     assert classified.count(ignored_name) == 1

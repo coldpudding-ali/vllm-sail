@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Short-context eager warmup must initialize the captured indexer path."""
 
+from functools import wraps
 from types import SimpleNamespace as NS
 
 import pytest
@@ -99,6 +100,10 @@ def harness(modules, patch_utils_module):
         "vllm.v1.worker.gpu.spec_decode.dflash.speculator",
         DFlashSpeculator=DFlashSpeculator,
     )
+
+    state.native_capture = Manager.capture
+    modules("vllm.envs", VLLM_MOE_ROUTING_SIMULATION_STRATEGY="")
+
     state.speculator_cls = DFlashSpeculator
     relative = "vllm_sail/patch/enhancement/models/deepseek_v4_graph_warmup.py"
     load_patch(relative)
@@ -133,6 +138,51 @@ def test_non_ppu_keeps_original_behavior(harness):
     with pytest.raises(RuntimeError, match="STREAM_CAPTURE_UNSUPPORTED"):
         runner.capture()
     assert state.calls == 0
+
+
+@pytest.mark.parametrize("uniform", [False, True], ids=["routing", "uniform"])
+def test_uniform_simulation_captures_in_inference_mode(modules, harness, uniform):
+    """Uniform routing re-binds upstream's capture so each new graph gets its RNG."""
+    state, runner, run = harness
+
+    def inference_mode():
+        def decorate(fn):
+            @wraps(fn)
+            def wrapped(*args, **kwargs):
+                state.inference = True
+                try:
+                    return fn(*args, **kwargs)
+                finally:
+                    state.inference = False
+
+            return wrapped
+
+        return decorate
+
+    def uniform_capture(self, *args, **kwargs):
+        assert state.inference
+        state.uniform_calls += 1
+        return state.native_capture(self, *args, **kwargs)
+
+    state.uniform_calls = 0
+    state.inference = False
+    modules("torch", inference_mode=inference_mode)
+    modules(
+        "vllm.envs",
+        VLLM_MOE_ROUTING_SIMULATION_STRATEGY="fused_uniform_random" if uniform else "",
+    )
+    modules(
+        "vllm_sail.patch._upstream.simulated_router_graphs",
+        capture=inference_mode()(uniform_capture),
+    )
+
+    runner.capture()
+
+    assert state.calls == 2
+    assert state.uniform_calls == int(uniform)
+    assert not state.inference
+    run()
+    assert state.calls == 2
 
 
 def test_long_context_warmup_does_not_duplicate_projection(harness):

@@ -21,7 +21,10 @@ from vllm.platforms import current_platform
 from vllm_sail.models.deepseek_v41.flashmla import DeepseekV41FlashMLAAttention
 from vllm_sail.patch.utils import PATCH_MARKER, patch
 
-logger = init_logger(__name__)
+# vLLM's dictConfig only configures the "vllm" subtree; a "vllm_sail.*" logger
+# has no handler and drops INFO records, which would hide the attention-class
+# ledger line every A/B run relies on.
+logger = init_logger(f"vllm.ppu.{__name__}")
 
 _MODULE = "vllm.models.deepseek_v41.nvidia.model"
 _TARGET = f"{_MODULE}._select_dsv4_attn_cls"
@@ -41,9 +44,29 @@ _TARGET = f"{_MODULE}._select_dsv4_attn_cls"
 )
 def _select_dsv4_attn_cls(vllm_config):
     original = getattr(_select_dsv4_attn_cls, PATCH_MARKER)[_TARGET]
+
+    # PPU MODIFICATION: begin
+    # INT8 W8A8 weights always use integer KV; other weights retain the existing floating-point switches.
+    import vllm_sail.envs as ppu_envs
+    from vllm_sail.models.deepseek_v41.kv_mode import (
+        direct_int_kv_enabled,
+        nvfp4_kv_enabled,
+    )
+
     selected = original(vllm_config)
     if not current_platform.is_ppu():
         return selected
+
+    direct_int = direct_int_kv_enabled(vllm_config)
+    nvfp4 = nvfp4_kv_enabled(vllm_config)
+    # Integer/NVFP4 encoding must not silently fall back; disabling the main switch or using legacy MXFP8 still permits the baseline.
+    fused_requested = (
+        (direct_int or nvfp4)
+        and ppu_envs.VLLM_SAIL_FUSED_NORM_ROPE_ATTN
+        and ppu_envs.VLLM_SAIL_PPU_KV_MXFP8
+    )
+    mode = "DIRECT_INT_KV" if direct_int else "NVFP4_KV"
+    # PPU MODIFICATION: end
 
     # Lazy import: keeps patch installation cheap and guarantees a baseline
     # wheel (b1b0e1f, no fused API) can never crash at import time.
@@ -74,12 +97,22 @@ def _select_dsv4_attn_cls(vllm_config):
                 gate_report,
             )
             return PPUDeepseekV4MegaAttnAttention
+        # PPU MODIFICATION: begin
+        if fused_requested:
+            raise ValueError(f"{mode} startup rejected: {gate_report}")
+        # PPU MODIFICATION: end
         logger.info_once(
             "[vllm_sail] DSV4.1 fused norm-rope gate closed (%s); "
             "falling back to the baseline attention class",
             gate_report,
         )
 
+    # PPU MODIFICATION: begin
+    if fused_requested:
+        raise ValueError(
+            f"{mode} startup rejected: unsupported attention class {selected.__name__}"
+        )
+    # PPU MODIFICATION: end
     if selected in (UpstreamFlashMLAAttention, UpstreamMegaAttnAttention):
         return DeepseekV41FlashMLAAttention
     return selected

@@ -1,6 +1,6 @@
 schema_version: ppu-test-policy/v1
 model_id: Qwen/Qwen3.8-27B
-recipe: tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml
+recipe: recipes/models/Qwen/Qwen3.8-27B.yaml
 hardware: zhenwu_m890
 tiers:
   fast_sanity:

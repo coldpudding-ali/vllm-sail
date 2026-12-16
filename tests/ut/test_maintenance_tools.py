@@ -140,6 +140,30 @@ def test_patch_loader_keeps_errors_and_returns_a_snapshot(monkeypatch, failure):
     assert calls == ["register"]
 
 
+def test_patch_loader_calls_platform_register_before_register_out_of_tree(monkeypatch):
+    monkeypatch.setattr(_common.importlib.util, "find_spec", lambda name: object())
+    records = [object()]
+    calls = []
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_sail",
+        SimpleNamespace(
+            register=lambda: (
+                calls.append("register") or "vllm_sail.platform.PPUPlatform"
+            ),
+            register_out_of_tree=lambda: calls.append("register_out_of_tree"),
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules, "vllm_sail.patch", SimpleNamespace(PATCH_REGISTRY=records)
+    )
+    loaded = _common.load_patch_records("test")
+    assert loaded == records
+    assert loaded is not records
+    assert calls == ["register", "register_out_of_tree"]
+
+
 def test_check_patch_drift_distinguishes_known_soft_drift_from_incremental_drift(
     tmp_path, monkeypatch, capsys
 ):

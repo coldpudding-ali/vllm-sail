@@ -1,6 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """PPU port of vLLM's DeepSeek V4.1 FlashMLA mega-attention layer.
 
+INT8 checkpoints always use INT8 wo_a: SM80 Prefill/Decode requests -4096
+output (Prefill requires FlashMLA-for-sail PR#108/#112 or later), passing INT8
+activations and FP32 [T,G,1] scales to the existing INT8 GEMM without a BF16 weight mirror.
+SM89 retains FP8 boundary conversion; both token segments in mixed steps share the INT8 buffer contract.
+
+The v1.1/PR#59 notes below describe only non-INT8 checkpoint paths.
+
 Upstream ``DeepseekV4MegaAttnAttention`` (SM100/CUDA) fuses Q RoPE, sparse
 attention, the output's inverse RoPE and its FP8 cast into one launch of
 ``torch.ops._flashmla_C.fused_norm_rope_attn_rope_cast_{fwd,decode}``.
@@ -11,20 +18,18 @@ through ``flash_mla_cuda``). This module mirrors the upstream layer for PPU:
 
 * kernel entry points come from ``flash_mla`` (lazy import; a baseline wheel
   without the fused API never breaks module import or the selector);
-* the PPU API allocates and *returns* ``(out_fp8, out_sf, ...)`` instead of
+* the PPU API allocates and *returns* ``(out_data, out_sf, ...)`` instead of
   writing in place into caller-provided buffers, so results are copied into
   the pre-allocated ``QuantizedActivation`` token slices (``copy_`` is
   element-correct even when the per-chunk aligned strides differ). The scale
   format follows the loaded ``wo_a`` or the existing
   ``VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE`` override;
-* ``backend_cls`` stays ``FLASHMLA_SPARSE_DSV41`` (identical metadata and KV
-  geometry per upstream's own note) and ``packed_kv_cache_dtype`` defaults to
-  ``fp8_ds_mla``: the fused decode kernel reads the 528B V4.1 MXFP8 record for
-  both caches (enabled by the ``dsv41_kv_record`` patch). Opt-in
-  ``VLLM_SAIL_PPU_KV_NVFP4=1`` resolves it to ``nvfp4_ds_mla`` instead, which
-  keeps the 528B SWA record and stores only the *compressed* cache as 288B
-  NVFP4 — the kernel accepts 288B for ``extra_k_cache`` alone and hard-checks
-  528B for the main cache;
+* ``backend_cls`` stays ``FLASHMLA_SPARSE_DSV41`` (metadata and KV geometry are unchanged).
+  When ``uses_int8_w8a8(vllm_config)`` is True, the ``fp8_ds_mla`` raw-byte
+  allocator binds INT8 SWA / ratio=2 INT4 compressed; False retains floating-point KV,
+  defaulting to MXFP8/528B for both SWA and compressed KV. Explicitly enabling
+  ``VLLM_SAIL_PPU_KV_NVFP4`` (or a legacy alias) selects compressed NVFP4/288B.
+  Device capability only checks whether the mode can run; it does not choose the KV type;
 * capability gate mirrors the kernel's own hard check: PPU and
   ``(major, minor) in {(8, 0), (8, 9)}`` (PR#54
   csrc/api/fused_norm_rope_attn_rope_cast_fwd.cpp ``TORCH_CHECK``); arch
@@ -79,7 +84,7 @@ n_wv_group / weight.shape / data.shape — never a silent 1-group slice.
 PR#59 output scale arms (FlashMLA-for-sail 7bce34f, "add channel-wise output and
 runtime format selection"): PR#59 keeps every public Python signature and adds a
 second output FP8 scale format, chosen at call time by ``num_per_channels``.
-``out_fp8``'s physical layout is unchanged in both arms (32-element chunks
+``out_data``'s physical layout is unchanged in both arms (32-element chunks
 interleaved across the 8 heads of a WV group); only the scale differs.
 
 * packed per-32 scales — the PR#54 contract:
@@ -107,7 +112,7 @@ On M890 with channelwise DeepGEMM FP8 einsum available, a loaded per-channel FP8
 both operands and their FP32 scales directly.
 
 Selection is gated by ``fused_gate`` (env switch, KV-record switch, platform,
-capability, the opt-in NVFP4 and per-token-scale capability checks, the NVFP4
+capability, the weight-selected NVFP4 and per-token-scale capability checks, the NVFP4
 top-k check, wheel capability probe, V4.1 head/group topology); the selector
 patch in ``vllm_sail/patch/enhancement/models/deepseek_v41.py`` logs which gate
 closed when the class is not chosen.
@@ -116,9 +121,12 @@ closed when the class is not chosen.
 from __future__ import annotations
 
 import importlib.util
+import os
 from dataclasses import replace
+from functools import lru_cache
 
 import torch
+import vllm.models.deepseek_v41.nvidia.flash_mla_mega_attn as _upstream_mega
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
@@ -126,6 +134,7 @@ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8DynamicTokenSym,
+    kInt8DynamicTokenSym,
 )
 from vllm.models.deepseek_v41.common.ops import (
     combine_topk_swa_indices,
@@ -146,8 +155,15 @@ from vllm.utils.math_utils import round_up
 from vllm.v1.worker.workspace import current_workspace_manager
 
 import vllm_sail.envs as ppu_envs
+from vllm_sail.models.deepseek_v41.kv_mode import (
+    direct_int_kv_enabled,
+    nvfp4_kv_enabled,
+)
 
-logger = init_logger(__name__)
+# vLLM's dictConfig only configures the "vllm" subtree; a "vllm_sail.*" logger
+# has no handler and drops INFO records, which would hide the fused-gate and
+# O_PROJ ledger lines every A/B run relies on.
+logger = init_logger(f"vllm.ppu.{__name__}")
 
 #: PPU capabilities the PR#54 fused kernels accept (kernel-side TORCH_CHECK:
 #: major == 8 && (minor == 0 || minor == 9); minor 9 -> arch 89, else 80).
@@ -165,6 +181,31 @@ _PPU_EINSUM_RECIPE = (1, 1, 32)
 #: the kernel's ``num_per_channels`` must equal that row's width (8 * 512).
 _PER_TOKEN_SCALE_GROUP = WV_GROUP_SIZE * _HEAD_DIM_V
 
+
+def _guard_per_channel_scale_permutation():
+    """Skip the packed per-chunk gather on per-output-channel wo_a scales.
+
+    Upstream's mega ``__init__`` permutes ``wo_a.weight_scale`` with
+    ``o_fused_chunk_permutation``, which encodes the SM100 DeepGEMM packed
+    UE8M0 layout (one int32 per 32-dim chunk on the K axis, 128 entries on
+    dim=1). PPU INT8/FP8 channelwise checkpoints keep ``wo_a.weight_scale``
+    per output channel (``[d_proj_out, 1]``); a K-side gather cannot change a
+    scale indexed by the untouched axis, and upstream's 128-long index would
+    turn the ``[rows, 1]`` parameter into ``[rows, 128]``, which then fails in
+    the weight loader (``copy_`` broadcast error). Return the replaced
+    function so the caller can restore it.
+    """
+    original = _upstream_mega.permute_on_load
+
+    def permute_on_load(param, perm, dim):
+        if param.dim() > dim and param.shape[dim] == 1:
+            return None
+        return original(param, perm, dim)
+
+    _upstream_mega.permute_on_load = permute_on_load
+    return original
+
+
 _API = None  # lazy flash_mla.fused_norm_rope_attn_rope_cast module handle
 
 
@@ -176,6 +217,11 @@ def _fused_api():
 
         _API = flash_mla.fused_norm_rope_attn_rope_cast
     return _API
+
+
+def _direct_int_kv(vllm_config) -> bool:
+    """Share the selector's weight quantization predicate; do not default by device capability."""
+    return direct_int_kv_enabled(vllm_config)
 
 
 def _per_token_scale(channelwise_o_proj: bool = False) -> bool:
@@ -210,6 +256,17 @@ def _output_scale_args(channelwise_o_proj: bool = False) -> dict:
     }
 
 
+def _mxfp8_kv_view(cache: torch.Tensor) -> torch.Tensor:
+    """Declare MXFP8 main-cache encoding while preserving data, scale bytes and page strides."""
+    if cache.shape[-1] != 528 or cache.dtype not in (torch.uint8, torch.float8_e4m3fn):
+        raise ValueError(
+            "MegaAttn main KV must use 528B MXFP8 records, "
+            f"got shape={tuple(cache.shape)} dtype={cache.dtype}"
+        )
+    # Since PR87, uint8 no longer implies FP8; same-width views do not convert record scale bytes.
+    return cache.view(torch.float8_e4m3fn) if cache.dtype == torch.uint8 else cache
+
+
 def _call_fused(entry: str, **kwargs):
     """Call a fused entry point, naming the wheel requirement on a format error.
 
@@ -220,6 +277,13 @@ def _call_fused(entry: str, **kwargs):
     try:
         return getattr(_fused_api(), entry)(**kwargs)
     except RuntimeError as exc:
+        if kwargs.get("num_per_channels", 0) < 0 and "num_per_channels" in str(exc):
+            raise RuntimeError(
+                "Direct INT8 output requires FlashMLA-for-sail "
+                f"{'Prefill PR#108/#112' if entry == 'prefill' else 'Decode PR#90'} "
+                "or later; "
+                f"the installed library rejected num_per_channels={kwargs['num_per_channels']}."
+            ) from exc
         per_token = kwargs.get("num_per_channels") == _PER_TOKEN_SCALE_GROUP
         if per_token and "num_per_channels" in str(exc):
             raise RuntimeError(
@@ -269,8 +333,16 @@ def _dequant_fused_output(data: torch.Tensor, scale: torch.Tensor) -> torch.Tens
     # fused kernel's use_packed_ue8m0=True output use on both SM100 and PPU.
     scale_bytes = scale.contiguous().view(torch.uint8)  # [T, G, D//32]
     scale_f32 = scale_bytes.view(torch.float8_e8m0fnu).to(torch.float32)
-    scale_expanded = scale_f32.repeat_interleave(_QUANT_GROUP, dim=-1)  # [T,G,D]
-    return (data.to(torch.float32) * scale_expanded).to(torch.bfloat16)
+    # Broadcast over the existing 32-dim groups without materializing a [T,G,D] FP32 scale tensor.
+    # Split only the last dimension; retain WV ordering, FP32 multiplication and one final BF16 rounding.
+    blocks = data.to(torch.float32).reshape(
+        tokens, groups, dim // _QUANT_GROUP, _QUANT_GROUP
+    )
+    return (
+        (blocks * scale_f32.unsqueeze(-1))
+        .reshape(tokens, groups, dim)
+        .to(torch.bfloat16)
+    )
 
 
 #: ``wo_a.weight_scale`` layouts; see :func:`_wo_a_scale_mode`.
@@ -323,6 +395,135 @@ def _dequant_fp8_per_channel(weight: torch.Tensor, scale: torch.Tensor) -> torch
     )
 
 
+def _int8_grouped_wo_a(
+    o: torch.Tensor,
+    o_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+) -> torch.Tensor:
+    """Consume INT8 activations and FP32 row scales without dequantization, quantization or repeated RoPE."""
+    if o.ndim != 3 or o.dtype != torch.int8:
+        raise AssertionError("INT8 wo_a requires a 3D INT8 activation")
+    tokens, groups, dim = o.shape
+    if (
+        groups == 0
+        or o_scale.dtype != torch.float32
+        or o_scale.shape != (tokens, groups, 1)
+        or weight.dtype != torch.int8
+        or weight.ndim != 2
+        or weight.shape[1] != dim
+        or weight.shape[0] % groups
+        or weight_scale.dtype != torch.float32
+        or weight_scale.numel() != weight.shape[0]
+    ):
+        raise AssertionError(
+            "INT8 wo_a requires a 2D INT8 weight and FP32 per-row scales"
+        )
+    rank = weight.shape[0] // groups
+    z = torch.empty((tokens, groups, rank), dtype=torch.bfloat16, device=o.device)
+    if tokens == 0:
+        return z
+    # Lazily register the existing INT8 custom op; make slices contiguous after removing padding groups.
+    from vllm_sail.models.deepseek_v4.ops.o_proj import (  # noqa: F401
+        deepseek_v4_int8_einsum,
+    )
+
+    torch.ops.vllm.deepseek_v4_int8_einsum(
+        o.contiguous(),
+        o_scale.contiguous(),
+        weight.reshape(groups, rank, dim),
+        weight_scale.reshape(groups, rank, 1),
+        z,
+        "bhr,hdr->bhd",
+        [1, 1, dim],
+    )
+    return z
+
+
+@lru_cache(maxsize=16)
+def _probe_int8_flashmla(
+    prefill, decode, device_index: int, pid: int
+) -> tuple[bool, str]:
+    """Probe INT8 kernels instead of relying on matching API names.
+
+    Cache results by process, device, and actual kernel entry points.
+    """
+    stage = "allocation"
+    try:
+        with torch.cuda.device(device_index), torch.no_grad():
+            device = torch.device("cuda", device_index)
+            q = torch.ones((1, 64, 512), dtype=torch.bfloat16, device=device)
+            positions = torch.zeros(1, dtype=torch.int32, device=device)
+            cos_sin = torch.zeros((1, 64), dtype=torch.float32, device=device)
+            cos_sin[:, :32] = 1
+            common = dict(
+                enable_q_norm=False,
+                rms_norm_eps=0.0,
+                token_positions=positions,
+                is_rope_neox_style=False,
+                rope_dim=_ROPE_DIM,
+                cos_sin_cache=cos_sin,
+                n_wv_group=8,
+                q=q,
+                sm_scale=_HEAD_DIM_V**-0.5,
+                d_v=_HEAD_DIM_V,
+            )
+            main = torch.zeros((1, 128, 1, 528), dtype=torch.int8, device=device)
+            main[..., 512:] = 127
+            extra = torch.zeros((1, 64, 1, 288), dtype=torch.int8, device=device)
+            # INT4 E4M3 encodes scale=1 as 0x38, not the INT8 UE8M0 value.
+            extra[..., 256:] = 0x38
+            prefill_args = dict(
+                kv=torch.ones((64, 1, 512), dtype=torch.bfloat16, device=device),
+                indices=torch.zeros((1, 1, 128), dtype=torch.int32, device=device),
+            )
+            decode_args = dict(
+                k_cache=main,
+                indices_in_kvcache=torch.zeros(
+                    (1, 128), dtype=torch.int32, device=device
+                ),
+                extra_k_cache=extra,
+                extra_indices_in_kvcache=torch.zeros(
+                    (1, 512), dtype=torch.int32, device=device
+                ),
+            )
+            # Prefill and ordinary decode require -4096;
+            # packed INT4 decode also requires -32.
+            for probe_stage, entry, args, granularity in (
+                ("prefill", prefill, prefill_args, -_PER_TOKEN_SCALE_GROUP),
+                ("decode", decode, decode_args, -_PER_TOKEN_SCALE_GROUP),
+                ("packed decode", decode, decode_args, -_QUANT_GROUP),
+            ):
+                stage = probe_stage
+                packed = granularity == -_QUANT_GROUP
+                result = entry(
+                    **common,
+                    **args,
+                    num_per_channels=granularity,
+                    use_tma_aligned_col_major_sf=packed,
+                    round_sf=packed,
+                    use_packed_ue8m0=packed,
+                )
+                torch.cuda.synchronize(device_index)
+                data, scale = result[:2]
+                expected_scale = (1, 8, 32 if packed else 1)
+                if (
+                    data.dtype != torch.int8
+                    or tuple(data.shape) != (1, 8, _PER_TOKEN_SCALE_GROUP)
+                    or scale.dtype != (torch.int32 if packed else torch.float32)
+                    or tuple(scale.shape) != expected_scale
+                    or data.device != device
+                    or scale.device != device
+                ):
+                    raise RuntimeError("INT8 output data/scale contract mismatch")
+    except Exception as exc:  # noqa: BLE001 - fail closed with startup diagnostics
+        return False, (
+            f"gate-wheel-int8: FlashMLA INT8 {stage} probe failed: {exc!r}; "
+            "requires Prefill PR#108/#112 and Decode PR#90 or later"
+        )
+    return True, "FlashMLA INT8 prefill/decode capabilities verified"
+
+
 def fused_gate(vllm_config) -> tuple[bool, str]:
     """Whether the PPU fused norm-rope path may serve this configuration.
 
@@ -338,10 +539,37 @@ def fused_gate(vllm_config) -> tuple[bool, str]:
             "gate-kvrecord: VLLM_SAIL_PPU_KV_MXFP8=0 selects the 584B V4 "
             "record; the fused decode kernel only reads the 528B V4.1 record"
         )
-    # Opt-in NVFP4 *compressed* record. The MXFP8 requirement above already
-    # covers the SWA side: the kernel hard-checks 528B for the main cache and
-    # only accepts 288B for extra_k_cache.
-    nvfp4 = ppu_envs.VLLM_SAIL_PPU_KV_NVFP4
+    # Select compressed records by weight quantization; SWA still requires the 528B main record above.
+    direct_int = _direct_int_kv(vllm_config)
+    nvfp4 = nvfp4_kv_enabled(vllm_config)
+    if direct_int:
+        if _per_token_scale():
+            return (
+                False,
+                "gate-direct-int-conflict: integer KV does not support floating-point per-token output",
+            )
+        parallel = vllm_config.parallel_config
+        model_parallel = {
+            name: getattr(parallel, name, 1)
+            for name in (
+                "tensor_parallel_size",
+                "pipeline_parallel_size",
+                "prefill_context_parallel_size",
+                "decode_context_parallel_size",
+            )
+        }
+        if any(size != 1 for size in model_parallel.values()):
+            # Allow all parallel dimensions; packed eligibility depends on actual heads per rank.
+            # Historical TP results do not verify PCP/DCP on devices; format first to avoid unhashable arguments.
+            logger.warning_once(
+                f"direct INT KV remains enabled with {model_parallel}; "
+                "the packed path depends on heads per rank; verify accuracy and performance for this topology separately"
+            )
+        if getattr(vllm_config, "kv_transfer_config", None) is not None:
+            return (
+                False,
+                "gate-direct-int-connector: direct does not support external KV connectors",
+            )
     if not current_platform.is_ppu():
         return False, "gate-platform: not PPU"
     if getattr(vllm_config, "lora_config", None) is not None:
@@ -352,9 +580,11 @@ def fused_gate(vllm_config) -> tuple[bool, str]:
     cap = current_platform.get_device_capability()
     if cap is None or (cap.major, cap.minor) not in _PPU_FUSED_CAPABILITIES:
         return False, f"gate-cap: capability {cap} not in {_PPU_FUSED_CAPABILITIES}"
+    if direct_int and (cap.major, cap.minor) != (8, 0):
+        return False, "gate-direct-int-cap: direct INT KV supports SM80 only"
     if nvfp4 and (cap.major, cap.minor) != (8, 9):
         return False, (
-            f"gate-nvfp4-cap: VLLM_SAIL_PPU_KV_NVFP4=1 needs capability 8.9 "
+            f"gate-nvfp4-cap: selected NVFP4 KV needs capability 8.9 "
             f"(ZW-M890P), got {cap.major}.{cap.minor}; the 288B NVFP4 record is "
             f"written with the e2m1 PTX conversion, which SAIL supports on 8.9 "
             f"only"
@@ -418,12 +648,22 @@ def fused_gate(vllm_config) -> tuple[bool, str]:
                 f"of 8; the fused decode kernel's FP4 extra-cache path "
                 f"requires topk % 8 == 0"
             )
+    if direct_int:
+        try:
+            ok, report = _probe_int8_flashmla(
+                api.prefill, api.decode, torch.cuda.current_device(), os.getpid()
+            )
+        except Exception as exc:  # noqa: BLE001 - keep device errors inside the gate
+            return False, f"gate-wheel-int8: unable to probe FlashMLA: {exc!r}"
+        if not ok:
+            return False, report
     return True, (
         f"all gates open: cap={cap.major}.{cap.minor} tp={tp_size} "
         f"local_heads={n_local_heads} padded_heads="
         f"{64 if n_local_heads <= 64 else 128} "
-        f"compressed_kv={'nvfp4_288B' if nvfp4 else 'mxfp8_528B'} "
-        f"output_scale={'per_token_fp32' if per_token else 'auto'}"
+        f"compressed_kv={'int8_528B_or_int4_288B' if direct_int else ('nvfp4_288B' if nvfp4 else 'mxfp8_528B')} "
+        f"output_scale={'int8_per_token' if direct_int else ('per_token_fp32' if per_token else 'auto')} "
+        f"direct_int_kv={'int8_swa_int4_ratio2' if direct_int else 'off'}"
     )
 
 
@@ -437,7 +677,7 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
     # the class straight to the runner (attention.py get_attn_backend), which
     # groups by full_cls_name and never consults that list; get_invalid_reasons
     # is only called by the ROCm platform. fused_gate is therefore the
-    # authoritative guard for the opt-in NVFP4 compressed record below.
+    # authoritative guard for the weight-selected NVFP4 compressed record below.
     backend_cls = DeepseekV4FlashMLABackend
 
     def forward_mqa(
@@ -477,7 +717,24 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 output.scale[num_tokens:].zero_()
 
     def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
+        config = args[0] if args else kwargs["vllm_config"]
+        # Resolve and pin the mode before the parent constructor reads packed_kv_cache_dtype.
+        self._direct_int_kv = _direct_int_kv(config)
+        self._nvfp4_kv = nvfp4_kv_enabled(config)
+        if self._direct_int_kv or self._nvfp4_kv:
+            ok, report = fused_gate(config)
+            if not ok:
+                mode = "DIRECT_INT_KV" if self._direct_int_kv else "NVFP4_KV"
+                raise ValueError(f"{mode} startup rejected: {report}")
+        # v1.2: a V4.1 W8A8 checkpoint keeps ``wo_a.weight_scale`` per output
+        # channel, which the inherited constructor's packed-UE8M0 chunk gather
+        # would break (see _guard_per_channel_scale_permutation). The guard is
+        # installed only for the duration of that constructor.
+        original_permute = _guard_per_channel_scale_permutation()
+        try:
+            super().__init__(*args, **kwargs)
+        finally:
+            _upstream_mega.permute_on_load = original_permute
         self._uses_channelwise_o_proj = False
         # v1.1: the inherited __init__ computed the recipe from the device
         # capability, which on PPU (major 8 <= 9) yields (1, 128, 128) — the
@@ -486,16 +743,35 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         # baseline V4.1 class hardcodes).
         self._einsum_recipe = _PPU_EINSUM_RECIPE
         self._tma_aligned_scales = False
-        if ppu_envs.VLLM_SAIL_PPU_KV_NVFP4:
+        if self._direct_int_kv:
+            if self.kv_cache_dtype != "fp8_ds_mla" or not self.kv_mxfp8:
+                raise ValueError(
+                    "direct INT KV requires the fp8_ds_mla raw-byte allocator"
+                )
+            self.compressed_bytes_per_token = 288 if self.compress_ratio == 2 else 528
+            self.swa_cache_layer._direct_int_kv = True
+            self._kv_encoding = (
+                "int4_e4m3_per16" if self.compress_ratio == 2 else "int8_ue8m0_per32"
+            )
+            logger.info_once(
+                "[vllm_sail] DIRECT_INT_KV binding mode: SWA=INT8/528B "
+                "compressed_ratio=%d bytes=%d; preserve physical paging and source sharing",
+                self.compress_ratio,
+                self.compressed_bytes_per_token,
+            )
+        if self._nvfp4_kv:
+            if self.kv_cache_dtype != "nvfp4_ds_mla" or not self.kv_mxfp8:
+                raise ValueError(
+                    "NVFP4 KV requires nvfp4_ds_mla and the 528B SWA main record"
+                )
             logger.warning_once(
-                "[vllm_sail] NVFP4 compressed KV opted in (288B instead of "
+                "[vllm_sail] NVFP4 compressed KV selected (288B instead of "
                 "528B): the record is lossy and its PPU write/gather Triton "
                 "kernels are not device-verified yet. The mixed widths also "
                 "raise the SWA packed block-stride alignment to "
                 "lcm(528,288)=3168, which can make the H64 packed decode fast "
                 "path ineligible (it requires stride_kv_s_kv == "
-                "page_block_size*528). Re-measure accuracy and decode latency "
-                "against the 528B arm."
+                "page_block_size*528). Verify accuracy and decode latency separately for the current weight configuration."
             )
         if _per_token_scale():
             logger.warning_once(
@@ -514,21 +790,116 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
 
     @property
     def packed_kv_cache_dtype(self):
-        # Default: both the SWA and the compressed cache keep the 528B V4.1
-        # MXFP8 record the fused decode kernel reads. Opt-in
-        # VLLM_SAIL_PPU_KV_NVFP4=1 resolves an unspecific --kv-cache-dtype to
-        # nvfp4_ds_mla, which keeps that SWA record and stores the compressed
-        # cache as 288B NVFP4 (upstream models/deepseek_v41/attention.py:
-        # compressed_bytes_per_token). The kernel accepts 288B only for
-        # extra_k_cache, never for the main cache, so the SWA side is unchanged.
-        if ppu_envs.VLLM_SAIL_PPU_KV_NVFP4:
-            return "nvfp4_ds_mla"
-        return "fp8_ds_mla"
+        # Use the mode pinned before construction; do not reread a different KV encoding from the environment.
+        # INT KV uses the fp8_ds_mla raw-byte allocator.
+        # Non-INT8 weights default to MXFP8/528B; explicit NVFP4 opt-in
+        # uses nvfp4_ds_mla (288B compressed records).
+        return "nvfp4_ds_mla" if self._nvfp4_kv else "fp8_ds_mla"
+
+    def get_compressed_kv_cache_spec(self, vllm_config):
+        spec = super().get_compressed_kv_cache_spec(vllm_config)
+        if getattr(self, "_direct_int_kv", False):
+            from dataclasses import replace
+
+            # Clear legacy page padding and recompute using the actual integer record width; logical page counts stay unchanged.
+            spec = replace(
+                spec,
+                state_content_bytes=self.compressed_bytes_per_token,
+                page_size_padded=None,
+            )
+        return spec
+
+    def bind_kv_cache(self, kv_cache):
+        super().bind_kv_cache(kv_cache)
+        if getattr(self, "_direct_int_kv", False):
+            from vllm_sail.models.deepseek_v41.ops.latent_store import int_kv_cache_view
+
+            self.kv_cache = int_kv_cache_view(
+                self.kv_cache, self.compressed_bytes_per_token
+            )
+
+    def _use_int8_wo_a(self) -> bool:
+        """INT8 weights always use INT8 projection; FP8/BF16 checkpoints retain their existing paths."""
+        return self.wo_a.weight.dtype == torch.int8
+
+    def _fused_output_args(self, entry: str, *, int_kv_packed: bool = False) -> dict:
+        """SM80 Prefill/Decode uses -4096; packed Decode retains the -32 contract."""
+        if entry not in ("prefill", "decode"):
+            raise ValueError(f"Unknown fused attention entry: {entry}")
+        cap = current_platform.get_device_capability()
+        if int_kv_packed:
+            if (
+                entry != "decode"
+                or not self._use_int8_wo_a()
+                or cap is None
+                or (cap.major, cap.minor) != (8, 0)
+            ):
+                raise ValueError(
+                    "integer packed output supports SM80 Decode only with INT8 wo_a"
+                )
+            return {
+                "num_per_channels": -_QUANT_GROUP,
+                "use_tma_aligned_col_major_sf": True,
+                "round_sf": True,
+                "use_packed_ue8m0": True,
+            }
+        if (
+            self._use_int8_wo_a()
+            and cap is not None
+            and (cap.major, cap.minor) == (8, 0)
+        ):
+            return {
+                "num_per_channels": -_PER_TOKEN_SCALE_GROUP,
+                "use_tma_aligned_col_major_sf": False,
+                "round_sf": False,
+                "use_packed_ue8m0": False,
+            }
+        return _output_scale_args(self._uses_channelwise_o_proj)
+
+    def _store_attn_output(self, out, data, scale) -> None:
+        """Share the mixed-step buffer contract; never cast INT8 byte values numerically to FP8."""
+        if out.data.dtype == torch.int8:
+            if data.dtype == torch.int8 and scale.dtype == torch.int32:
+                from vllm_sail.models.deepseek_v41.ops.latent_store import (
+                    store_packed_int8_output,
+                )
+
+                store_packed_int8_output(data, scale, out.data, out.scale)
+                return
+            if data.dtype == torch.float8_e4m3fn:
+                # SM89 has no direct INT8 output; retain its FP8 boundary conversion.
+                # SM80 Prefill/Decode must enter the INT8/FP32 copy branch below directly.
+                logger.warning_once(
+                    "[vllm_sail] fused FP8 output needs FP8->BF16->INT8 conversion "
+                    "before INT8 wo_a on SM89; SM80 Prefill/Decode uses "
+                    "direct INT8/FP32 output."
+                )
+                if data.shape[0] == 0:
+                    return
+                from vllm import _custom_ops as ops
+
+                o = _dequant_fused_output(data, scale)
+                tokens, groups, dim = o.shape
+                data, scale, _ = ops.scaled_int8_quant(
+                    o.reshape(-1, dim), symmetric=True
+                )
+                data = data.reshape(tokens, groups, dim)
+                scale = scale.reshape(tokens, groups, 1)
+            if data.dtype != torch.int8 or scale.dtype != torch.float32:
+                raise AssertionError("INT8 attention buffer requires INT8/FP32 output")
+        elif data.dtype != out.data.dtype or scale.dtype != out.scale.dtype:
+            raise AssertionError("fused output dtype differs from attention buffer")
+        if data.shape != out.data.shape or scale.shape != out.scale.shape:
+            raise AssertionError("fused output shape differs from attention buffer")
+        out.data.copy_(data)
+        out.scale.copy_(scale)
 
     def _alloc_attn_out(
         self, num_tokens: int, hidden_states: torch.Tensor
     ) -> QuantizedActivation:
-        """Allocate the step buffer pair matching the selected PR#59 arm.
+        """Allocate step buffers matching the projection dtype; INT8 uses FP32 [T,G,1] scales.
+
+        The INT8 path does not allocate and discard upstream FP8 buffers. The notes below describe non-INT8 paths.
 
         The default arm keeps upstream's MN-major int32 packed-UE8M0 buffer
         unchanged. The per-token arm needs a contiguous float32
@@ -539,6 +910,19 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         than this class's ``_o_proj`` fails loudly instead of misreading the
         scale as packed UE8M0.
         """
+        if self._use_int8_wo_a():
+            shape = (num_tokens, self.n_wv_group, _PER_TOKEN_SCALE_GROUP)
+            return QuantizedActivation(
+                data=torch.empty(shape, dtype=torch.int8, device=hidden_states.device),
+                scale=torch.empty(
+                    (num_tokens, self.n_wv_group, 1),
+                    dtype=torch.float32,
+                    device=hidden_states.device,
+                ),
+                orig_dtype=torch.bfloat16,
+                orig_shape=torch.Size(shape),
+                quant_key=kInt8DynamicTokenSym,
+            )
         out = alloc_mega_attn_output(num_tokens, self.n_wv_group, hidden_states.device)
         if not _per_token_scale(self._uses_channelwise_o_proj):
             return out
@@ -580,7 +964,11 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
     def _o_proj(
         self, attn_out: QuantizedActivation, positions: torch.Tensor
     ) -> torch.Tensor:
-        """Project the already rotated FlashMLA output through wo_a and wo_b."""
+        """INT8 checkpoints consume INT8 buffers directly and retain the existing wo_b afterward.
+
+        Attention already applies inverse RoPE; weights and activations retain the same WV ordering.
+        INT8 weights are not dequantized; the BF16 and channelwise FP8 branches handle only non-INT8 checkpoints.
+        """
         weight = self.wo_a.weight
         weight_scale = getattr(self.wo_a, "weight_scale", None)
         channelwise = self._uses_channelwise_o_proj
@@ -600,13 +988,14 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
             _SCALE_PER_CHANNEL: "skipped",
             _SCALE_MXFP8_BLOCK: "applied",
         }.get(scale_mode, "n/a")
+        int8_wo_a = self._use_int8_wo_a()
         logger.info_once(
             "[vllm_sail] fused norm-rope O_PROJ first call: "
             "wo_a.weight.shape=%s dtype=%s | wo_a.weight_scale.shape=%s "
             "dtype=%s | einsum_recipe=%s o_proj_block_size=%s | "
             "attn_out.data.shape=%s dtype=%s | attn_out.scale.shape=%s "
             "dtype=%s | n_local_groups=%s n_wv_group=%s o_lora_rank=%s D=%s "
-            "wo_a_scale_mode=%s scale_permute=%s channelwise_einsum=%s",
+            "wo_a_scale_mode=%s scale_permute=%s channelwise_einsum=%s wo_a_path=%s",
             tuple(weight.shape),
             weight.dtype,
             tuple(weight_scale.shape) if weight_scale is not None else None,
@@ -624,6 +1013,7 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
             scale_mode,
             permute_label,
             channelwise,
+            "int8" if int8_wo_a else ("fp8_channelwise" if channelwise else "bf16"),
         )
 
         # Batch dim of the grouped bmm is n_local_groups, per upstream's own
@@ -638,11 +1028,13 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 f"fused _o_proj requires a QuantizedActivation, got "
                 f"{type(attn_out).__name__}"
             )
-        if data.dtype != torch.float8_e4m3fn:
+        expected_data_dtype = torch.int8 if int8_wo_a else torch.float8_e4m3fn
+        if data.dtype != expected_data_dtype:
             raise AssertionError(
-                f"fused attn_out.data dtype must be float8_e4m3fn, got {data.dtype}"
+                f"fused attn_out.data dtype must be {expected_data_dtype}, "
+                f"got {data.dtype}"
             )
-        per_token = _per_token_scale(channelwise)
+        per_token = int8_wo_a or _per_token_scale(channelwise)
         expected_scale_dtype = torch.float32 if per_token else torch.int32
         if scale.dtype != expected_scale_dtype:
             raise AssertionError(
@@ -693,6 +1085,17 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 f"scale.shape={tuple(scale.shape)}]"
             )
 
+        if int8_wo_a:
+            if weight.dtype != torch.int8 or scale_mode != _SCALE_PER_CHANNEL:
+                raise AssertionError(
+                    "INT8 wo_a requires INT8 weights and FP32 per-channel scales, "
+                    f"got {weight.dtype}/{scale_mode}"
+                )
+            z = _int8_grouped_wo_a(
+                data[:, :groups], scale[:, :groups], weight, weight_scale
+            )
+            return self._wo_b_proj(z.flatten(1))
+
         if channelwise:
             assert weight_scale is not None
             z = torch.empty(
@@ -718,23 +1121,26 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
             # multiplier is not the MXFP8 block recipe (2 ** (byte - 127) per
             # 32-element block), and broadcasting that helper over a 1-column
             # scale would be silently wrong rather than loud.
-            if weight.dtype != torch.float8_e4m3fn:
+            if weight_scale is None:
                 raise AssertionError(
-                    f"1-byte wo_a weight must be float8_e4m3fn, got {weight.dtype}"
+                    f"1-byte wo_a weight {weight.dtype} needs a weight_scale"
                 )
-            if scale_mode == _SCALE_PER_CHANNEL:
-                weight = _dequant_fp8_per_channel(weight, weight_scale)
-            elif scale_mode == _SCALE_MXFP8_BLOCK:
-                weight = dequant_mxfp8_to_bf16(weight, weight_scale)
+            if weight.dtype == torch.float8_e4m3fn:
+                if scale_mode == _SCALE_PER_CHANNEL:
+                    weight = _dequant_fp8_per_channel(weight, weight_scale)
+                elif scale_mode == _SCALE_MXFP8_BLOCK:
+                    weight = dequant_mxfp8_to_bf16(weight, weight_scale)
+                else:
+                    raise AssertionError(
+                        f"1-byte FP8 wo_a weight needs a quantized scale layout, "
+                        f"got scale_mode={scale_mode} "
+                        f"(weight_scale={tuple(weight_scale.shape)} "
+                        f"{weight_scale.dtype})"
+                    )
             else:
-                scale_info = (
-                    "None"
-                    if weight_scale is None
-                    else f"{tuple(weight_scale.shape)} {weight_scale.dtype}"
-                )
                 raise AssertionError(
-                    f"1-byte wo_a weight needs a quantized scale layout, got "
-                    f"scale_mode={scale_mode} (weight_scale={scale_info})"
+                    "1-byte wo_a weights for non-INT8 projection must be float8_e4m3fn, "
+                    f"got dtype={weight.dtype} scale_dtype={weight_scale.dtype}"
                 )
         if weight.dtype != torch.bfloat16:
             raise AssertionError(
@@ -762,6 +1168,95 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
 
     # ---- forward -----------------------------------------------------------
 
+    def _forward_decode_direct_int(
+        self,
+        q,
+        positions,
+        main,
+        indices,
+        lengths,
+        extra,
+        extra_indices,
+        extra_lengths,
+        out,
+    ):
+        """Direct integer Decode throughout; generic fallback also reads integers without transcoding historical KV."""
+        from vllm_sail.models.deepseek_v41.ops.latent_store import (
+            mask_int_kv_indices,
+            mask_int_kv_packed_indices,
+        )
+
+        if main.dtype != torch.int8 or (
+            extra is not None and extra.dtype != torch.int8
+        ):
+            raise ValueError("DIRECT_INT_KV reader rejects caches not bound as INT8")
+        main_rows = main.shape[0] * main.shape[1]
+        capacity_ok = (
+            extra is not None
+            and indices.shape[1] <= 128
+            and extra_indices.shape[1] <= 512
+            and q.shape[0] <= 65535
+        )
+        if capacity_ok:
+            ids = (
+                torch.empty((q.shape[0], 128), dtype=torch.int32, device=q.device),
+                torch.empty((q.shape[0], 512), dtype=torch.int32, device=q.device),
+            )
+            mask_int_kv_packed_indices(
+                indices,
+                lengths,
+                extra_indices,
+                extra_lengths,
+                main_rows=main_rows,
+                extra_rows=extra.shape[0] * extra.shape[1],
+                out=ids,
+            )
+            indices, extra_indices = ids
+            lengths = extra_lengths = None
+        else:
+            indices = mask_int_kv_indices(indices, lengths, main_rows)
+            if extra is not None:
+                extra_indices = mask_int_kv_indices(
+                    extra_indices,
+                    extra_lengths,
+                    extra.shape[0] * extra.shape[1],
+                )
+        packed_output = self._use_int8_wo_a() and q.shape[1] == 64
+        logger.info_once(
+            "[vllm_sail] DIRECT_INT_KV Decode: s_q=%d main_page=%d stride=%d "
+            "extra_bytes=%d extra_page=%d extra_stride=%d metadata_only=%s "
+            "INT reader uses no KV staging (kernel routing follows the actual layout)",
+            q.shape[0],
+            main.shape[1],
+            main.stride(0),
+            0 if extra is None else extra.shape[-1],
+            0 if extra is None else extra.shape[1],
+            0 if extra is None else extra.stride(0),
+            capacity_ok,
+        )
+        out_data, out_sf, _lse = _call_fused(
+            "decode",
+            enable_q_norm=False,
+            rms_norm_eps=0.0,
+            token_positions=positions,
+            is_rope_neox_style=False,
+            rope_dim=_ROPE_DIM,
+            cos_sin_cache=self.rotary_emb.cos_sin_cache,
+            n_wv_group=self.n_wv_group,
+            **self._fused_output_args("decode", int_kv_packed=packed_output),
+            q=q,
+            k_cache=main.unsqueeze(-2),
+            indices_in_kvcache=indices,
+            sm_scale=self.scale,
+            d_v=_HEAD_DIM_V,
+            attn_sink=self.attn_sink,
+            topk_length=lengths,
+            extra_k_cache=extra,
+            extra_indices_in_kvcache=extra_indices,
+            extra_topk_length=extra_lengths,
+        )
+        self._store_attn_output(out, out_data, out_sf)
+
     def _forward_decode_mega(
         self,
         q: torch.Tensor,
@@ -772,14 +1267,16 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
     ) -> None:
         """Fused decode over the paged records, copied into ``out``.
 
-        The SWA cache is always the 528B V4.1 MXFP8 record; the compressed
-        (extra) cache is 528B by default and 288B NVFP4 when
-        ``VLLM_SAIL_PPU_KV_NVFP4`` is opted in.
+        After INT KV dispatch, floating-point SWA uses 528B MXFP8; compressed records follow
+        ``_nvfp4_kv`` pinned during construction. Non-INT8 weights default to
+        528B MXFP8.
         """
         # Upstream v0.32.0 cast positions to int32 inside forward_mqa; vllm
         # main (8b10bda) dropped that cast and forwards the runner's int64
         # buffer. The PPU kernel enforces int32 (KU_CHECK_DTYPE), so cast
         # here — a no-op when the inherited contract already supplies int32.
+        if q.shape[0] == 0:
+            return
         positions_int32 = positions_int32.to(torch.int32)
         extra_cache, extra_idx, extra_len = self._decode_compressed_kv_and_topk(
             flashmla_metadata, swa_metadata
@@ -787,32 +1284,41 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         assert swa_metadata.decode_swa_indices is not None
         swa_kv_cache = self.swa_cache_layer.kv_cache
         indices = swa_metadata.decode_swa_indices.view(q.shape[0], -1)
+        if getattr(self, "_direct_int_kv", False):
+            return self._forward_decode_direct_int(
+                q,
+                positions_int32,
+                swa_kv_cache,
+                indices,
+                swa_metadata.decode_swa_lens,
+                extra_cache,
+                extra_idx,
+                extra_len,
+                out,
+            )
+        float_kv_cache = _mxfp8_kv_view(swa_kv_cache)
+        # Raw uint8 extra storage inherits main-cache FP8/FP4 encoding; 288B NVFP4 remains unchanged.
         extra_bytes = 0 if extra_cache is None else extra_cache.shape[-1]
         logger.info_once(
             "[vllm_sail] fused norm-rope DECODE invoked: s_q=%d h_q=%d "
-            "topk=%d extra_topk=%d kv_bytes=%d extra_kv_bytes=%d",
+            "topk=%d extra_topk=%d kv_bytes=%d extra_kv_bytes=%d kv_dtype=%s",
             q.shape[0],
             q.shape[1],
             indices.shape[-1],
             0 if extra_idx is None else extra_idx.shape[-1],
             swa_kv_cache.shape[-1],
             extra_bytes,
+            float_kv_cache.dtype,
         )
         if extra_cache is not None:
-            # The kernel reads either record for extra_k_cache, so a mismatch
-            # is not fatal — but it must never pass unnoticed: an explicit
-            # --kv-cache-dtype overrides the switch's resolution.
-            expected = 288 if ppu_envs.VLLM_SAIL_PPU_KV_NVFP4 else 528
+            # Check the width selected during construction; do not reread the raw environment default.
+            expected = self.compressed_bytes_per_token
             if extra_bytes != expected:
-                logger.warning_once(
-                    "[vllm_sail] compressed KV record is %dB but "
-                    "VLLM_SAIL_PPU_KV_NVFP4=%d asks for %dB; serving the "
-                    "resolved record. Check --kv-cache-dtype.",
-                    extra_bytes,
-                    int(ppu_envs.VLLM_SAIL_PPU_KV_NVFP4),
-                    expected,
+                raise ValueError(
+                    f"compressed KV encoding mismatch: actual {extra_bytes}B, "
+                    f"selected {expected}B (NVFP4={self._nvfp4_kv})"
                 )
-        out_fp8, out_sf, _lse = _call_fused(
+        out_data, out_sf, _lse = _call_fused(
             "decode",
             enable_q_norm=False,  # V4.1 norms qr before wq_b
             rms_norm_eps=0.0,
@@ -821,9 +1327,9 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
             rope_dim=_ROPE_DIM,
             cos_sin_cache=self.rotary_emb.cos_sin_cache,
             n_wv_group=self.n_wv_group,
-            **_output_scale_args(self._uses_channelwise_o_proj),
+            **self._fused_output_args("decode"),
             q=q,
-            k_cache=swa_kv_cache.unsqueeze(-2),
+            k_cache=float_kv_cache.unsqueeze(-2),
             indices_in_kvcache=indices,
             sm_scale=self.scale,
             d_v=_HEAD_DIM_V,
@@ -836,8 +1342,7 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         # The PPU API allocates its outputs; the contract with _o_proj is the
         # shared step buffer, so copy this segment in (layouts match; strides
         # may differ per alignment, copy_ handles that element-wise).
-        out.data.copy_(out_fp8)
-        out.scale.copy_(out_sf)
+        self._store_attn_output(out, out_data, out_sf)
 
     def _forward_prefill_mega(
         self,
@@ -938,7 +1443,7 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 top_k,
                 self.swa_cache_layer.kv_cache.shape[-1],
             )
-            out_fp8, out_sf, _max_logits, _lse = _call_fused(
+            out_data, out_sf, _max_logits, _lse = _call_fused(
                 "prefill",
                 enable_q_norm=False,
                 rms_norm_eps=0.0,
@@ -947,7 +1452,7 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 rope_dim=_ROPE_DIM,
                 cos_sin_cache=self.rotary_emb.cos_sin_cache,
                 n_wv_group=self.n_wv_group,
-                **_output_scale_args(self._uses_channelwise_o_proj),
+                **self._fused_output_args("prefill"),
                 q=q[qs:qe],
                 kv=kv_ws.view(-1, 1, q.shape[-1]),
                 indices=combined_indices.unsqueeze(1),
@@ -956,5 +1461,4 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 attn_sink=self.attn_sink,
                 topk_length=combined_lens,
             )
-            chunk_out.data.copy_(out_fp8)
-            chunk_out.scale.copy_(out_sf)
+            self._store_attn_output(chunk_out, out_data, out_sf)

@@ -36,7 +36,9 @@ _CONFIG_MODULE = "vllm.model_executor.layers.fused_moe.config"
 _INT8_ORACLE_MODULE = "vllm.model_executor.layers.fused_moe.oracle.int8"
 _UTILS_MODULE = "vllm.model_executor.layers.fused_moe.utils"
 _TRITON_MODULE = "vllm.model_executor.layers.fused_moe.experts.triton_moe"
-_NAIVE_DP_EP_MODULE = "vllm.model_executor.layers.fused_moe.prepare_finalize.naive_dp_ep"
+_NAIVE_DP_EP_MODULE = (
+    "vllm.model_executor.layers.fused_moe.prepare_finalize.naive_dp_ep"
+)
 # By-value imports present in vLLM 0.30. Keep this inventory checked against
 # upstream source; importing optional EP backends here would load their SDKs.
 _QUANTIZE_INPUT_CONSUMERS = tuple(
@@ -284,9 +286,21 @@ def install() -> None:
 
         if quant_dtype == "mxfp4" and current_platform.is_ppu():
             from vllm_sail.model_executor.layers.quantization.utils.mxfp4_utils import (  # noqa: E501
+                ScaleFormat,
                 downcast_to_mxfp4,
             )
+            from vllm_sail.utils.deep_gemm import (
+                dg_has_renamed_entries,
+                is_ppu_17,
+            )
 
+            if is_ppu_17() and dg_has_renamed_entries():
+                # Unified PPU 1.7 line consumes float32 gran-32 activation
+                # scales (decoded from raw E8M0 in the GEMM wrapper); the
+                # uint16 col-major pairs are the legacy-arch format.
+                return downcast_to_mxfp4(
+                    A, axis=1, scale_format=ScaleFormat.UINT8_ROW_MAJOR
+                )
             return downcast_to_mxfp4(A, axis=1)
         return _upstream_quantize_input(
             A,
@@ -381,11 +395,7 @@ def install() -> None:
     ) -> None:
         from vllm.platforms import current_platform
 
-        if (
-            current_platform.is_ppu()
-            and input.shape[0] > 1024
-            and expert_map is None
-        ):
+        if current_platform.is_ppu() and input.shape[0] > 1024 and expert_map is None:
             from vllm_sail.model_executor.layers.fused_moe.triton_kernels import (
                 moe_sum_reduce_triton,
             )

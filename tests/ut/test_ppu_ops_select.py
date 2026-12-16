@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import copy
 import importlib.util
 import json
@@ -60,6 +61,117 @@ def test_real_config_and_full_routes(selector, config):
         for b in ("ppu10", "ppu15")
     ]
     assert selector.validate_environment(json.loads(ENVIRONMENT.read_text())) is False
+
+
+@pytest.mark.parametrize(
+    "changed,mode",
+    [
+        ("csrc/plugin/step5/step5_uniform_router.hg", "full"),
+        ("vllm_sail/registry/simulated_router.py", "subset"),
+    ],
+)
+def test_simulated_router_runs_only_on_890p(selector, config, changed, mode):
+    test_file = "tests/e2e/kernels/test_step5_uniform_native.py"
+    selection = selector.select_tests(config, [changed], **OPTIONS)
+    routes = selector.route_tests(config, selection["test_ids"])
+    assert [g["board"] for g in routes["groups"] if test_file in g["files"]] == [
+        "ppu15"
+    ]
+    assert selection["mode"] == mode
+
+
+@pytest.mark.parametrize(
+    "test_id,boards",
+    [
+        ("step5-dsa-sm80", ["ppu10"]),
+        ("step5-fused-router", ["ppu15"]),
+        ("step5-masked-mxfp4", ["ppu15"]),
+        ("step5-qknorm-rope-cache", ["ppu10", "ppu15"]),
+        ("step5-pp-intermediates", ["ppu10", "ppu15"]),
+    ],
+)
+def test_step5_files_have_explicit_hardware_routes(selector, config, test_id, boards):
+    entry = next(t for t in config["test_catalog"] if t["id"] == test_id)
+    result = selector.select_tests(config, [entry["test"]], **OPTIONS)
+    assert result["test_ids"] == [test_id]
+    routes = selector.route_tests(config, result["test_ids"])
+    assert [g["board"] for g in routes["groups"]] == boards
+
+
+@pytest.mark.parametrize("board", ["ppu10", "ppu15"])
+@pytest.mark.parametrize(
+    "test_id,function,boards",
+    [
+        ("step5-router-topk", "test_independent_sigmoid_topk", ["ppu15"]),
+        ("step5-router-topk", "test_sm80_independent_topk_contract", ["ppu10"]),
+        ("step5-indexer-norm-rope", "test_v023_per_token_indexer", ["ppu15"]),
+        (
+            "step5-decode-split-prep",
+            "test_sm80_split_exact_outputs_cache_and_graph",
+            ["ppu10"],
+        ),
+        ("step5-dsa-optimizations", "test_native_paired_decode", ["ppu15"]),
+        (
+            "step5-dsa-optimizations",
+            "test_sm80_grouped_prefill_real_outer_groups_chunks_and_budget",
+            ["ppu10"],
+        ),
+        ("step5-fp8-prefill", "test_fp8_prefill_schedule_shapes_and_replay", ["ppu15"]),
+        (
+            "step5-static-experts",
+            "test_ppu_remap_replay_reads_new_ids_and_masks_out_of_range",
+            ["ppu15"],
+        ),
+    ],
+)
+def test_step5_mixed_files_partition_nodes_without_skips(
+    config, board, test_id, function, boards
+):
+    from tests.support.ppu_ci import NodeGuard
+
+    entry = next(t for t in config["test_catalog"] if t["id"] == test_id)
+    assert entry["board_overrides"][function] == boards
+    functions = [
+        n.name
+        for n in ast.parse((ROOT / entry["test"]).read_text()).body
+        if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")
+    ]
+    items = []
+    for name in functions:
+        item = type("Item", (), {})()
+        item.originalname = item.name = name
+        item.fixturenames = []
+        item.nodeid = entry["test"] + "::" + name
+        items.append(item)
+    guard = object.__new__(NodeGuard)
+    guard.board = board
+    guard.catalog = {entry["test"]: entry}
+    guard.report = {"file": entry["test"], "errors": [], "hardware_excluded": []}
+    hook = guard.pytest_collection_modifyitems(items)
+    next(hook)
+    with pytest.raises(StopIteration):
+        next(hook)
+    assert not guard.report["errors"]
+    node = entry["test"] + "::" + function
+    assert (node in guard.report["applicable"]) == (board in boards)
+    assert (node in guard.report["hardware_excluded"]) == (board not in boards)
+    assert set(guard.report["collected"]) == set(guard.report["applicable"]) | set(
+        guard.report["hardware_excluded"]
+    )
+
+
+def test_step5_static_source_cases_are_preserved_outside_device_suite():
+    source_cases = {
+        "test_sp_sharded_small_batches_use_both_replicas",
+        "test_router_captures_logical_ids_before_static_mapping",
+        "test_megamoe_full_logical_bank_loads_rank63_weights_and_scales",
+    }
+    for suite, present in (("ut", True), ("e2e", False)):
+        tree = ast.parse(
+            (ROOT / f"tests/{suite}/test_step5_static_experts.py").read_text()
+        )
+        functions = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
+        assert (source_cases <= functions) if present else not source_cases & functions
 
 
 @pytest.fixture
@@ -498,6 +610,56 @@ def test_fp8_linear_requires_deepgemm_on_ppu15(selector, config):
     assert len(routes["groups"]) == 1
     assert routes["groups"][0]["board"] == "ppu15"
     assert routes["groups"][0]["files"] == ["tests/e2e/test_fp8_linear_dispatch.py"]
+
+
+@pytest.mark.parametrize(
+    "changed_paths",
+    [
+        ["vllm_sail/patch/enhancement/models/hy_v4_flash.py"],
+        ["tests/e2e/test_hy_v4_flash.py"],
+        [
+            "vllm_sail/patch/enhancement/models/hy_v4_flash.py",
+            "tests/e2e/test_hy_v4_flash.py",
+        ],
+    ],
+)
+def test_hy4_flash_explicit_catalog_routes_only_to_m890(
+    selector, config, changed_paths
+):
+    test_file = "tests/e2e/test_hy_v4_flash.py"
+    assert [t for t in config["test_catalog"] if t["test"] == test_file] == [
+        {
+            "id": "hy4-flash",
+            "test": test_file,
+            "boards": ["ppu15"],
+            "requires": [
+                "deep_gemm",
+                "flash_mla",
+                "torch",
+                "triton",
+                "vllm",
+                "vllm_sail",
+            ],
+            "board_overrides": {},
+        }
+    ]
+    result = selector.select_tests(config, changed_paths, **OPTIONS)
+    assert result["mode"] == "subset"
+    assert result["test_ids"] == ["hy4-flash"]
+    assert result["files"] == [test_file]
+    assert selector.route_tests(config, result["test_ids"]) == {
+        "groups": [
+            {
+                "group_id": "ppu15-0",
+                "board": "ppu15",
+                "test_ids": ["hy4-flash"],
+                "files": [test_file],
+            }
+        ],
+        "matrix": {
+            "include": [{"group_id": "ppu15-0", "board": "ppu15", "nproc_per_node": 1}]
+        },
+    }
 
 
 @pytest.mark.parametrize(

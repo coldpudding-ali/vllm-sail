@@ -33,6 +33,7 @@ def _maybe_make_prepare_finalize_body(
     use_monolithic: bool = False,
     all2all_manager: Any | None = None,
     input_dtype: torch.dtype | None = None,
+    expert_input_alignment: int = 1,
 ) -> FusedMoEPrepareAndFinalize | None:
     if moe.moe_parallel_config.use_passthrough_all2all:
         # The experts dispatch and combine themselves, in every EP topology.
@@ -94,8 +95,17 @@ def _maybe_make_prepare_finalize_body(
                 physical_to_global,
                 local_expert_global_ids,
             ) = routing_tables
+        # PPU MODIFICATION: begin
+        from vllm_sail.model_executor.layers.fused_moe.deepep_ll_chunking import (
+            deepep_ll_max_tokens_per_rank,
+        )
+
+        ll_max_tokens_per_rank = deepep_ll_max_tokens_per_rank(moe.max_num_tokens)
+        # PPU MODIFICATION: end
         all_to_all_args = dict(
-            max_num_tokens_per_dp_rank=moe.max_num_tokens,
+            # PPU MODIFICATION: begin
+            max_num_tokens_per_dp_rank=ll_max_tokens_per_rank,
+            # PPU MODIFICATION: end
             token_hidden_size=moe.hidden_dim,
             num_ep_ranks=all2all_manager.world_size,
             num_global_experts=moe.num_experts,
@@ -134,7 +144,9 @@ def _maybe_make_prepare_finalize_body(
 
         prepare_finalize = DeepEPLLPrepareAndFinalize(
             handle,
-            max_tokens_per_rank=moe.max_num_tokens,
+            # PPU MODIFICATION: begin
+            max_tokens_per_rank=ll_max_tokens_per_rank,
+            # PPU MODIFICATION: end
             num_dispatchers=all2all_manager.world_size,
             use_fp8_dispatch=use_fp8_dispatch,
             # PPU MODIFICATION: begin
@@ -161,6 +173,7 @@ def _maybe_make_prepare_finalize_body(
             use_fp8_dispatch=use_fp8_dispatch,
         )
         handle = all2all_manager.get_handle(all_to_all_args)
+        kernel_config = get_current_vllm_config().kernel_config
         prepare_finalize = DeepEPV2PrepareAndFinalize(
             buffer=handle,
             num_dispatchers=all2all_manager.world_size,
@@ -170,6 +183,9 @@ def _maybe_make_prepare_finalize_body(
             num_topk=moe.experts_per_token,
             use_fp8_dispatch=use_fp8_dispatch,
             sp_size=moe.moe_parallel_config.sp_size,
+            do_expand=kernel_config.deepep_v2_do_expand,
+            do_cpu_sync=kernel_config.deepep_v2_do_cpu_sync,
+            expert_alignment=expert_input_alignment,
         )
 
     elif moe.use_moonep_kernels:
@@ -224,14 +240,28 @@ def _maybe_make_prepare_finalize_body(
         # MXFP4 activations are dispatched as packed FP4 with their e8m0
         # block scales, which the experts consume without re-quantizing.
         use_fp4_dispatch = quant_config.use_mxfp4_w4a4
+        # Experts that quantize their BF16 input to group-32 MXFP8 themselves
+        # say so in the quant config. Doing that in prepare() instead means a
+        # token is quantized once by the rank that owns it rather than once
+        # per rank it was replicated to, and halves the dispatch payload.
+        use_mxfp8_dispatch = (
+            not use_fp4_dispatch
+            and quant_config.deferred_activation_key == kMxfp8Dynamic
+        )
         # Note: We may want to use FP8 dispatch just to reduce
         # data movement.
-        use_fp8_dispatch = not use_fp4_dispatch and (
+        use_fp8_dispatch = not (use_fp4_dispatch or use_mxfp8_dispatch) and (
             quant_config.is_per_act_token
             or quant_config.is_block_quantized
             or quant_config.is_per_tensor
         )
-        if use_fp4_dispatch:
+        if use_mxfp8_dispatch:
+            # One e8m0 scale per 32-element block, one byte each, not the fp32
+            # the per-token/per-tensor FP8 paths below assume.
+            quant_dtype = current_platform.fp8_dtype()
+            scale_dim = moe.hidden_dim // MXFP8_GROUP_SIZE
+            scale_type_size = torch.float8_e8m0fnu.itemsize
+        elif use_fp4_dispatch:
             # One e8m0 scale per 32-element block. token_hidden_size stays
             # the unpacked hidden size: mori sizes its token buffers by the
             # BF16 input type, which also covers the BF16 combine.
@@ -275,6 +305,7 @@ def _maybe_make_prepare_finalize_body(
             num_dispatchers=all2all_manager.world_size,
             use_fp8_dispatch=use_fp8_dispatch,
             use_fp4_dispatch=use_fp4_dispatch,
+            use_mxfp8_dispatch=use_mxfp8_dispatch,
         )
 
     elif moe.use_fi_nvl_two_sided_kernels:
@@ -406,7 +437,10 @@ _ppu_factory = bind_body(_maybe_make_prepare_finalize_body, _all2all)
 @patch(_MODULE, "maybe_make_prepare_finalize", **_META)
 def maybe_make_prepare_finalize(*args, **kwargs):
     if current_platform.is_ppu():
-        return _ppu_factory(*args, **kwargs)
+        moe = args[0] if args else kwargs["moe"]
+        # vLLM owns the DeepEP v2 layout, including the constructor ABI.
+        if not moe.use_deepep_v2_kernels:
+            return _ppu_factory(*args, **kwargs)
     return _upstream_factory(*args, **kwargs)
 
 

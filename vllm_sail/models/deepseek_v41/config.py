@@ -28,6 +28,11 @@ def uses_int8_w8a8(vllm_config):
     if getattr(hf, "model_type", None) not in ("deepseek_v41", "deepseek_v41_text"):
         return False
     raw = getattr(hf, "quantization_config", None) or {}
+    return is_w8a8_int8_export(raw)
+
+
+def is_w8a8_int8_export(raw):
+    """Check the W8A8 layout recorded in the export's quantization_config."""
     if raw.get("expert_dtype") != "int8" or raw.get("format") != "int-quantized":
         return False
     for group in raw.get("config_groups", {}).values():

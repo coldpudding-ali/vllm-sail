@@ -206,6 +206,8 @@ def _should_use_bf16_linear(
     dtype: str = "bf16",
     contiguous: bool = True,
     env_unset: bool = False,
+    x_cuda: bool = True,
+    weight_cuda: bool = True,
 ) -> bool:
     """Run the real gate for one operand pair.
 
@@ -224,11 +226,13 @@ def _should_use_bf16_linear(
     weight_ptr = 0x2008 if misaligned else 0x2000
     x = types.SimpleNamespace(
         dtype=dtype,
+        is_cuda=x_cuda,
         is_contiguous=lambda: contiguous,
         data_ptr=lambda: x_ptr,
     )
     weight = types.SimpleNamespace(
         dtype=dtype,
+        is_cuda=weight_cuda,
         dim=lambda: 2,
         shape=(n, k),
         is_contiguous=lambda: contiguous,
@@ -240,11 +244,37 @@ def _should_use_bf16_linear(
         {
             "ppu_envs": ppu_envs,
             "torch": _TORCH,
+            # The extracted gate reads the module-level V900 probe bool;
+            # both test chips are pre-1.7, so the double is False.
+            "_IS_PPU_17": False,
             "_BF16_DENSE_DEEPGEMM_AVAILABLE": True,
             "_BF16_DENSE_ANY_N": platform.has_device_capability((8, 9)),
         },
     )
-    return bool(fn(x, weight, object() if bias else None))
+    return fn(x, weight, object() if bias else None)
+
+
+@pytest.mark.parametrize(
+    ("x_cuda", "weight_cuda", "expected"),
+    [
+        (False, False, False),
+        (False, True, False),
+        (True, False, False),
+        (True, True, True),
+    ],
+)
+def test_bf16_dense_requires_cuda_operands(monkeypatch, x_cuda, weight_cuda, expected):
+    assert (
+        _should_use_bf16_linear(
+            monkeypatch,
+            "890p",
+            bf16_env=True,
+            bias=False,
+            x_cuda=x_cuda,
+            weight_cuda=weight_cuda,
+        )
+        is expected
+    )
 
 
 def _host_deepgemm_hw_default() -> bool:
@@ -263,9 +293,9 @@ def _host_deepgemm_hw_default() -> bool:
         return False
 
 
-# ===========================================================================
+# =====================================================================
 # ACEXT availability gating.
-# ===========================================================================
+# =====================================================================
 @pytest.mark.parametrize("importable", [True, False])
 @pytest.mark.parametrize("chip", CHIPS)
 def test_acext_availability_requires_810e_and_importable(
@@ -308,9 +338,9 @@ def test_acext_supports_bf16_and_int8_schemes() -> None:
     assert fn(object(), object()) is False  # anything else
 
 
-# ===========================================================================
+# =====================================================================
 # FP8 / MXFP4 DeepGEMM gating (ZW-890P only).
-# ===========================================================================
+# =====================================================================
 @pytest.mark.parametrize("chip", CHIPS)
 def test_fp8_deepgemm_gated_to_890p(ppu_sdk_stubs, chip) -> None:
     for class_name in (
@@ -330,9 +360,9 @@ def test_mxfp4_deepgemm_gated_to_890p(monkeypatch, chip) -> None:
     assert (activation_key == "kMxfp4Dynamic") is (chip == "890p")
 
 
-# ===========================================================================
+# =====================================================================
 # BF16 / INT8 DeepGEMM: constructible on both, dense auto-enable only on 890P.
-# ===========================================================================
+# =====================================================================
 @pytest.mark.parametrize("chip", CHIPS)
 def test_bf16_and_int8_deepgemm_constructible_on_both_chips(
     ppu_sdk_stubs, chip
@@ -410,9 +440,9 @@ def test_bf16_dense_810e_n_rule(monkeypatch, n, k, misaligned, expected) -> None
     )
 
 
-# ===========================================================================
+# =====================================================================
 # Kimi-K3 DSA packed projections: the raw-weight caller of the BF16 dense gate.
-# ===========================================================================
+# =====================================================================
 # `KimiK3DSAAttention.pack_projections` concatenates
 # [fused_qkv_a_proj 2112 | indexer.wkv_index 160] -> 2272x7168 and
 # [q_b_proj 2304 (12 heads x 192 at TP8) | indexer.wq_index 4096 (32 x 128)]
@@ -447,9 +477,7 @@ def test_kimi_k3_dsa_packed_weights_follow_the_bf16_dense_switch(
 
 
 @pytest.mark.parametrize("n,k", _DSA_PACKED_SHAPES)
-@pytest.mark.parametrize(
-    "operand", [{"dtype": "fp8"}, {"contiguous": False}]
-)
+@pytest.mark.parametrize("operand", [{"dtype": "fp8"}, {"contiguous": False}])
 def test_kimi_k3_dsa_packed_weights_reject_unsupported_operands(
     monkeypatch, n, k, operand
 ) -> None:

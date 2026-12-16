@@ -1,6 +1,6 @@
 schema_version: ppu-test-policy/v1
 model_id: MiniMaxAI/MiniMax-M3.1-Flash
-recipe: tests/ppu/recipes/MiniMaxAI/MiniMax-M3.1-Flash.yaml
+recipe: recipes/models/MiniMaxAI/MiniMax-M3.1-Flash.yaml
 hardware: zhenwu_m890
 accuracy_gate:
   method: golden_band

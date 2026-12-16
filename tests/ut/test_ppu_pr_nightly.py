@@ -5,14 +5,16 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 import yaml
 
 from scripts.ci.ppu_ci_command import Rejected
+from scripts.ci.ppu_ci_command import main as ci_main
 from scripts.ci.ppu_e2e_select import build_recipe_matrix
-from scripts.ci.ppu_pr_nightly import resolve_cases
+from scripts.ci.ppu_pr_nightly import NightlyController, resolve_cases
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -22,35 +24,33 @@ def test_resolves_a_built_in_nightly_recipe(case):
     assert resolve_cases(ROOT, case, True) == (
         [case],
         build_recipe_matrix(case, "model_sanity"),
-        [],
     )
 
 
-def test_resolves_an_exact_legacy_case_even_with_recipes_disabled():
-    assert resolve_cases(ROOT, "deepseek-v4-int8-dp-ep", False) == (
-        [],
-        None,
-        ["deepseek-v4-int8-dp-ep"],
-    )
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize(
+    "case_spec", ["deepseek-v4-int8-dp-ep", "glm-5.3,deepseek-v4-int8-dp-ep"]
+)
+def test_retired_legacy_case_never_reaches_build(case_spec, enabled):
+    with pytest.raises(Rejected, match="Unknown Nightly Recipe policy|disabled"):
+        resolve_cases(ROOT, case_spec, enabled)
 
 
-def test_resolves_multiple_mixed_recipe_and_legacy_cases():
-    recipe_cases, recipe_matrix, legacy_cases = resolve_cases(
-        ROOT, "glm-5.3, deepseek-v4-int8, deepseek-v4-flash, minimax-m3-fp8", True
+def test_resolves_multiple_recipe_cases_in_request_order():
+    recipe_cases, recipe_matrix = resolve_cases(
+        ROOT, "glm-5.3, deepseek-v4-flash", True
     )
     assert recipe_cases == ["glm-5.3", "deepseek-v4-flash"]
     assert recipe_matrix == build_recipe_matrix(
         "glm-5.3,deepseek-v4-flash", "model_sanity"
     )
-    assert legacy_cases == ["deepseek-v4-int8", "minimax-m3-fp8"]
 
 
 def test_resolves_all_cases_as_recipe_only_like_scheduled_nightly():
-    recipe_cases, recipe_matrix, legacy_cases = resolve_cases(ROOT, "all", True)
+    recipe_cases, recipe_matrix = resolve_cases(ROOT, "all", True)
     expected_recipe = build_recipe_matrix("", "model_sanity")
     assert recipe_matrix == expected_recipe
     assert recipe_cases == [row["key"] for row in expected_recipe["include"]]
-    assert legacy_cases == []
 
 
 def test_resolves_all_cases_rejected_when_recipes_disabled():
@@ -82,24 +82,101 @@ def test_case_resolution_reads_the_candidate_instead_of_the_controller_checkout(
     selector_dir.mkdir(parents=True)
     for filename in ("ppu_e2e_select.py", "ppu_recipe.py"):
         shutil.copy(ROOT / "scripts/ci" / filename, selector_dir)
-    catalog = json.loads((ROOT / "scripts/ci/ppu_e2e_models.json").read_text())
-    case = next(entry for entry in catalog if entry["key"] == "deepseek-v4-int8")
-    (selector_dir / "ppu_e2e_models.json").write_text(
-        json.dumps([{**case, "key": "new-pr-case"}])
-    )
     shutil.copytree(ROOT / "tests/ppu", tmp_path / "tests/ppu")
+    shutil.copytree(ROOT / "recipes", tmp_path / "recipes")
     policy_dir = tmp_path / "tests/ppu/policy/models"
     shutil.copy(policy_dir / "glm-5.3.yaml", policy_dir / "new-pr-policy.yaml")
-    assert resolve_cases(tmp_path, "new-pr-case", True) == ([], None, ["new-pr-case"])
-    recipe_cases, matrix, legacy_cases = resolve_cases(
-        tmp_path, "new-pr-policy,new-pr-case", True
-    )
+    recipe_cases, matrix = resolve_cases(tmp_path, "new-pr-policy", True)
     assert recipe_cases == ["new-pr-policy"]
-    assert legacy_cases == ["new-pr-case"]
     assert [row["key"] for row in matrix["include"]] == ["new-pr-policy"]
-    shutil.copy(policy_dir / "glm-5.3.yaml", policy_dir / "new-pr-case.yaml")
-    with pytest.raises(Rejected, match="ambiguous"):
+    assert not (selector_dir / "ppu_e2e_models.json").exists()
+    with pytest.raises(Rejected, match="Unknown"):
         resolve_cases(tmp_path, "new-pr-case", True)
+    shutil.copy(policy_dir / "glm-5.3.yaml", policy_dir / "new-pr-case.yaml")
+    recipe_cases, matrix = resolve_cases(tmp_path, "new-pr-policy,new-pr-case", True)
+    assert recipe_cases == ["new-pr-policy", "new-pr-case"]
+    assert [row["key"] for row in matrix["include"]] == recipe_cases
+
+
+@pytest.mark.parametrize(
+    "selected",
+    [
+        [],
+        [{"key": "glm-5.3"}],
+        [{"key": "deepseek-v4-flash"}, {"key": "glm-5.3"}],
+        [{"key": "glm-5.3"}, {"key": "glm-5.3"}],
+        [{"key": "glm-5.3"}, {"key": "deepseek-v4-flash"}, {"key": "extra"}],
+        [{"key": "glm-5.3"}, None],
+    ],
+)
+def test_explicit_selection_requires_exact_candidate_matrix(monkeypatch, selected):
+    monkeypatch.setattr(
+        "scripts.ci.ppu_pr_nightly._run_candidate_recipe_select",
+        lambda source, models: selected,
+    )
+    with pytest.raises(Rejected, match="Expected exact Recipe model sanity cases"):
+        resolve_cases(ROOT, "glm-5.3,deepseek-v4-flash", True)
+
+
+@pytest.mark.parametrize(
+    "selected,error",
+    [
+        ([], "No Recipe"),
+        ([None], "Malformed"),
+        ([{}], "Invalid"),
+        ([{"key": "../escape"}], "Invalid"),
+        ([{"key": "missing-policy"}], "Invalid"),
+        ([{"key": "glm-5.3"}, {"key": "glm-5.3"}], "Invalid"),
+    ],
+)
+def test_all_selection_rejects_invalid_candidate_matrix(monkeypatch, selected, error):
+    monkeypatch.setattr(
+        "scripts.ci.ppu_pr_nightly._run_candidate_recipe_select",
+        lambda source, models: selected,
+    )
+    with pytest.raises(Rejected, match=error):
+        resolve_cases(ROOT, "all", True)
+
+
+@pytest.mark.parametrize("case_spec", ["glm-5.3", "all"])
+@pytest.mark.parametrize(
+    "output,exit_code", [("not-json", 0), ("{}", 0), ('{"include": []}', 1)]
+)
+def test_candidate_selector_failure_has_no_legacy_fallback(
+    tmp_path, case_spec, output, exit_code
+):
+    selector = tmp_path / "scripts/ci/ppu_e2e_select.py"
+    selector.parent.mkdir(parents=True)
+    selector.write_text(f"print({output!r})\nraise SystemExit({exit_code})\n")
+    policy = tmp_path / "tests/ppu/policy/models/glm-5.3.yaml"
+    policy.parent.mkdir(parents=True)
+    policy.write_text("{}\n")
+    with pytest.raises(Rejected, match="Recipe policy selection failed"):
+        resolve_cases(tmp_path, case_spec, True)
+
+
+def test_select_cli_emits_only_recipe_outputs():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "scripts.ci.ppu_pr_nightly",
+            "select",
+            str(ROOT),
+            "glm-5.3",
+            "true",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    outputs = dict(line.split("=", 1) for line in result.stdout.splitlines())
+    assert set(outputs) == {"recipe_models", "recipe_matrix"}
+    assert outputs["recipe_models"] == "glm-5.3"
+    assert json.loads(outputs["recipe_matrix"]) == build_recipe_matrix(
+        "glm-5.3", "model_sanity"
+    )
 
 
 @pytest.mark.parametrize(
@@ -109,7 +186,7 @@ def test_case_resolution_reads_the_candidate_instead_of_the_controller_checkout(
 def test_device_matrix_uses_the_exact_selected_cases(tmp_path, scope):
     two_models = "glm-5.3,deepseek-v4-flash"
     two_cases = build_recipe_matrix(two_models, "model_sanity")
-    _, single_case, _ = resolve_cases(ROOT, "glm-5.3", True)
+    _, single_case = resolve_cases(ROOT, "glm-5.3", True)
     swapped = build_recipe_matrix("deepseek-v4-flash,glm-5.3", "model_sanity")
     values = {
         "single": ("glm-5.3", json.dumps(single_case), single_case),
@@ -158,20 +235,26 @@ def test_device_matrix_uses_the_exact_selected_cases(tmp_path, scope):
     assert json.loads(line.removeprefix("recipe_matrix=")) == expected
 
 
-def test_pr_nightly_workflow_pins_same_head_serializes_lanes_and_keeps_ci_status_separate():
+def test_pr_nightly_workflow_pins_same_head_recipe_only_and_keeps_ci_status_separate():
     workflows = ROOT / ".github/workflows"
     workflow = yaml.safe_load((workflows / "ppu-pr-nightly.yaml").read_text())
     assert set(workflow[True]) == {"workflow_dispatch"}
     assert workflow["permissions"] == {}
     assert workflow["concurrency"]["queue"] == "max"
     jobs = workflow["jobs"]
+    assert set(jobs) == {"validate", "select", "build", "recipe", "report"}
     assert jobs["validate"]["steps"][0]["with"]["ref"] == "${{ github.sha }}"
     assert "default_branch" in jobs["validate"]["if"]
+    validate_step = next(step for step in jobs["validate"]["steps"] if "run" in step)
+    assert validate_step["env"]["INPUTS_JSON"] == "${{ toJSON(inputs) }}"
+    assert (
+        validate_step["env"]["DEFAULT_BRANCH"]
+        == "${{ github.event.repository.default_branch }}"
+    )
     assert jobs["select"]["needs"] == "validate"
     assert jobs["select"]["permissions"] == {"contents": "read"}
     assert jobs["select"]["outputs"] == {
         "recipe_models": "${{ steps.select.outputs.recipe_models }}",
-        "legacy_models": "${{ steps.select.outputs.legacy_models }}",
         "recipe_matrix": "${{ steps.select.outputs.recipe_matrix }}",
     }
     assert jobs["select"]["steps"][1]["with"] == {
@@ -181,16 +264,7 @@ def test_pr_nightly_workflow_pins_same_head_serializes_lanes_and_keeps_ci_status
     }
     assert jobs["build"]["needs"] == "select"
     assert jobs["build"]["with"]["pr_head_sha"] == "${{ inputs.head_sha }}"
-    assert jobs["legacy"]["needs"] == ["select", "build"]
-    assert jobs["legacy"]["if"] == "needs.select.outputs.legacy_models != ''"
-    assert jobs["legacy"]["with"] == {
-        "pr_mode": True,
-        "pr_head_sha": "${{ inputs.head_sha }}",
-        "wheel_source_sha": "${{ inputs.head_sha }}",
-        "build_run_id": "${{ github.run_id }}",
-        "models": "${{ needs.select.outputs.legacy_models }}",
-    }
-    assert jobs["recipe"]["needs"] == ["select", "build", "legacy"]
+    assert jobs["recipe"]["needs"] == ["select", "build"]
     assert "!cancelled()" in jobs["recipe"]["if"]
     assert "needs.select.result == 'success'" in jobs["recipe"]["if"]
     assert "needs.build.result == 'success'" in jobs["recipe"]["if"]
@@ -204,8 +278,15 @@ def test_pr_nightly_workflow_pins_same_head_serializes_lanes_and_keeps_ci_status
         "models": "${{ needs.select.outputs.recipe_models }}",
         "selected_matrix": "${{ needs.select.outputs.recipe_matrix }}",
     }
+    assert jobs["report"]["needs"] == ["validate", "select", "build", "recipe"]
     assert "needs.validate.result == 'success'" in jobs["report"]["if"]
     assert jobs["report"]["steps"][0]["with"]["ref"] == "${{ github.sha }}"
+    report_step = next(step for step in jobs["report"]["steps"] if "run" in step)
+    assert report_step["env"]["INPUTS_JSON"] == "${{ toJSON(inputs) }}"
+    assert (
+        report_step["env"]["DEFAULT_BRANCH"]
+        == "${{ github.event.repository.default_branch }}"
+    )
     downloads = [
         step
         for step in jobs["report"]["steps"]
@@ -213,19 +294,63 @@ def test_pr_nightly_workflow_pins_same_head_serializes_lanes_and_keeps_ci_status
     ]
     assert {step["with"]["pattern"] for step in downloads} == {
         "ppu-recipe-model_sanity-*-${{ github.run_id }}-*",
-        "ppu-pr-nightly-legacy-*-${{ github.run_id }}-*",
     }
+    assert len(downloads) == 1
+    assert downloads[0]["with"]["path"] == "${{ runner.temp }}/nightly-case-summaries"
+    assert downloads[0]["if"] == (
+        "needs.select.outputs.recipe_models != '' && needs.build.result == 'success'"
+    )
+    assert jobs["recipe"]["permissions"] == {"contents": "read", "actions": "read"}
+    assert jobs["report"]["permissions"] == {
+        "contents": "read",
+        "actions": "read",
+        "issues": "write",
+        "pull-requests": "write",
+    }
+    for job in jobs.values():
+        for step in job.get("steps", []):
+            if step.get("uses", "").startswith("actions/checkout@"):
+                assert step["with"]["persist-credentials"] is False
     assert all("statuses" not in job.get("permissions", {}) for job in jobs.values())
     assert all("secrets" not in job for job in jobs.values())
-
-    legacy_leaf = yaml.safe_load((workflows / "_ppu-accuracy-tests.yaml").read_text())
-    assert legacy_leaf["jobs"]["accuracy"]["strategy"]["max-parallel"] == 1
 
     command = yaml.safe_load((workflows / "run-ci-command.yml").read_text())
     assert any(
         step.get("run") == "python3 -m scripts.ci.ppu_pr_nightly command"
         for step in command["jobs"]["command"]["steps"]
     )
+
+
+def test_pr_nightly_resolves_nas_mounts_before_staging_candidate_code():
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/_ppu-recipe-model-sanity.yaml").read_text()
+    )
+    steps = workflow["jobs"]["sanity"]["steps"]
+    by_id = {step.get("id"): step for step in steps}
+    verify, image, probe, mounts, recipe = (
+        by_id[key]
+        for key in (
+            "verify-trusted",
+            "runtime-image",
+            "mount-probe",
+            "mounts",
+            "recipe",
+        )
+    )
+    source = next(step for step in steps if step["name"] == "Check out vLLM SAIL")
+    assert steps.index(verify) < steps.index(image) < steps.index(probe)
+    assert steps.index(probe) < steps.index(mounts) < steps.index(source)
+    assert probe["if"] == "inputs.selected_matrix != ''"
+    assert probe["with"]["default_nas_mounts"] == "none"
+    assert probe["with"]["host_volumes"] == "/nas_aisw/datasets:/nas_aisw/datasets:ro"
+    assert probe["with"]["log_dir"] == mounts["env"]["MOUNT_LOG_DIR"]
+    assert probe["with"]["log_dir"] == "${{ steps.runtime.outputs.mount_log_dir }}"
+    assert recipe["with"]["log_dir"] == "${{ steps.runtime.outputs.log_dir }}"
+    for step_id in ("collect", "retain"):
+        assert by_id[step_id]["env"]["LOG_DIR"] == recipe["with"]["log_dir"]
+    assert recipe["with"]["default_nas_mounts"] == "none"
+    assert recipe["with"]["host_volumes"] == "${{ steps.mounts.outputs.volumes }}"
+    assert probe["with"]["image"] == recipe["with"]["image"]
 
 
 def test_recipe_sanity_isolates_actions_env_and_sanitizes_diagnostics(tmp_path):
@@ -237,68 +362,31 @@ def test_recipe_sanity_isolates_actions_env_and_sanitizes_diagnostics(tmp_path):
         step for step in steps if step.get("uses", "").startswith("actions/checkout@")
     ]
     assert len(checkouts) == 2
-    assert checkouts[1]["with"]["ref"] == "${{ github.sha }}"
-    assert checkouts[1]["with"]["sparse-checkout"] == "scripts/ci"
-    assert checkouts[1]["with"]["persist-credentials"] is False
+    assert checkouts[0]["with"]["ref"] == "${{ github.sha }}"
+    assert checkouts[0]["with"]["sparse-checkout"] == "scripts/ci"
+    assert checkouts[0]["with"]["persist-credentials"] is False
 
     runtime_step = next(step for step in steps if step.get("id") == "recipe")
     retain_step = next(step for step in steps if step.get("id") == "retain")
     publish_step = next(step for step in steps if step.get("id") == "publish")
-    for step in (runtime_step, retain_step, publish_step):
+    for step in (retain_step, publish_step):
         assert step["env"]["TRUSTED_CI_DIR"] == "${{ steps.runtime.outputs.trusted }}"
-
-    # 1. Verify Actions control env is stripped before executing the wrapper,
-    #    while legitimate runtime env vars pass through.
-    trusted_dir = tmp_path / "trusted"
-    candidate_dir = tmp_path / "candidate"
-    (trusted_dir / "scripts/ci").mkdir(parents=True)
-    (candidate_dir / "scripts/ci").mkdir(parents=True)
-    (candidate_dir / "scripts/ci/ppu_runtime_container.sh").write_text(
-        "echo CANDIDATE_WRAPPER_EXECUTED >&2; exit 99\n"
+    assert (
+        runtime_step["env"]["SAIL_K8S_TRUSTED_REL"]
+        == "${{ steps.runtime.outputs.trusted_rel }}"
     )
-    probe_out = tmp_path / "env-probe.json"
-    (trusted_dir / "scripts/ci/ppu_runtime_container.sh").write_text(
-        "python3 - <<'PY'\n"
-        "import json, os\n"
-        f"open({str(probe_out)!r}, 'w').write(json.dumps(dict(os.environ)))\n"
-        "PY\n"
+    assert (
+        runtime_step["with"]["command"]
+        == 'bash "${SOURCE_DIR}/${SAIL_K8S_TRUSTED_REL}/scripts/ci/ppu_k8s_pod_entrypoint.sh" recipe-sanity\n'
+    )
+    assert "secrets." not in str(runtime_step)
+    assert not any(
+        key.startswith(("ACTIONS_", "GITHUB_", "RUNNER_"))
+        for key in runtime_step["env"]
     )
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
-    result = subprocess.run(
-        ["bash", "-e", "-o", "pipefail", "-c", runtime_step["run"]],
-        env={
-            **os.environ,
-            "TRUSTED_CI_DIR": str(trusted_dir),
-            "PPU_CI_SOURCE_DIR": str(candidate_dir),
-            "PPU_CI_ARTIFACT_DIR": str(artifacts),
-            "MODEL_ID": "test/model",
-            "GITHUB_RUN_ID": "900",
-            "GITHUB_RUN_ATTEMPT": "2",
-            "ACTIONS_RUNTIME_TOKEN": "synthetic-actions-token",
-            "GITHUB_TOKEN": "synthetic-gh-token",
-            "GITHUB_OUTPUT": str(tmp_path / "gh-output"),
-            "GITHUB_ENV": str(tmp_path / "gh-env"),
-            "GITHUB_PATH": str(tmp_path / "gh-path"),
-            "GITHUB_STEP_SUMMARY": str(tmp_path / "gh-summary"),
-        },
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
-    seen_env = json.loads(probe_out.read_text())
-    for forbidden in (
-        "ACTIONS_RUNTIME_TOKEN",
-        "GITHUB_TOKEN",
-        "GITHUB_OUTPUT",
-        "GITHUB_ENV",
-        "GITHUB_PATH",
-        "GITHUB_STEP_SUMMARY",
-    ):
-        assert forbidden not in seen_env
-    assert seen_env["MODEL_ID"] == "test/model"
-    assert seen_env["GITHUB_RUN_ID"] == "900"
-    assert seen_env["GITHUB_RUN_ATTEMPT"] == "2"
+    candidate_dir = tmp_path / "candidate"
 
     # 2. Verify publish step allowlists diagnostics output before stdout,
     #    summary.json, and GITHUB_STEP_SUMMARY (adversarial + normal control).
@@ -349,13 +437,6 @@ def test_recipe_sanity_isolates_actions_env_and_sanitizes_diagnostics(tmp_path):
 def test_trusted_runtime_container_never_executes_candidate_runtime_image_on_host(
     tmp_path,
 ):
-    recipe = yaml.safe_load(
-        (ROOT / ".github/workflows/_ppu-recipe-model-sanity.yaml").read_text()
-    )
-    runtime_step = next(
-        step for step in recipe["jobs"]["sanity"]["steps"] if step.get("id") == "recipe"
-    )
-
     # Set up trusted checkout with the real ppu_runtime_container.sh and a
     # recording trusted ppu_runtime_image.sh.
     trusted_dir = tmp_path / "trusted"
@@ -431,7 +512,11 @@ def test_trusted_runtime_container_never_executes_candidate_runtime_image_on_hos
     (fake_bin / "docker").chmod(0o755)
 
     result = subprocess.run(
-        ["bash", "-e", "-o", "pipefail", "-c", runtime_step["run"]],
+        [
+            "bash",
+            str(trusted_dir / "scripts/ci/ppu_runtime_container.sh"),
+            "recipe-sanity",
+        ],
         env={
             **os.environ,
             "PATH": os.pathsep.join((str(fake_bin), os.environ["PATH"])),
@@ -447,7 +532,7 @@ def test_trusted_runtime_container_never_executes_candidate_runtime_image_on_hos
             "PPU_CI_DG_CACHE_DIR": str(dg_cache),
             "GSM8K_DATASET_PATH": str(gsm8k),
             "MODEL_ID": "test/model",
-            "RECIPE_PATH": "tests/ppu/recipes/test.yaml",
+            "RECIPE_PATH": "recipes/models/test.yaml",
             "POLICY_PATH": "tests/ppu/policy/models/test.yaml",
             "TIER": "model_sanity",
             "PRESET": "",
@@ -463,7 +548,7 @@ def test_trusted_runtime_container_never_executes_candidate_runtime_image_on_hos
     assert not candidate_marker.exists(), (
         "Candidate ppu_runtime_image.sh must never execute on the host"
     )
-    assert result.returncode == 0, (artifacts_dir / "launcher.log").read_text()
+    assert result.returncode == 0, result.stderr
     assert trusted_marker.is_file()
     assert (artifacts_dir / "runtime-image-id.txt").read_text().strip() == image_id
     assert f"source={candidate_dir.resolve()},target=/source,readonly" in (
@@ -471,19 +556,112 @@ def test_trusted_runtime_container_never_executes_candidate_runtime_image_on_hos
     )
 
 
-def test_resolves_qwen38_flash_next_recipe_and_legacy_without_ambiguity() -> None:
-    recipe_cases, recipe_matrix, legacy_cases = resolve_cases(
+def test_resolves_qwen38_flash_next_recipes_and_rejects_retired_legacy() -> None:
+    recipe_cases, recipe_matrix = resolve_cases(
         ROOT, "qwen3.8-flash-next,qwen3.8-flash-next-dp8-ep", True
     )
     assert recipe_cases == ["qwen3.8-flash-next", "qwen3.8-flash-next-dp8-ep"]
     assert recipe_matrix == build_recipe_matrix(
         "qwen3.8-flash-next,qwen3.8-flash-next-dp8-ep", "model_sanity"
     )
-    assert legacy_cases == []
-
     for recipe_enabled in (True, False):
-        assert resolve_cases(ROOT, "qwen3.8-flash-next-dp-ep", recipe_enabled) == (
-            [],
-            None,
-            ["qwen3.8-flash-next-dp-ep"],
+        with pytest.raises(Rejected, match="Unknown Nightly Recipe policy|disabled"):
+            resolve_cases(ROOT, "qwen3.8-flash-next-dp-ep", recipe_enabled)
+
+
+def test_pr_nightly_cli_validate_and_report_work_without_event_file(tmp_path):
+    from tests.ut.test_ppu_ci_command import (
+        ENV,
+        PR,
+        SHA,
+        FakeGitHub,
+        permission,
+    )
+    from tests.ut.test_ppu_ci_command import (
+        ROOT as REPO_ROOT,
+    )
+
+    inputs = {
+        "pr_number": "7",
+        "head_sha": SHA,
+        "requester": "author",
+        "comment_id": "42",
+        "case_id": "glm-5.3",
+    }
+    gh = FakeGitHub()
+    gh.add("GET", REPO_ROOT + "/pulls/7", PR)
+    permission(gh, value="write")
+    gh.add(
+        "GET",
+        REPO_ROOT + "/issues/comments/42",
+        {
+            "id": 42,
+            "issue_url": f"https://api.github.example{REPO_ROOT}/issues/7",
+            "user": {"login": "author", "type": "User"},
+            "body": "/ci run nightly glm-5.3",
+        },
+    )
+    env = {
+        **ENV,
+        "GITHUB_API_URL": "https://api.github.example",
+        "GITHUB_EVENT_PATH": str(tmp_path / "missing-event.json"),
+        "INPUTS_JSON": json.dumps(inputs),
+        "DEFAULT_BRANCH": "main",
+    }
+    assert (
+        ci_main(
+            ["validate"],
+            env=env,
+            github=gh,
+            sleep=lambda _: None,
+            controller=NightlyController,
+        )
+        == 0
+    )
+
+    summary = tmp_path / "summary.json"
+    summary.write_text(
+        json.dumps(
+            {
+                "status": "pass",
+                "gsm8k": {"score": 0.97, "samples": 1319},
+                "micro_e2e": "pass",
+            }
+        )
+    )
+    report_gh = FakeGitHub()
+    report_gh.page("/issues/7/comments", [])
+    report_gh.add("POST", REPO_ROOT + "/issues/7/comments", {})
+    report_env = {
+        **env,
+        "SUMMARY_PATH": str(summary),
+        "NEEDS": json.dumps(
+            {
+                "select": {
+                    "result": "success",
+                    "outputs": {"recipe_models": "glm-5.3"},
+                },
+                "build": {"result": "success"},
+                "recipe": {"result": "success"},
+            }
+        ),
+    }
+    assert (
+        ci_main(
+            ["report"],
+            env=report_env,
+            github=report_gh,
+            sleep=lambda _: None,
+            controller=NightlyController,
+        )
+        == 0
+    )
+    assert len(report_gh.writes("/issues/7/comments")) == 1
+    with pytest.raises(FileNotFoundError):
+        ci_main(
+            ["command"],
+            env=env,
+            github=FakeGitHub(),
+            sleep=lambda _: None,
+            controller=NightlyController,
         )

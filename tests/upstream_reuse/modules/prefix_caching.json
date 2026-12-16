@@ -1,0 +1,47 @@
+{
+  "important": false,
+  "cpu": [
+    "tests/v1/core/prefix_cache/test_mamba_shared_prefix_checkpoint.py",
+    "tests/v1/core/prefix_cache/test_partial_prefix_cache_hits.py",
+    "tests/v1/core/prefix_cache/test_partial_prefix_cache_primitives.py",
+    "tests/v1/core/test_prefix_caching.py",
+    "tests/v1/core/test_prefix_replay.py",
+    "tests/v1/core/test_prompt_block_hash_vectors.py"
+  ],
+  "ppu": [],
+  "metadata": {
+    "tests/v1/core/prefix_cache/test_mamba_shared_prefix_checkpoint.py": {
+      "seconds": 17,
+      "min_passed": 8
+    },
+    "tests/v1/core/prefix_cache/test_partial_prefix_cache_hits.py": {
+      "seconds": 76,
+      "min_passed": 196,
+      "config_fixtures": [
+        "facebook/opt-125m"
+      ]
+    },
+    "tests/v1/core/prefix_cache/test_partial_prefix_cache_primitives.py": {
+      "seconds": 19,
+      "min_passed": 15
+    },
+    "tests/v1/core/test_prefix_caching.py": {
+      "seconds": 124,
+      "min_passed": 292,
+      "config_fixtures": [
+        "facebook/opt-125m"
+      ]
+    },
+    "tests/v1/core/test_prefix_replay.py": {
+      "seconds": 24,
+      "min_passed": 22,
+      "config_fixtures": [
+        "facebook/opt-125m"
+      ]
+    },
+    "tests/v1/core/test_prompt_block_hash_vectors.py": {
+      "seconds": 14,
+      "min_passed": 1
+    }
+  }
+}

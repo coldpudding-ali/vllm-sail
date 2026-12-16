@@ -29,6 +29,9 @@ def _deepgemm_hw_default() -> bool:
 
 BOOL_DEFAULTS = {
     "STRICT_COMPAT": False,
+    "STEP5_MEGA_MOE_OVERLAP": True,
+    "STEP5_TP_DENSE_FFN": False,
+    "MEGA_MOE_ULTRA_EP": False,
     "FUSED_RMSNORM_QUANT": False,
     "USE_OPT_TOKEN_GROUP_QUANT": False,
     "USE_PLA": True,
@@ -39,15 +42,20 @@ BOOL_DEFAULTS = {
     "DISABLE_MOE_WNA16_CUDA": False,
     "FORCE_MOE_WNA16_CUDA": False,
     "ENABLE_MOE_MARLIN": False,
-    "KIMI_K3_MOE_SEQUENCE_PARALLEL": True,
     "DISABLE_MEGA_MHC": False,
+    "SPARSE_MLA_FP8_PREFILL": False,
     "USE_TRITON_INT8_QUANT": True,
     "ENABLE_FP8_TO_INT8": False,
-    "STEP5_DSA_SCORES": False,
-    "STEP5_JOINT_PREPARE": False,
+    "STEP5_JOINT_PREPARE": True,
     "STEP5_DSA_SELECTOR_PPU": False,
+    "STEP5_QKNORM_ROPE_CACHEKV": True,
+    "STEP5_FUSED_ROUTER": True,
+    "STEP5_FUSED_SWA_DECODE": True,
+    "STEP5_INDEXER_PER_TOKEN": True,
     "STEP5_DSA_PREFILL_PPU": False,
+    "STEP5_DSA_PREFILL_FP8": False,
     "STEP5_DSA_PREFILL_BATCH_ATTENTION": False,
+    "STEP5_DSA_SELECTOR_FUSED_SORT": True,
     "NVTX_PROFILE": False,
     "NVTX_DUMP_DICT": False,
     "NVTX_DUMP_TOPK": False,
@@ -61,7 +69,12 @@ BOOL_DEFAULTS = {
     "FUSED_ATTN_PER_TOKEN_SCALE": False,
 }
 INT_DEFAULTS = {
+    "STEP5_DSA_PREFILL_QUERY_TILE": 0,
+    "MEGA_MOE_ULTRA_EP_MIN_TOKENS": 256,
+    "MEGA_MOE_ULTRA_EP_REDUNDANT_EXPERTS": 2,
     "KPOOL_MAX_DENSE_POOLS": 1 << 21,
+    "STEP5_DSA_SCORE_MAX_BYTES": 1 << 30,
+    "DEEPEP_LL_MAX_TOKENS": 0,
 }
 BACKENDS = ("MOE_BACKEND", "DENSE_BACKEND")
 # String env vars with a non-None default and no legacy VLLM_PPU_* alias.
@@ -69,6 +82,7 @@ STRING_DEFAULTS = {
     "KPOOL_DECODE_LOGITS": "paged",
     "QSA_KERNEL": "auto",
     "MEGA_MOE_MMA_TYPE": "fp8xfp4",
+    "NVTX_DUMP_TOPK_DIR": "",
 }
 
 
@@ -76,6 +90,80 @@ STRING_DEFAULTS = {
 def clean_plugin_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in dir(envs):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.mark.parametrize(
+    "name,raw,expected",
+    [
+        ("VLLM_SAIL_STEP5_DSA_SCORES", " V3 ", "v3"),
+        ("VLLM_SAIL_STEP5_DSA_SCORE_DECODE", " V2 ", "v2"),
+        ("VLLM_SAIL_STEP5_DSA_SCORE_MAX_BYTES", "0", 0),
+        ("VLLM_SAIL_STEP5_JOINT_PREPARE", "0", False),
+        ("VLLM_SAIL_STEP5_DSA_SELECTOR_PPU", "1", True),
+        ("VLLM_SAIL_STEP5_DSA_PREFILL_PPU", "1", True),
+        ("VLLM_SAIL_STEP5_DSA_PREFILL_BACKEND", "NATIVE", "native"),
+        ("VLLM_SAIL_STEP5_DSA_PREFILL_BATCH_ATTENTION", "1", True),
+        ("VLLM_STEP5_INDEXER_FP8_AS_FP16", "1", True),
+    ],
+)
+def test_step5_settings_resolve_current_environment_on_each_read(
+    monkeypatch, name, raw, expected
+):
+    default = getattr(envs, name)
+    assert default != expected
+    names = (name, *envs._aliases.get(name, ()))
+    for value in (raw, None, raw):
+        if value is None:
+            monkeypatch.delenv(name)
+        else:
+            monkeypatch.setenv(name, value)
+        current = default if value is None else expected
+        for candidate in names:
+            assert getattr(envs, candidate) == current
+            assert envs.is_set(candidate) is (value is not None)
+        assert envs.snapshot()[name] == current
+
+
+@pytest.mark.parametrize("raw,expected", [(None, "v2"), ("", "v0"), ("V1", "v1")])
+def test_step5_lazy_reads_preserve_alias_precedence_and_explicit_empty(
+    monkeypatch, raw, expected
+):
+    sail = "VLLM_SAIL_STEP5_DSA_SCORES"
+    ppu = "VLLM_PPU_STEP5_DSA_SCORES"
+    monkeypatch.setenv(ppu, "v2")
+    if raw is not None:
+        monkeypatch.setenv(sail, raw)
+    assert getattr(envs, sail) == getattr(envs, ppu) == expected
+    assert envs.is_set(sail) and envs.is_set(ppu)
+    assert envs.snapshot()[sail] == expected
+    monkeypatch.delenv(sail, raising=False)
+    assert getattr(envs, sail) == getattr(envs, ppu) == "v2"
+    monkeypatch.delenv(ppu)
+    assert getattr(envs, sail) == getattr(envs, ppu) == "v0"
+    assert not envs.is_set(sail) and not envs.is_set(ppu)
+    assert envs.snapshot()[sail] == "v0"
+
+
+@pytest.mark.parametrize(
+    "name,raw",
+    [
+        ("VLLM_SAIL_STEP5_DSA_SCORES", "v4"),
+        ("VLLM_PPU_STEP5_DSA_SCORE_DECODE", "v3"),
+        ("VLLM_SAIL_STEP5_DSA_SCORE_MAX_BYTES", "-1"),
+        ("VLLM_SAIL_STEP5_DSA_PREFILL_BACKEND", "invalid"),
+    ],
+)
+def test_invalid_step5_value_is_checked_only_when_read(monkeypatch, name, raw):
+    monkeypatch.setenv(name, raw)
+    assert envs.VLLM_SAIL_USE_DEEPSELECT is True
+    with pytest.raises(ValueError, match=name):
+        getattr(envs, name)
+    monkeypatch.delenv(name)
+    assert (
+        getattr(envs, name)
+        == envs.environment_variables[envs._canonical_names.get(name, name)]()
+    )
+    assert envs.VLLM_SAIL_STEP5_DSA_SCORES == "v0"
 
 
 def test_defaults_and_canonical_snapshot() -> None:
@@ -91,18 +179,21 @@ def test_defaults_and_canonical_snapshot() -> None:
     expected["VLLM_GDN_DECODE_KERNEL"] = "auto"
     expected["VLLM_SAIL_FP8_LOAD_POLICY"] = None
     expected["VLLM_SAIL_STEP5_DSA_PREFILL_BACKEND"] = "flashinfer"
+    expected["VLLM_SAIL_STEP5_DSA_SCORES"] = "v0"
     expected["VLLM_SAIL_STEP5_DSA_SCORE_DECODE"] = "v0"
     expected["VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT"] = None
     # Hardware-dependent default: ON for M890 and later, opt-in on 810E.
     expected["VLLM_SAIL_DENSE_BF16_DEEPGEMM"] = _deepgemm_hw_default()
+    expected["VLLM_SAIL_STEP5_STATIC_REDUNDANT_EXPERTS"] = 0
     assert envs.snapshot() == expected
     assert set(envs.environment_variables) == set(expected)
     for suffix in (*BOOL_DEFAULTS, *INT_DEFAULTS, *BACKENDS):
         assert getattr(envs, f"VLLM_PPU_{suffix}") == expected[f"VLLM_SAIL_{suffix}"]
 
 
-def test_mega_moe_mma_type_is_lazy_and_checks_choices(monkeypatch):
-    name = "VLLM_SAIL_MEGA_MOE_MMA_TYPE"
+@pytest.mark.parametrize("prefix", ["VLLM_SAIL", "VLLM_PPU"])
+def test_mega_moe_mma_type_is_lazy_and_checks_choices(monkeypatch, prefix):
+    name = prefix + "_MEGA_MOE_MMA_TYPE"
     assert getattr(envs, name) == "fp8xfp4"
     for mode in ("fp8xfp4", "bf16xfp4", "fp4xfp4", "int8xint8"):
         monkeypatch.setenv(name, f" {mode.upper()} ")
@@ -110,6 +201,39 @@ def test_mega_moe_mma_type_is_lazy_and_checks_choices(monkeypatch):
     monkeypatch.setenv(name, "unsupported")
     with pytest.raises(ValueError, match=name):
         getattr(envs, name)
+
+
+@pytest.mark.parametrize("prefix", ["VLLM_SAIL", "VLLM_PPU"])
+@pytest.mark.parametrize(
+    "suffix,modes",
+    [
+        ("SCORES", ("v0", "v1", "v2", "v3")),
+        ("SCORE_DECODE", ("v0", "v1", "v2")),
+    ],
+)
+def test_step5_score_modes_are_lazy_and_check_choices(
+    monkeypatch, prefix, suffix, modes
+):
+    sail = "VLLM_SAIL_STEP5_DSA_" + suffix
+    ppu = "VLLM_PPU_STEP5_DSA_" + suffix
+    name = prefix + "_STEP5_DSA_" + suffix
+    assert getattr(envs, sail) == getattr(envs, ppu) == "v0"
+    for mode in modes:
+        monkeypatch.setenv(name, f" {mode.upper()} ")
+        assert getattr(envs, sail) == getattr(envs, ppu) == mode
+    for invalid in (("2" if suffix == "SCORES" else "1"), "invalid", "v4"):
+        monkeypatch.setenv(name, invalid)
+        with pytest.raises(ValueError, match=", ".join(modes)):
+            getattr(envs, sail)
+    if suffix == "SCORE_DECODE":
+        monkeypatch.setenv(name, "v3")
+        with pytest.raises(ValueError, match=name):
+            getattr(envs, sail)
+    monkeypatch.setenv(ppu, "v2")
+    monkeypatch.setenv(sail, "")
+    assert getattr(envs, sail) == "v0"
+    monkeypatch.setenv(sail, "v1")
+    assert getattr(envs, ppu) == "v1"
 
 
 @pytest.mark.parametrize("prefix", ["VLLM_SAIL", "VLLM_PPU"])
@@ -144,18 +268,44 @@ def test_step5_decode_score_mode_supports_release_choices_and_alias(monkeypatch)
     assert envs.VLLM_PPU_STEP5_DSA_SCORE_DECODE == "v0"
 
 
-def test_step5_prefill_resident_score_accepts_release_v1_alias(monkeypatch):
+@pytest.mark.parametrize("prefix", ["VLLM_SAIL", "VLLM_PPU"])
+@pytest.mark.parametrize("raw,mode", [("0", "v0"), (" 1 ", "v1")])
+def test_step5_prefill_score_modes_keep_legacy_bool_values(
+    monkeypatch, prefix, raw, mode
+):
+    monkeypatch.setenv(prefix + "_STEP5_DSA_SCORES", raw)
+    assert envs.VLLM_SAIL_STEP5_DSA_SCORES == mode
+    assert envs.VLLM_PPU_STEP5_DSA_SCORES == mode
+
+
+def test_step5_legacy_score_value_keeps_canonical_precedence(monkeypatch):
     monkeypatch.setenv("VLLM_PPU_STEP5_DSA_SCORES", "v1")
-    assert envs.VLLM_SAIL_STEP5_DSA_SCORES is True
     monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORES", "0")
-    assert envs.VLLM_PPU_STEP5_DSA_SCORES is False
+    assert envs.VLLM_PPU_STEP5_DSA_SCORES == "v0"
+    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORES", "1")
+    assert envs.VLLM_SAIL_STEP5_DSA_SCORES == "v1"
+
+
+@pytest.mark.parametrize("raw", ["0", "1"])
+def test_decode_score_mode_does_not_accept_prefill_legacy_values(monkeypatch, raw):
+    monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SCORE_DECODE", raw)
+    with pytest.raises(ValueError, match="VLLM_SAIL_STEP5_DSA_SCORE_DECODE"):
+        _ = envs.VLLM_SAIL_STEP5_DSA_SCORE_DECODE
 
 
 @pytest.mark.parametrize("prefix", ["VLLM_SAIL", "VLLM_PPU"])
 @pytest.mark.parametrize(
     "suffix",
     [
+        "MEGA_ATTN_CACHE_WO_A",
+        "MEGA_ATTN_INT8_WO_A",
+        "MEGA_ATTN_INT_KV_PACKED",
+        "MEGA_ATTN_DIRECT_INT_KV",
         "STEP5_FUSED_NORM",
+        "STEP5_DSA_SCORE_COMPACT",
+        "STEP5_DSA_SCORE_GROUPED",
+        "STEP5_DSA_SCORE_DIRECT",
+        "STEP5_DSA_SCORE_DIRECT_MTP",
         "STEP5_DSA_SCORE_MQA",
         "STEP5_DSA_SCORE_MQA_BQ",
         "STEP5_DSA_PREFILL_MULTI_QUERY",
@@ -285,6 +435,20 @@ def test_is_set_recognizes_either_name_even_when_empty(
     monkeypatch.setenv(f"{prefix}_{suffix}", "")
     assert envs.is_set(sail) is True
     assert envs.is_set(ppu) is True
+
+
+def test_topk_dump_directory_is_lazy_and_preserves_alias_precedence(monkeypatch):
+    sail = "VLLM_SAIL_NVTX_DUMP_TOPK_DIR"
+    ppu = "VLLM_PPU_NVTX_DUMP_TOPK_DIR"
+    assert getattr(envs, sail) == ""
+    monkeypatch.setenv(ppu, "/tmp/TopK data")
+    assert getattr(envs, sail) == getattr(envs, ppu) == "/tmp/TopK data"
+    for raw in ("", "/tmp/NewTopK"):
+        monkeypatch.setenv(sail, raw)
+        assert getattr(envs, sail) == getattr(envs, ppu) == raw
+        assert envs.snapshot()[sail] == raw
+    monkeypatch.delenv(sail)
+    assert getattr(envs, sail) == "/tmp/TopK data"
 
 
 def test_sdk_path_is_lazy(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -534,17 +698,16 @@ def test_env_specs_cover_all_variables_and_match_defaults() -> None:
         assert spec.getter() == expected
 
 
-def test_environment_variables_doc_is_up_to_date() -> None:
+def test_environment_reference_covers_all_declared_variables(monkeypatch) -> None:
     from tools import render_env_docs
 
-    doc_path = (
-        Path(__file__).parents[2] / "docs" / "user_guide" / "environment_variables.md"
-    )
-    assert doc_path.is_file(), (
-        "docs/user_guide/environment_variables.md is missing; regenerate with: "
-        f"{render_env_docs.REGENERATE_COMMAND}"
-    )
-    assert doc_path.read_text(encoding="utf-8") == render_env_docs.render(), (
-        "docs/user_guide/environment_variables.md is out of date; regenerate with: "
-        f"{render_env_docs.REGENERATE_COMMAND}"
-    )
+    rendered = render_env_docs.render()
+    rows = [
+        line.split(" | ", 2)[0]
+        for line in rendered.splitlines()
+        if line.startswith("| `")
+    ]
+    assert sorted(rows) == sorted(f"| `{name}`" for name in envs.environment_specs)
+    for name in envs.environment_specs:
+        monkeypatch.setenv(name, "local-value-must-not-be-published")
+    assert render_env_docs.render() == rendered

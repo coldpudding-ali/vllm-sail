@@ -1,12 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # ruff: noqa: E402
-"""Native GDN MTP accuracy against unfused Triton and eager PyTorch.
+"""GDN MTP accuracy against Triton and PyTorch.
 
-Retains vLLM v0.31.0 test_fused_gdn_post_conv.py's head/TP baseline and extends
-its dtype, layout, padding, numerical-boundary and multi-round coverage. Every
-round checks output, per-token state writes and untouched storage. The eager
-oracle has separate worked-example CPU tests; none substitutes for a PPU run.
+Head and TP baseline from vLLM v0.31.0's test_fused_gdn_post_conv.py.
 """
 
 from types import SimpleNamespace
@@ -28,17 +25,14 @@ pytestmark = pytest.mark.ppu
 
 @pytest.fixture(scope="module")
 def runtime():
-    # Delay runtime imports so a CPU torch environment can collect the complete
-    # matrix. Missing native kernels on an actual PPU are failures, not skips.
+    # Defer runtime imports so the suite can be collected on CPU.
     if not torch.cuda.is_available():
         pytest.skip("requires a real PPU")
     import vllm_sail
 
     vllm_sail.register_out_of_tree()
     from vllm import _custom_ops as ops
-    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
-        QwenGatedDeltaNetAttention,
-    )
+    from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn
     from vllm.platforms import current_platform
     from vllm.third_party.flash_linear_attention.ops import (
         fused_sigmoid_gating_delta_rule_update,
@@ -55,7 +49,7 @@ def runtime():
         ops=ops,
         update=fused_sigmoid_gating_delta_rule_update,
         rmsnorm=rmsnorm_fn,
-        layer=QwenGatedDeltaNetAttention,
+        gdn=qwen_gdn_linear_attn,
         pla_handle=get_sail_cuda_pla_k_last,
     )
 
@@ -136,7 +130,7 @@ def test_all_head_and_dtype_combinations(
     check_case(inp, runtime, record_property)
 
 
-@pytest.mark.parametrize("length", range(1, 9))
+@pytest.mark.parametrize("length", range(1, 17))
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("activation", ["silu", "sigmoid"])
 @torch.inference_mode()
@@ -317,27 +311,101 @@ def test_ten_rounds_of_rewind_with_changing_request_lengths(
         previous = inp.lengths
 
 
-@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("activation", ["silu", "sigmoid"])
+@pytest.mark.parametrize(
+    "length,beta_scale,backend",
+    [
+        (9, 1.0, "native"),
+        (10, 1.0, "native"),
+        (16, 1.0, "native"),
+        (17, 1.0, "triton"),
+        (16, 2.0, "triton"),
+    ],
+)
 @torch.inference_mode()
-def test_layer_post_conv_entrypoint_matches_both_references(
-    runtime,
-    record_property,
-    state_dtype,
-    activation,
+def test_layer_verification_window_matches_both_references(
+    runtime, monkeypatch, record_property, length, beta_scale, backend
 ):
-    inp = make_inputs(
-        (8, 3, 0),
-        state_dtype=state_dtype,
-        activation=activation,
-        seed=67,
+    gdn = runtime.gdn
+    inp = make_inputs((length, 3), seed=67)
+    kw = inp.kwargs
+    tokens, qkv_dim = kw["mixed_qkv"].shape
+    layer = object.__new__(gdn.QwenGatedDeltaNetAttention)
+    torch.nn.Module.__init__(layer)
+    layer.prefix = "gdn-verification"
+    layer.A_log = kw["A_log"]
+    layer.dt_bias = kw["dt_bias"]
+    layer.beta_scale = beta_scale
+    layer.gdn_decode_kernel = "cuda"
+    layer.use_replayssm = layer.enable_packed_recurrent_decode = False
+    layer.num_k_heads, layer.num_v_heads, layer.tp_size = 1, 2, 1
+    layer.head_k_dim = layer.head_v_dim = inp.state.shape[-1]
+    layer.key_dim = layer.num_k_heads * layer.head_k_dim
+    layer.value_dim = layer.num_v_heads * layer.head_v_dim
+    layer.layer_norm_epsilon = kw["norm_eps"]
+    layer.activation = kw["output_gate_activation"]
+    layer.norm = SimpleNamespace(
+        weight=kw["norm_weight"],
+        bias=None,
+        eps=kw["norm_eps"],
+        norm_before_gate=True,
+        activation=layer.activation,
     )
-    check_case(inp, runtime, record_property, eager=True, layer_entry=True)
+    layer.conv1d = SimpleNamespace(
+        weight=kw["mixed_qkv"].new_zeros((qkv_dim, 1, 1)), bias=None
+    )
+    conv_state = kw["mixed_qkv"].new_zeros((1, qkv_dim, 1))
+    # mixed_qkv already contains the convolution output.
+    monkeypatch.setattr(gdn, "causal_conv1d_update", lambda x, *args, **kwargs: x)
+    metadata = gdn.GDNAttentionMetadata(
+        num_prefills=0,
+        num_prefill_tokens=0,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_spec_decodes=len(inp.lengths),
+        num_spec_decode_tokens=tokens,
+        num_actual_tokens=tokens,
+        spec_sequence_masks=kw["num_accepted_tokens"].new_ones(
+            (len(inp.lengths),), dtype=torch.bool
+        ),
+        spec_state_indices_tensor=kw["state_indices"],
+        spec_query_start_loc=kw["cu_seqlens"],
+        num_accepted_tokens=kw["num_accepted_tokens"],
+    )
+    context = SimpleNamespace(attn_metadata={layer.prefix: metadata})
+    monkeypatch.setattr(gdn, "get_forward_context", lambda: context)
+
+    calls = []
+    native = gdn.fused_mtp_decode_impl()
+    triton = gdn.fused_sigmoid_gating_delta_rule_update
+
+    def track_native(**kwargs):
+        calls.append("native")
+        return native(**kwargs)
+
+    def track_triton(**kwargs):
+        calls.append("triton")
+        assert kwargs["beta_scale"] == beta_scale
+        return triton(**kwargs)
+
+    monkeypatch.setattr(gdn, "fused_mtp_decode_impl", lambda: track_native)
+    monkeypatch.setattr(gdn, "fused_sigmoid_gating_delta_rule_update", track_triton)
+
+    def run(kw, state, out):
+        layer.kv_cache = (conv_state, state)
+        layer._forward_core_fused_norm(
+            kw["mixed_qkv"], kw["b"], kw["a"], kw["output_gate"], out
+        )
+
+    check_case(
+        inp, runtime, record_property, eager=True, run=run, beta_scale=beta_scale
+    )
+    record_property("backend", ",".join(calls))
+    assert calls == [backend] * 3
 
 
 @pytest.mark.parametrize(
     "lengths,width,message",
-    [((0,), 1, "at least one token"), ((8,), 9, "1 <= S <= 8")],
+    [((0,), 1, "at least one token"), ((16,), 17, "1 <= S <= 16")],
 )
 def test_empty_input_and_excess_mtp_width_are_rejected(
     runtime, lengths, width, message

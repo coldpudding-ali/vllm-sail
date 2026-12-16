@@ -31,76 +31,212 @@ def _uses_int8():
 
 
 @patch(
-    _PREFIX + ".common.ops", "fused_indexer_q_rope_quant",
-    reason=REASON, remove_when=REMOVE_WHEN,
+    _PREFIX + ".common.ops",
+    "fused_indexer_q_rope_quant",
+    reason=REASON,
+    remove_when=REMOVE_WHEN,
 )
 def fused_indexer_q_rope_quant(
-    positions, index_q, index_q_cos_sin_cache, index_weights,
-    index_weights_softmax_scale, index_weights_head_scale, use_fp4=False,
-    weights_out_dtype=torch.float32, *, output_buffers=None,
+    positions,
+    index_q,
+    index_q_cos_sin_cache,
+    index_weights,
+    index_weights_softmax_scale,
+    index_weights_head_scale,
+    use_fp4=False,
+    weights_out_dtype=torch.float32,
+    *,
+    output_buffers=None,
 ):
     if not _uses_int8() or use_fp4:
         if output_buffers is not None:
-            raise ValueError("output_buffers is supported only on the PPU V4.1 INT8 path")
+            raise ValueError(
+                "output_buffers is supported only on the PPU V4.1 INT8 path"
+            )
         return _q(
-            positions, index_q, index_q_cos_sin_cache, index_weights,
-            index_weights_softmax_scale, index_weights_head_scale,
-            use_fp4=use_fp4, weights_out_dtype=weights_out_dtype,
+            positions,
+            index_q,
+            index_q_cos_sin_cache,
+            index_weights,
+            index_weights_softmax_scale,
+            index_weights_head_scale,
+            use_fp4=use_fp4,
+            weights_out_dtype=weights_out_dtype,
         )
-    from vllm_sail.models.deepseek_v41.ops.indexer_tilelang import fused_indexer_q_rope_quant_int8
+    from vllm_sail.models.deepseek_v41.ops.indexer_tilelang import (
+        fused_indexer_q_rope_quant_int8,
+    )
 
     return fused_indexer_q_rope_quant_int8(
-        positions, index_q, index_q_cos_sin_cache, index_weights,
-        index_weights_softmax_scale, index_weights_head_scale,
-        use_fp4=use_fp4, weights_out_dtype=weights_out_dtype, output_buffers=output_buffers,
+        positions,
+        index_q,
+        index_q_cos_sin_cache,
+        index_weights,
+        index_weights_softmax_scale,
+        index_weights_head_scale,
+        use_fp4=use_fp4,
+        weights_out_dtype=weights_out_dtype,
+        output_buffers=output_buffers,
     )
 
 
 @patch(
-    _PREFIX + ".common.ops.indexer_k_store", "indexer_k_norm_rope_store",
-    reason=REASON, remove_when=REMOVE_WHEN,
+    _PREFIX + ".common.ops.indexer_k_store",
+    "indexer_k_norm_rope_store",
+    reason=REASON,
+    remove_when=REMOVE_WHEN,
 )
 def indexer_k_norm_rope_store(
-    k_pre, positions, cos_sin_cache, rms_norm_weight, rms_norm_eps,
-    k_cache, kv_slot_mapping, compress_ratio, use_fp4_cache,
+    k_pre,
+    positions,
+    cos_sin_cache,
+    rms_norm_weight,
+    rms_norm_eps,
+    k_cache,
+    kv_slot_mapping,
+    compress_ratio,
+    use_fp4_cache,
 ):
     implementation = _k
     if _uses_int8() and not use_fp4_cache:
-        from vllm_sail.models.deepseek_v41.ops.indexer_tilelang import indexer_k_norm_rope_store_int8
+        from vllm_sail.models.deepseek_v41.ops.indexer_tilelang import (
+            indexer_k_norm_rope_store_int8,
+        )
 
         implementation = indexer_k_norm_rope_store_int8
     return implementation(
-        k_pre, positions, cos_sin_cache, rms_norm_weight, rms_norm_eps,
-        k_cache, kv_slot_mapping, compress_ratio, use_fp4_cache,
+        k_pre,
+        positions,
+        cos_sin_cache,
+        rms_norm_weight,
+        rms_norm_eps,
+        k_cache,
+        kv_slot_mapping,
+        compress_ratio,
+        use_fp4_cache,
     )
 
 
 @patch(
-    _PREFIX + ".common.ops.fused_compress_quant_cache", "rope_quant_insert",
-    reason=REASON, remove_when=REMOVE_WHEN,
+    _PREFIX + ".common.ops.fused_compress_quant_cache",
+    "rope_quant_insert",
+    reason=REASON,
+    remove_when=REMOVE_WHEN,
 )
-def rope_quant_insert(latent, positions, cos_sin_cache, kv_cache, slot_mapping,
-                      compress_ratio, fp8_scale=None):
+def rope_quant_insert(
+    latent,
+    positions,
+    cos_sin_cache,
+    kv_cache,
+    slot_mapping,
+    compress_ratio,
+    fp8_scale=None,
+):
     implementation = _store
+    # PPU MODIFICATION: begin
+    # Integer cache encoding is independent of the checkpoint W8A8 switch and must precede the FP writer.
+    if current_platform.is_ppu() and getattr(kv_cache, "dtype", None) == torch.int8:
+        from vllm_sail.models.deepseek_v41.ops.latent_store import rope_quant_insert_int
+
+        return rope_quant_insert_int(
+            latent,
+            positions,
+            cos_sin_cache,
+            kv_cache,
+            slot_mapping,
+            compress_ratio,
+            int4=kv_cache.shape[-1] == 288,
+        )
+    # PPU MODIFICATION: end
     if _uses_int8():
-        from vllm_sail.models.deepseek_v41.ops.latent_store import rope_quant_insert as ppu_store
+        from vllm_sail.models.deepseek_v41.ops.latent_store import (
+            rope_quant_insert as ppu_store,
+        )
 
         implementation = ppu_store
-    return implementation(latent, positions, cos_sin_cache, kv_cache, slot_mapping,
-                          compress_ratio, fp8_scale)
+    return implementation(
+        latent,
+        positions,
+        cos_sin_cache,
+        kv_cache,
+        slot_mapping,
+        compress_ratio,
+        fp8_scale,
+    )
 
 
 @patch(
-    _PREFIX + ".common.ops.cache_utils", "dequantize_and_gather_k_cache",
-    reason=REASON, remove_when=REMOVE_WHEN,
+    _PREFIX + ".common.ops.cache_utils",
+    "dequantize_and_gather_k_cache",
+    reason=REASON,
+    remove_when=REMOVE_WHEN,
 )
-def dequantize_and_gather_k_cache(out, k_cache, seq_lens, gather_lens, block_table,
-                                block_size, offset, use_fnuz=False, max_gather_len=None):
+def dequantize_and_gather_k_cache(
+    out,
+    k_cache,
+    seq_lens,
+    gather_lens,
+    block_table,
+    block_size,
+    offset,
+    use_fnuz=False,
+    max_gather_len=None,
+):
+    # PPU MODIFICATION: begin
+    if current_platform.is_ppu() and k_cache.dtype == torch.int8:
+        if use_fnuz:
+            raise ValueError("direct INT KV does not support FNUZ decoding")
+        from vllm_sail.models.deepseek_v41.ops.cache_gather import register_ops
+
+        register_ops()
+        return torch.ops.vllm.ppu_deepseek_v41_int_dequant_gather(
+            out,
+            k_cache,
+            seq_lens,
+            gather_lens,
+            block_table,
+            block_size,
+            offset,
+        )
+    # PPU MODIFICATION: end
     if _uses_int8():
-        if use_fnuz or k_cache.dtype != torch.uint8 or k_cache.shape[-1] != 584:
-            raise ValueError("PPU V4.1 INT8 gather supports only the 584-byte OCP main cache")
+        # The INT8 build only ever *writes* the 584B V4 record on its own; the
+        # 528B/288B V4.1 records appear when the fused norm-rope path opts into
+        # them (VLLM_SAIL_PPU_KV_MXFP8), and their gather kernels live in the
+        # shared software gather, so route by record width instead of refusing.
+        record_bytes = k_cache.shape[-1] if k_cache.dim() == 3 else None
+        if not use_fnuz and k_cache.dtype == torch.uint8 and record_bytes in (528, 288):
+            from vllm_sail.models.deepseek_v41.ops.cache_gather import register_ops
+
+            register_ops()
+            operation = (
+                torch.ops.vllm.ppu_deepseek_v41_mxfp8_dequant_gather
+                if record_bytes == 528
+                else torch.ops.vllm.ppu_deepseek_v41_nvfp4_dequant_gather
+            )
+            return operation(
+                out,
+                k_cache,
+                seq_lens,
+                gather_lens,
+                block_table,
+                block_size,
+                offset,
+            )
+        if use_fnuz or k_cache.dtype != torch.uint8 or record_bytes != 584:
+            raise ValueError(
+                "PPU V4.1 INT8 gather supports the 584-byte OCP main cache and "
+                f"the 528/288-byte V4.1 records, got dtype={k_cache.dtype} "
+                f"width={record_bytes} use_fnuz={use_fnuz}"
+            )
         return torch.ops.vllm.ppu_deepseek_v4_dequant_gather(
-            out, k_cache, seq_lens, gather_lens, block_table, block_size, offset,
+            out,
+            k_cache,
+            seq_lens,
+            gather_lens,
+            block_table,
+            block_size,
+            offset,
         )
     # PPU MODIFICATION: begin
     # Software-decode the packed records only where Triton cannot compile the
@@ -149,8 +285,17 @@ def dequantize_and_gather_k_cache(out, k_cache, seq_lens, gather_lens, block_tab
                 offset,
             )
     # PPU MODIFICATION: end
-    return _gather(out, k_cache, seq_lens, gather_lens, block_table, block_size,
-                   offset, use_fnuz=use_fnuz, max_gather_len=max_gather_len)
+    return _gather(
+        out,
+        k_cache,
+        seq_lens,
+        gather_lens,
+        block_table,
+        block_size,
+        offset,
+        use_fnuz=use_fnuz,
+        max_gather_len=max_gather_len,
+    )
 
 
 # Rebind only loaded V4.1 consumers; leave shared V4 providers untouched.
@@ -164,11 +309,20 @@ _ALIASES = (
 
 def _rebind_aliases():
     for module_name, module in tuple(sys.modules.items()):
-        if module_name == _PREFIX or module_name.startswith(_PREFIX + "."):
+        # PPU MODIFICATION: begin
+        # Rebind aliases captured by SAIL MegaAttention before plugin installation.
+        is_v41_consumer = (
+            module_name == _PREFIX
+            or module_name.startswith(_PREFIX + ".")
+            or module_name == "vllm_sail.models.deepseek_v41.flash_mla_mega_attn"
+        )
+        # PPU MODIFICATION: end
+        if is_v41_consumer:
             for name, original, replacement in _ALIASES:
                 if getattr(module, name, None) is original:
-                    patch(module_name, name, reason=REASON,
-                          remove_when=REMOVE_WHEN)(replacement)
+                    patch(module_name, name, reason=REASON, remove_when=REMOVE_WHEN)(
+                        replacement
+                    )
 
 
 _rebind_aliases()

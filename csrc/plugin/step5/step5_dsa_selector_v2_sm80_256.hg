@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+#define STEP4_DSA_SELECTOR_THREADS 256
+#define STEP5_DSA_EXACT_FP32 1
+#define STEP5_DSA_SELECTOR_SM80 1
+#define STEP5_DSA_SELECTOR_NAMESPACE step5_dsa_sm80_w256
+#include "step5_dsa/step4_dsa_radix_selector.cuh"

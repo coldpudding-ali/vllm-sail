@@ -106,16 +106,30 @@ def fwht128_quant_fp8(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def init_mega_moe_experts(self, vllm_config, config, quant_config, prefix):
-    # PPU MODIFICATION: begin — GLM's new block-FP8 adapter requires MXFP8,
-    # whereas SAIL MegaMoE only consumes MXFP4; reject consistently in cold and preloaded processes.
+    # PPU MODIFICATION: begin
     if current_platform.is_ppu():
-        raise NotImplementedError(
-            "GLM-5.3 block-FP8 MegaMoE requires MXFP8 expert weights; "
-            "SAIL MegaMoE only supports MXFP4. Select a non-MegaMoE backend."
-        )
+        if not vllm_config.parallel_config.enable_expert_parallel:
+            raise NotImplementedError("GLM PPU MegaMoE requires expert parallel.")
+        from vllm_sail.models.glm_mega_moe import initialize_mega_moe
+
+        return initialize_mega_moe(self, vllm_config, config, quant_config, prefix)
     # PPU MODIFICATION: end
     return _upstream_init_mega_moe_experts(
         self, vllm_config, config, quant_config, prefix
+    )
+
+
+def moe_forward(self, hidden_states, already_sequence_parallel=False):
+    # PPU MODIFICATION: begin
+    if current_platform.is_ppu() and self.use_mega_moe:
+        from vllm_sail.models.glm_mega_moe import forward_mega_moe
+
+        return forward_mega_moe(
+            self, hidden_states, already_sequence_parallel, _upstream_moe_forward
+        )
+    # PPU MODIFICATION: end
+    return _upstream_moe_forward(
+        self, hidden_states, already_sequence_parallel=already_sequence_parallel
     )
 
 
@@ -130,13 +144,23 @@ if not _unavailable:
         "vllm.models.glm5next.common.model",
         "Glm5NextMoE._init_mega_moe_experts",
         reason=(
-            "GLM block-FP8 MegaMoE uses an MXFP8-only subclass that may capture "
-            "the upstream expert base before plugin installation. SAIL MegaMoE "
-            "only supports MXFP4; reject this unsupported path consistently on "
-            "PPU instead of admitting the NVIDIA provider in preloaded processes."
+            "GLM's NVIDIA MegaMoE adapter only loads BF16 or block-FP8 weights. "
+            "PPU requires native INT8/FP8 channelwise or MXFP4 expert banks "
+            "and separately quantized shared experts, including MTP loading."
         ),
-        remove_when="SAIL MegaMoE implements GLM block-FP8/MXFP8 expert loading.",
+        remove_when="Upstream GLM constructs platform-specific MegaMoE experts.",
     )(init_mega_moe_experts)
+
+    _upstream_moe_forward = Glm5NextMoE.forward
+    patch(
+        "vllm.models.glm5next.common.model",
+        "Glm5NextMoE.forward",
+        reason=(
+            "PPU MegaMoE supports TP+EP and DP+EP with checkpoint-native "
+            "quantized expert banks and shared experts, without an extra EP reduction."
+        ),
+        remove_when="Upstream GLM MegaMoE supports PPU expert banks.",
+    )(moe_forward)
 
     patch(
         _PROVIDER,

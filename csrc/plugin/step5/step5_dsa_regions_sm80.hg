@@ -1,0 +1,774 @@
+// SPDX-License-Identifier: Apache-2.0
+// Zhenwu 810E (ppu_10) SM80 selection preparation: tile validation and the
+// logical-region to physical-tag compaction shared by the ppu.tc01 attention
+// launchers in step5_dsa_attention_sm80.hg.
+#include <cub/block/block_radix_sort.cuh>
+#include <hggc_runtime.h>
+
+#include <cstdint>
+#include <type_traits>
+
+struct RegionArgs {
+  const int64_t *ids, *pos, *owner;
+  const int32_t *table, *tiles;
+  int32_t* good;
+  int64_t* meta;
+  int* counts;
+  int width;
+  int64_t ids_row, ts0, ts1, table_row;
+  int table_width;
+  int owners, pages, tokens, groups, padded, pair_tiles, row_plan;
+  int *lookup, *unique, *size, *row_ids, *row_counts;
+  int capacity;
+  int* dense_lengths;
+};
+namespace {
+// Build one eight-row tile when the selector supplies the same list and causal region to every row.
+__global__ void prepare_common_eight(RegionArgs p) {
+  int group = blockIdx.x, part = blockIdx.y, tid = threadIdx.x, lane = tid % 32;
+  int* joined = p.good + 1 + group * 2 + part;
+  if (tid == 0) *joined = 0;
+  if (!p.good[0]) return;
+  int first = p.tiles[group * p.ts1] + part * 8;
+  int end = p.tiles[p.ts0 + group * p.ts1];
+  if (p.row_plan && tid < 32) {
+    // This sample only chooses a preparation algorithm. Both paths validate every selected ID.
+    for (int row = first; row + 4 <= end && row < first + 8; row += 4) {
+      if (p.pos[row + 3] < 16 * int64_t(p.width)) continue;
+      int slot = lane * p.width / 32;
+      bool same = p.ids[int64_t(row) * p.ids_row + slot] == p.ids[int64_t(row + 3) * p.ids_row + slot];
+      unsigned votes = __ballot_sync(~0u, same);
+      if (!lane && __popc(votes) >= 24) atomicExch(p.good + 1 + 2 * p.groups, 1);
+    }
+  }
+  if (first + 8 > end) return;
+  int64_t pos = p.pos[first], owner = p.owner[first];
+  if (pos < 0 || pos > 2147483639 || pos / 8 < 2 * p.width || owner < 0 || owner >= p.owners) return;
+  const int64_t* ids = p.ids + int64_t(first) * p.ids_row;
+  int sample = p.width / 2;
+  if (ids[sample] != ids[7 * p.ids_row + sample]) return;
+  bool different = false;
+  if (tid < 8) {
+    int64_t other = p.pos[first + tid];
+    different = other < 0 || other > 2147483639 || other / 8 != pos / 8;
+  }
+  for (int col = tid; col < p.width; col += 256) {
+    int64_t id = ids[col];
+#pragma unroll
+    for (int r = 1; r < 8; ++r) different |= ids[r * p.ids_row + col] != id;
+  }
+  if (__syncthreads_or(different)) return;
+
+  using Sort = cub::BlockRadixSort<unsigned, 256, 4>;
+  __shared__ typename Sort::TempStorage storage;
+  __shared__ unsigned ordered[1024], tail;
+  __shared__ int prefix[32];
+  if (tid == 0) {
+    *joined = 1;
+    unsigned mask = 0;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) mask |= unsigned(p.pos[first + r] % 8 + 1) << (4 * r);
+    tail = mask;
+    p.counts[first + 4] = -1;
+  }
+  // Keep a causal tail last. All other complete regions can be ordered by physical address.
+  constexpr int kMaxSharedRegions = 32768;
+  if (pos / 8 < kMaxSharedRegions) {
+    __shared__ unsigned used[kMaxSharedRegions / 32];
+    __shared__ int total;
+    const int words = int(pos / 8) / 32 + 1;
+    for (int i = tid; i < words; i += 256) used[i] = 0;
+    if (!tid) total = 0;
+    __syncthreads();
+    int shift = __ffs(p.tokens / 8) - 1;
+    const unsigned current_bit = 1u << (32 - __clz(unsigned(p.pages * (p.tokens / 8))));
+    unsigned vals[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      int col = tid + 256 * j;
+      int64_t raw = col < p.width ? ids[col] : -1;
+      bool accept = raw >= 0 && raw <= pos / 8 && (raw >> shift) < p.table_width;
+      int page = accept ? p.table[owner * p.table_row + (raw >> shift)] : -1;
+      accept = unsigned(page) < unsigned(p.pages);
+      if (accept) {
+        unsigned bit = 1u << (raw & 31);
+        accept = !(atomicOr(used + (raw >> 5), bit) & bit);
+      }
+      unsigned key = ~0u;
+      if (accept) {
+        key = unsigned(page) * (p.tokens / 8) + (unsigned(raw) & ((p.tokens / 8) - 1));
+        if (raw == pos / 8) key |= current_bit;
+      }
+      vals[j] = key;
+      unsigned mask = __ballot_sync(~0u, accept);
+      if (!lane && mask) atomicAdd(&total, __popc(mask));
+    }
+    Sort(storage).SortBlockedToStriped(vals, 0, 32 - __clz(current_bit));
+    __syncthreads();
+    if (!tid) p.counts[first] = total;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      int i = tid + 256 * j;
+      unsigned key = vals[j], tag = key & (current_bit - 1);
+      unsigned other = __shfl_xor_sync(~0u, tag, 1);
+      if (i >= total) continue;
+      unsigned desc = (key & current_bit) ? tail : 0x88888888u;
+      if (i < ((total - 1) & ~31)) {
+        int delta = (lane & 1) ? int(tag) - int(other) : int(other) - int(tag);
+        desc = (delta == 1) ? 48u : (delta > 1 && delta <= 1024) ? 64u + delta : 8u;
+      }
+      p.meta[int64_t(first) * p.width + i] = (uint64_t(tag) << 32) | desc;
+    }
+    return;
+  }
+  // Valid region IDs are below 2^28 - 1 under the signed query-position limit.
+  unsigned keys[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    int col = tid + j * 256;
+    int64_t id = col < p.width ? ids[col] : -1;
+    keys[j] = id >= 0 && id <= pos / 8 && id / (p.tokens / 8) < p.table_width ? unsigned(id) : 0x0fffffffu;
+  }
+  Sort(storage).SortBlockedToStriped(keys, 0, 28);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) ordered[tid + 256 * j] = keys[j];
+  __syncthreads();
+
+  unsigned votes[4];
+  int pages[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    int i = tid + 256 * j;
+    unsigned id = keys[j];
+    bool live = id != 0x0fffffffu && (i == 0 || ordered[i - 1] != id);
+    int page = live ? p.table[owner * p.table_row + id / (p.tokens / 8)] : -1;
+    pages[j] = page;
+    votes[j] = __ballot_sync(~0u, unsigned(page) < unsigned(p.pages));
+    if (lane == 0) prefix[i / 32] = __popc(votes[j]);
+  }
+  __syncthreads();
+  if (tid < 32) {
+    int count = prefix[tid], sum = count;
+#pragma unroll
+    for (int delta = 1; delta < 32; delta *= 2) {
+      int prior = __shfl_up_sync(~0u, sum, delta);
+      if (tid >= delta) sum += prior;
+    }
+    prefix[tid] = sum - count;
+    if (tid == 31) p.counts[first] = sum;
+  }
+  __syncthreads();
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    if (unsigned(pages[j]) >= unsigned(p.pages)) continue;
+    unsigned id = keys[j];
+    int dst = prefix[tid / 32 + 8 * j] + __popc(votes[j] & ((1u << lane) - 1));
+    uint64_t tag = uint64_t(pages[j]) * (p.tokens / 8) + id % (p.tokens / 8);
+    p.meta[int64_t(first) * p.width + dst] = (tag << 32) | (id == pos / 8 ? tail : 0x88888888u);
+  }
+}
+template <int BQ, bool Bucket = false, bool Padded = false, bool Overflow = false>
+__global__ void compact_regions_tc01(RegionArgs p) {
+  constexpr int window = 1024;
+  __shared__ unsigned lengths[window], next;
+  __shared__ int prefix[32], written;
+  __shared__ int selected[BQ * 513];
+  __shared__ int grouped[Bucket ? BQ * 513 : 1];
+  __shared__ int offsets[Bucket ? 257 : 1], cursor[Bucket ? 256 : 1];
+  __shared__ int positions[BQ];
+  if (!*p.good || (p.row_plan && !p.good[1 + 2 * p.groups])) return;
+  if constexpr (Overflow) {
+    if (p.good[1 + 2 * p.groups] != 2) return;
+  }
+  int g = blockIdx.x, part = blockIdx.y, tid = threadIdx.x, lane = tid % 32;
+  int first = p.tiles[g * p.ts1] + part * BQ, last = p.tiles[p.ts0 + g * p.ts1];
+  if (first >= last) return;
+  if constexpr (BQ == 4) {
+    if (p.pair_tiles && p.good[1 + 2 * g + part / 2]) return;
+  }
+  int64_t owner = p.owner[first];
+  if (tid == 0) written = 0;
+  if (tid < BQ) {
+    int64_t pos = first + tid < last ? p.pos[first + tid] : -1;
+    positions[tid] = pos >= 0 && pos <= 2147483639 ? int(pos) : -1;
+  }
+  if constexpr (Bucket) cursor[tid] = 0;
+  __syncthreads();
+  int windows = (int64_t(p.table_width) * (p.tokens / 8) + window - 1) / window;
+  bool use_buckets = Bucket;
+  if constexpr (Padded) {
+    int max_position = -1;
+#pragma unroll
+    for (int i = 0; i < BQ; ++i) max_position = max(max_position, positions[i]);
+    int64_t visible = max_position < 0 ? 0 : int64_t(max_position) / 8 + 1;
+    int64_t table_regions = int64_t(p.table_width) * (p.tokens / 8);
+    windows = (min(visible, table_regions) + window - 1) / window;
+    use_buckets = windows > 1;
+  }
+  // Stash validated logical IDs once; long contexts span several histogram windows.
+  for (int i = tid; i < BQ * p.width; i += 256) {
+    int row = first + i / p.width;
+    int slot = i % p.width;
+    int id = -1;
+    if (row < last) {
+      int pos = positions[row - first];
+      if (pos >= 0 && pos <= 2147483639 && slot >= p.width - (pos / 8 + 1)) {
+        int64_t raw = p.ids[int64_t(row) * p.ids_row + slot];
+        if (raw >= 0 && raw <= pos / 8 && raw / (p.tokens / 8) < p.table_width)
+          id = int(raw);
+      }
+    }
+    selected[i] = id;
+    if (use_buckets) {
+      if (id >= 0) atomicAdd(cursor + (id / window), 1);
+    }
+  }
+  if (use_buckets) {
+    __syncthreads();
+    if (tid == 0) {
+      int sum = 0;
+      for (int w = 0; w < windows; ++w) {
+        int count = cursor[w];
+        offsets[w] = cursor[w] = sum;
+        sum += count;
+        offsets[w + 1] = sum;
+      }
+    }
+    __syncthreads();
+    for (int i = tid; i < BQ * p.width; i += 256) {
+      int id = selected[i];
+      if (id >= 0)
+        grouped[atomicAdd(cursor + id / window, 1)] = id | ((i / p.width) << 28);
+    }
+    __syncthreads();
+  }
+  for (unsigned base = 0; base != 0xffffffffu;) {
+    for (int x = tid; x < window; x += 256) lengths[x] = 0;
+    if (!tid) next = 0xffffffffu;
+    __syncthreads();
+    unsigned candidate = 0xffffffffu;
+    int begin = 0, end = BQ * p.width;
+    if (use_buckets) {
+      begin = offsets[base / window];
+      end = offsets[base / window + 1];
+    }
+    for (int i = begin + tid; i < end; i += 256) {
+      int id, m;
+      if (use_buckets) {
+        unsigned e = grouped[i];
+        id = e & 0xfffffff;
+        m = e >> 28;
+      } else {
+        id = selected[i];
+        if (id < 0 || unsigned(id) < base) continue;
+        if (unsigned(id) >= base + window) {
+          candidate = min(candidate, unsigned(id) & ~(window - 1));
+          continue;
+        }
+        m = i / p.width;
+      }
+      int visible = min(8, positions[m] - id * 8 + 1);
+      atomicOr(lengths + (id - base), unsigned(visible) << (4 * m));
+    }
+    if (candidate != 0xffffffffu) atomicMin(&next, candidate);
+    __syncthreads();
+
+    unsigned ballots[4], masks[4];
+    int pages[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      int x = tid + i * 256, id = base + x;
+      unsigned mask = lengths[x];
+      int lp = id / (p.tokens / 8);
+      int page = mask && owner >= 0 && owner < p.owners ? p.table[owner * p.table_row + lp] : -1;
+      pages[i] = page;
+      masks[i] = mask;
+      ballots[i] = __ballot_sync(0xffffffffu, unsigned(page) < unsigned(p.pages));
+      if (lane == 0) prefix[x / 32] = __popc(ballots[i]);
+    }
+    __syncthreads();
+    if (tid < 32) {
+      int n = prefix[lane], sum = n, previous = written;
+#pragma unroll
+      for (int step = 1; step < 32; step *= 2) {
+        int up = __shfl_up_sync(0xffffffffu, sum, step);
+        if (lane >= step) sum += up;
+      }
+      prefix[lane] = previous + sum - n;
+      if (lane == 31) written = previous + sum;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      if (unsigned(pages[i]) < unsigned(p.pages)) {
+        int x = tid + i * 256;
+        int dest = prefix[x / 32] + __popc(ballots[i] & ((1u << lane) - 1));
+        int64_t tag = int64_t(pages[i]) * (p.tokens / 8) + (base + x) % (p.tokens / 8);
+        p.meta[int64_t(first) * p.width + dest] = (tag << (BQ == 8 ? 32 : 16)) | masks[i];
+      }
+    }
+    if (use_buckets) {
+      int w = base / window + 1;
+      while (w < windows && offsets[w] == offsets[w + 1]) ++w;
+      base = w < windows ? unsigned(w * window) : 0xffffffffu;
+    } else {
+      base = next;
+    }
+    __syncthreads();
+  }
+  if (!tid) p.counts[first] = written;
+}
+template <int BQ, bool Overflow = false>
+void launch_regions(const RegionArgs& p, hggcStream_t stream) {
+  int64_t span = int64_t(p.table_width) * (p.tokens / 8);
+  dim3 grid(p.groups, 16 / BQ);
+  if (p.padded && span > 4096 && span <= 256 * 1024)
+    compact_regions_tc01<BQ, true, true, Overflow><<<grid, 256, 0, stream>>>(p);
+  else if (span > 4096 && span <= 256 * 1024)
+    compact_regions_tc01<BQ, true, false, Overflow><<<grid, 256, 0, stream>>>(p);
+  else
+    compact_regions_tc01<BQ, false, false, Overflow><<<grid, 256, 0, stream>>>(p);
+}
+
+// The mode after the tile flags is 0 for row lists, 1 for grouped lists, and 2 for packed-workspace overflow.
+__device__ __forceinline__ void reserve_region(const RegionArgs& p, unsigned tag) {
+  if (__atomic_load_n(p.lookup + tag, __ATOMIC_RELAXED) != 0 || atomicCAS(p.lookup + tag, 0, -1) != 0)
+    return;
+  int slot = atomicAdd(p.size, 1);
+  if (slot < p.capacity) {
+    p.unique[slot] = tag;
+    atomicExch(p.lookup + tag, slot + 1);
+  } else if (slot == p.capacity) {
+    atomicExch(p.good + 1 + 2 * p.groups, 2);
+  }
+}
+
+// Count selected logical IDs by bitmap word, then scatter the first occurrence of each ID in order.
+__device__ __forceinline__ void bitmap_rows(const RegionArgs& p, int row, int pos, int last, int64_t owner) {
+  constexpr int Threads = 128, Warps = Threads / 32, Items = (513 + Threads - 1) / Threads;
+  __shared__ unsigned selected[8192 / 32];
+  __shared__ int rank[8192 / 32], warp_base[Warps];
+  const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+  const int words = (last + 32) / 32, per_page = p.tokens / 8;
+  const int page_shift = __ffs(per_page) - 1;
+  for (int word = tid; word < words; word += Threads) selected[word] = 0;
+  __syncthreads();
+  unsigned ids[Items], entries[Items];
+#pragma unroll
+  for (int k = 0; k < Items; ++k) {
+    int slot = k * Threads + tid;
+    int64_t id = slot < p.width && slot >= p.width - last - 1 ? p.ids[int64_t(row) * p.ids_row + slot] : -1;
+    bool valid = id >= 0 && id <= last && (unsigned(id) >> page_shift) < unsigned(p.table_width) && owner >= 0 && owner < p.owners;
+    int page = valid ? p.table[owner * p.table_row + (unsigned(id) >> page_shift)] : -1;
+    valid = unsigned(page) < unsigned(p.pages);
+    if (valid) {
+      unsigned logical = unsigned(id);
+      unsigned mask = 1u << (logical % 32);
+      valid = (atomicOr(selected + logical / 32, mask) & mask) == 0;
+      if (valid) {
+        unsigned tag = unsigned(page) * per_page + (unsigned(id) & (per_page - 1));
+        entries[k] = (tag << 4) | unsigned(min(8, pos - int(id) * 8 + 1));
+        reserve_region(p, tag);
+      }
+    }
+    ids[k] = valid ? unsigned(id) : ~0u;
+  }
+  __syncthreads();
+  int words_per_warp = (words + Warps - 1) / Warps, total = 0;
+  for (int k = 0; k < words_per_warp; k += 32) {
+    int word = warp * words_per_warp + k + lane;
+    bool valid = k + lane < words_per_warp && word < words;
+    int count = valid ? __popc(selected[word]) : 0, prefix = count;
+#pragma unroll
+    for (int d = 1; d < 32; d *= 2) {
+      int prior = __shfl_up_sync(~0u, prefix, d);
+      if (lane >= d) prefix += prior;
+    }
+    if (valid) rank[word] = total + prefix - count;
+    total += __shfl_sync(~0u, prefix, 31);
+  }
+  if (lane == 0) warp_base[warp] = total;
+  __syncthreads();
+  if (tid == 0) {
+    int count = 0;
+    for (int w = 0; w < Warps; ++w) {
+      int n = warp_base[w];
+      warp_base[w] = count;
+      count += n;
+    }
+    p.row_counts[row] = count;
+  }
+  __syncthreads();
+#pragma unroll
+  for (int k = 0; k < Items; ++k) {
+    unsigned id = ids[k];
+    if (id != ~0u) {
+      unsigned word = id / 32;
+      int offset = warp_base[word / words_per_warp] + rank[word] + __popc(selected[word] & ((1u << (id % 32)) - 1u));
+      p.row_ids[int64_t(row) * p.width + offset] = entries[k];
+    }
+  }
+}
+__global__ void register_rows(RegionArgs p) {
+  if (!p.good[0] || __atomic_load_n(p.good + 1 + 2 * p.groups, __ATOMIC_RELAXED) == 1) return;
+  constexpr int Threads = 128, Items = 8;
+  using Sort = cub::BlockRadixSort<unsigned, Threads, Items>;
+  __shared__ typename Sort::TempStorage scratch;
+  __shared__ unsigned ordered[Threads * Items];
+  __shared__ int prefix[32];
+  int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31;
+  int64_t position = p.pos[row], owner = p.owner[row];
+  int pos = position >= 0 && position <= 2147483639 ? int(position) : -1;
+  int last = pos < 0 ? -1 : pos / 8, per_page = p.tokens / 8;
+
+  // An exact 0..last suffix lets all dense rows of a request reserve one KV prefix.
+  if (p.dense_lengths && last >= 0 && last < p.width && last < 513 && owner >= 0 && owner < p.owners &&
+      last / per_page < p.table_width) {
+    const int64_t* suffix = p.ids + int64_t(row) * p.ids_row + p.width - last - 1;
+    bool matches = suffix[0] == 0 && suffix[last] == last;
+    if (matches) {
+      for (int id = tid; id <= last; id += Threads) {
+        bool valid_page =
+            id > last / per_page || unsigned(p.table[owner * p.table_row + id]) < unsigned(p.pages);
+        matches &= suffix[id] == id && valid_page;
+      }
+    }
+    if (!__syncthreads_or(!matches)) {
+      __shared__ int reserved;
+      if (!tid) {
+        reserved = atomicMax(p.dense_lengths + owner, last + 1);
+        p.row_counts[row] = -2 - int(owner);
+      }
+      __syncthreads();
+      for (int id = reserved + tid; id <= last; id += Threads) {
+        unsigned page = p.table[owner * p.table_row + id / per_page];
+        reserve_region(p, page * per_page + id % per_page);
+      }
+      return;
+    }
+  }
+  if (last < 8192) {
+    bitmap_rows(p, row, pos, last, owner);
+    return;
+  }
+  unsigned keys[Items];
+#pragma unroll
+  for (int k = 0; k < Items; ++k) {
+    int i = tid + k * Threads;
+    int64_t id = i < p.width && i >= p.width - last - 1 ? p.ids[int64_t(row) * p.ids_row + i] : -1;
+    bool valid = id >= 0 && id <= last && id / per_page < p.table_width;
+    keys[k] = valid ? unsigned(id) : ~0u;
+  }
+  Sort(scratch).SortBlockedToStriped(keys, 0, 32 - __clz(unsigned(last + 1)));
+#pragma unroll
+  for (int k = 0; k < Items; ++k) ordered[tid + k * Threads] = keys[k];
+  __syncthreads();
+  unsigned ballots[Items], entries[Items];
+#pragma unroll
+  for (int k = 0; k < Items; ++k) {
+    int i = tid + k * Threads;
+    unsigned id = keys[k];
+    bool distinct = id != ~0u && (i == 0 || ordered[i - 1] != id);
+    int page = distinct && owner >= 0 && owner < p.owners ? p.table[owner * p.table_row + id / per_page] : -1;
+    bool valid = unsigned(page) < unsigned(p.pages);
+    unsigned tag = unsigned(page) * per_page + id % per_page;
+    entries[k] = valid ? (tag << 4) | unsigned(min(8, pos - int(id) * 8 + 1)) : 0;
+    if (valid) reserve_region(p, tag);
+    ballots[k] = __ballot_sync(~0u, valid);
+    if (!lane) prefix[i / 32] = __popc(ballots[k]);
+  }
+  __syncthreads();
+  if (tid < 32) {
+    int count = prefix[tid], sum = count;
+#pragma unroll
+    for (int d = 1; d < 32; d *= 2) {
+      int up = __shfl_up_sync(~0u, sum, d);
+      if (tid >= d) sum += up;
+    }
+    prefix[tid] = sum - count;
+    if (tid == 31) p.row_counts[row] = sum;
+  }
+  __syncthreads();
+  int64_t base = int64_t(row) * p.width;
+#pragma unroll
+  for (int k = 0; k < Items; ++k) {
+    int i = tid + k * Threads;
+    if (entries[k]) {
+      int dest = prefix[i / 32] + __popc(ballots[k] & ((1u << lane) - 1));
+      p.row_ids[base + dest] = entries[k];
+    }
+  }
+}
+}  // namespace
+extern "C" int step5_tc01_prepare_register_rows(const RegionArgs* p, int rows, hggcStream_t stream) {
+  register_rows<<<rows, 128, 0, stream>>>(*p);
+  launch_regions<4, true>(*p, stream);
+  return hggcGetLastError();
+}
+extern "C" int step5_tc01_prepare_tc01(const RegionArgs* p, int tile, hggcStream_t stream) {
+  if (p->pair_tiles) prepare_common_eight<<<dim3(p->groups, 2), 256, 0, stream>>>(*p);
+  if (tile == 2)
+    launch_regions<2>(*p, stream);
+  else if (tile == 8)
+    launch_regions<8>(*p, stream);
+  else
+    launch_regions<4>(*p, stream);
+  return hggcGetLastError();
+}
+
+struct ValidateArgs {
+  const int32_t* tiles;
+  const int64_t* owners;
+  int32_t* good;
+  int rows, groups;
+  int64_t s0, s1;
+  int plan;
+};
+
+struct SingleRegionArgs {
+  const int64_t *ids, *pos, *owner;
+  const int32_t* table;
+  const bool* active;
+  int64_t* meta;
+  int32_t* row_splits;
+  int rows, r, page, pages, requests, table_width, groups, qlen;
+  int64_t id_row, table_row;
+  int prefill, block_w, order, narrow, sample_lengths;
+};
+
+namespace {
+__global__ void validate_tiles_kernel(ValidateArgs p) {
+  int tid = threadIdx.x;
+  int ok = 1;
+  for (int g = tid; g < p.groups; g += blockDim.x) {
+    int a = p.tiles[int64_t(g) * p.s1];
+    int b = p.tiles[p.s0 + int64_t(g) * p.s1];
+    int prev = g > 0 ? p.tiles[p.s0 + int64_t(g - 1) * p.s1] : 0;
+    bool valid = (a == prev) && (a >= 0) && (b > a) && (b <= p.rows) && (b - a <= 16);
+    if (g == p.groups - 1) valid &= (b == p.rows);
+    if (valid) {
+      int64_t owner = p.owners[a];
+      for (int r = 1; r < 16; ++r) {
+        if (a + r < b && p.owners[a + r] != owner) {
+          valid = false;
+          break;
+        }
+      }
+    }
+    if (!valid) ok = 0;
+  }
+  int all_ok = __syncthreads_and(ok);
+  if (tid == 0) {
+    p.good[0] = all_ok ? 1 : 0;
+    if (p.plan) p.good[1 + 2 * p.groups] = 0;
+  }
+}
+
+
+__device__ __forceinline__ uint32_t warp_bitonic_sort(uint32_t v, int lane, bool asc) {
+#pragma unroll
+  for (int width = 2; width <= 32; width *= 2) {
+#pragma unroll
+    for (int stride = width / 2; stride; stride /= 2) {
+      uint32_t other = __shfl_xor_sync(~0u, v, stride);
+      bool take_min = (bool(lane & width) == bool(lane & stride)) == asc;
+      v = take_min ? min(v, other) : max(v, other);
+    }
+  }
+  return v;
+}
+
+__device__ __forceinline__ void block128_bitonic_sort(uint32_t& v, int tid) {
+  __shared__ uint32_t sh[128];
+  const int lane = tid & 31, warp = tid >> 5;
+  // Sort each 32-element warp alternating asc/desc so pairs form 64-element bitonic sequences.
+  v = warp_bitonic_sort(v, lane, (warp & 1) == 0);
+  sh[tid] = v;
+  __syncthreads();
+  // Stage size=64: stride 32 in shared, then strides 16..1 in warp registers!
+  {
+    int partner = tid ^ 32;
+    uint32_t o = sh[partner];
+    __syncthreads();  // prevent warp from overwriting sh[tid] before partner warp reads it!
+    bool dir = (tid & 64) == 0;  // warp 0,1 asc; warp 2,3 desc
+    bool take_min = ((tid < partner) == dir);
+    v = take_min ? min(v, o) : max(v, o);
+#pragma unroll
+    for (int stride = 16; stride; stride >>= 1) {
+      uint32_t other = __shfl_xor_sync(~0u, v, stride);
+      bool tm = ((bool(lane & stride) == false) == dir);
+      v = tm ? min(v, other) : max(v, other);
+    }
+  }
+  sh[tid] = v;
+  __syncthreads();
+  // Stage size=128: stride 64, stride 32 in shared, then strides 16..1 in warp registers!
+  {
+    int partner = tid ^ 64;
+    uint32_t o = sh[partner];
+    __syncthreads();  // prevent warp from overwriting sh[tid] before partner warp reads it!
+    v = (tid < partner) ? min(v, o) : max(v, o);
+  }
+  sh[tid] = v;
+  __syncthreads();
+  {
+    int partner = tid ^ 32;
+    uint32_t o = sh[partner];
+    v = (tid < partner) ? min(v, o) : max(v, o);
+#pragma unroll
+    for (int stride = 16; stride; stride >>= 1) {
+      uint32_t other = __shfl_xor_sync(~0u, v, stride);
+      v = !(lane & stride) ? min(v, other) : max(v, other);
+    }
+  }
+}
+
+template <int Threads, int Items, bool Prefill, bool Order, bool Narrow>
+__global__ void single_regions_kernel(SingleRegionArgs p) {
+  constexpr int Block = Threads * Items;
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  if (p.sample_lengths && row == 0 && blockIdx.y == 0 && tid < 32) {
+    const int reqs = p.rows / (p.groups * p.qlen);
+    const int probe = reqs > 1 ? tid * (reqs - 1) / 31 : 0;
+    const int64_t val = p.pos[int64_t(probe) * (p.groups * p.qlen)];
+    const int short_cnt = __popc(__ballot_sync(~0u, val >= 0 && val < 512));
+    const bool has_long = __any_sync(~0u, val >= 1024);
+    if (tid == 0) p.row_splits[p.rows] = (short_cnt >= 12 && has_long) ? 1 : 0;
+  }
+  const int64_t pos = p.pos[row];
+  const int64_t owner = Prefill ? p.owner[row] : int64_t(row / (p.groups * p.qlen));
+  const bool active = Prefill ? true : p.active[row];
+  const int64_t live = pos >= 0 ? min(int64_t(p.r), pos / 8 + 1) : 0;
+  const int base_x = blockIdx.y * Block;
+  const int per_page = p.page / 8;
+  const int shift = __ffs(per_page) - 1;
+  const int mask = per_page - 1;
+
+  if constexpr (Prefill) {
+    using Sort = cub::BlockRadixSort<uint32_t, Threads, Items>;
+    __shared__ typename Sort::TempStorage scratch;
+    __shared__ uint32_t ordered[Block];
+    uint32_t keys[Items];
+#pragma unroll
+    for (int k = 0; k < Items; ++k) {
+      int x = base_x + tid + k * Threads;
+      int64_t region = (x >= p.r - live && x < p.r) ? p.ids[int64_t(row) * p.id_row + x] : -1;
+      bool valid = active && pos >= 0 && pos <= 2147483639 && region >= 0 && region <= pos / 8;
+      keys[k] = valid ? uint32_t(region) : ~0u;
+    }
+    Sort(scratch).SortBlockedToStriped(keys);
+#pragma unroll
+    for (int k = 0; k < Items; ++k) ordered[tid + k * Threads] = keys[k];
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < Items; ++k) {
+      int i = tid + k * Threads;
+      int x = base_x + i;
+      if (x >= p.r) continue;
+      uint32_t region = keys[k];
+      bool valid = region != ~0u && (i == 0 || ordered[i - 1] != region);
+      uint32_t lp = region >> shift;
+      valid &= owner >= 0 && owner < p.requests && lp < uint32_t(p.table_width);
+      int page = valid ? p.table[owner * p.table_row + lp] : -1;
+      valid &= unsigned(page) < unsigned(p.pages);
+      int64_t tag = (int64_t(page) << shift) | (region & mask);
+      int64_t count = min(int64_t(8), pos - int64_t(region) * 8);
+      int64_t entry = valid ? ((tag << 4) | min(int64_t(8), count + 1)) : 0;
+      p.meta[int64_t(row) * p.r + x] = entry;
+    }
+  } else {
+    using KeyT = typename std::conditional<Narrow, uint32_t, uint64_t>::type;
+    KeyT entries[Items];
+#pragma unroll
+    for (int k = 0; k < Items; ++k) {
+      int x = base_x + tid + k * Threads;
+      int64_t region = (x >= p.r - live && x < p.r) ? p.ids[int64_t(row) * p.id_row + x] : -1;
+      bool valid = active && pos >= 0 && pos <= 2147483639 && region >= 0 && region <= pos / 8;
+      uint32_t reg32 = valid ? uint32_t(region) : 0u;
+      uint32_t lp = reg32 >> shift;
+      valid &= owner >= 0 && owner < p.requests && lp < uint32_t(p.table_width);
+      int page = valid ? p.table[owner * p.table_row + lp] : -1;
+      valid &= unsigned(page) < unsigned(p.pages);
+      uint64_t tag = (uint64_t(uint32_t(page)) << shift) | (reg32 & mask);
+      int64_t count = min(int64_t(8), pos - int64_t(reg32) * 8);
+      uint64_t entry = valid ? ((tag << 4) | uint64_t(min(int64_t(8), count + 1))) : 0ull;
+      if constexpr (Order) {
+        if (x >= p.r)
+          entries[k] = Narrow ? KeyT(0xFFFFFFFFu) : KeyT(0x7FFFFFFFFFFFFFFFull);
+        else
+          entries[k] = KeyT(entry);
+      } else {
+        entries[k] = KeyT(entry);
+      }
+    }
+    if constexpr (Order) {
+      if constexpr (Narrow && Threads == 128 && Items == 1) {
+        block128_bitonic_sort(entries[0], tid);
+      } else if constexpr (Narrow && Threads == 32 && Items == 1) {
+        entries[0] = warp_bitonic_sort(entries[0], tid, true);
+      } else if constexpr (Narrow) {
+        using Sort = cub::BlockRadixSort<uint32_t, Threads, Items>;
+        __shared__ typename Sort::TempStorage scratch;
+        int max_tag = p.pages * per_page;
+        int end_bit = max_tag > 0 ? min(32, 36 - __clz(unsigned(max_tag))) : 32;
+        Sort(scratch).SortBlockedToStriped(entries, 0, end_bit);
+      } else {
+        using Sort = cub::BlockRadixSort<KeyT, Threads, Items>;
+        __shared__ typename Sort::TempStorage scratch;
+        Sort(scratch).SortBlockedToStriped(entries);
+      }
+    }
+#pragma unroll
+    for (int k = 0; k < Items; ++k) {
+      int x = base_x + tid + k * Threads;
+      if (x < p.r) p.meta[int64_t(row) * p.r + x] = int64_t(entries[k]);
+    }
+  }
+}
+
+template <bool Prefill, bool Order, bool Narrow>
+void dispatch_single_regions(const SingleRegionArgs& p, hggcStream_t stream) {
+  int blocks_y = (p.r + p.block_w - 1) / p.block_w;
+  dim3 grid(p.rows, blocks_y);
+  switch (p.block_w) {
+    case 1: case 2: case 4: case 8: case 16: case 32:
+      single_regions_kernel<32, 1, Prefill, Order, Narrow><<<grid, 32, 0, stream>>>(p);
+      break;
+    case 64:
+      single_regions_kernel<64, 1, Prefill, Order, Narrow><<<grid, 64, 0, stream>>>(p);
+      break;
+    case 128:
+      single_regions_kernel<128, 1, Prefill, Order, Narrow><<<grid, 128, 0, stream>>>(p);
+      break;
+    case 256:
+      single_regions_kernel<128, 2, Prefill, Order, Narrow><<<grid, 128, 0, stream>>>(p);
+      break;
+    case 512:
+      single_regions_kernel<128, 4, Prefill, Order, Narrow><<<grid, 128, 0, stream>>>(p);
+      break;
+    default:
+      single_regions_kernel<128, 8, Prefill, Order, Narrow><<<grid, 128, 0, stream>>>(p);
+      break;
+  }
+}
+}  // namespace
+
+extern "C" int step5_tc01_validate_tiles(const ValidateArgs* p, hggcStream_t stream) {
+  validate_tiles_kernel<<<1, 128, 0, stream>>>(*p);
+  return hggcGetLastError();
+}
+
+extern "C" int step5_tc01_prepare_single_regions(const SingleRegionArgs* p, hggcStream_t stream) {
+  if (p->prefill) {
+    dispatch_single_regions<true, false, false>(*p, stream);
+  } else if (p->order) {
+    if (p->narrow)
+      dispatch_single_regions<false, true, true>(*p, stream);
+    else
+      dispatch_single_regions<false, true, false>(*p, stream);
+  } else {
+    dispatch_single_regions<false, false, false>(*p, stream);
+  }
+  return hggcGetLastError();
+}

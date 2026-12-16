@@ -13,9 +13,29 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
 
 from vllm_sail import _custom_ops as ops
-from vllm_sail.utils.deep_gemm import get_mk_alignment_for_contiguous_layout
+from vllm_sail.utils.deep_gemm import (
+    dg_has_renamed_entries,
+    get_mk_alignment_for_contiguous_layout,
+    is_ppu_17,
+)
 
 logger = init_logger(__name__)
+
+
+def prepare_ppu_fp8_weights(
+    layer, w13, w2, w13_scale, w2_scale, w13_input_scale, w2_input_scale
+):
+    """Keep channelwise weights in place and prepare block scales for DeepGEMM."""
+    block_shape = getattr(layer, "weight_block_size", None)
+    if block_shape is None:
+        return w13, w2, w13_scale, w2_scale
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        prepare_fp8_moe_layer_for_deepgemm,
+    )
+
+    return prepare_fp8_moe_layer_for_deepgemm(
+        w13, w2, w13_scale, w2_scale, tuple(block_shape)
+    )
 
 
 def expert_num_tokens_round_up_and_sum(
@@ -729,11 +749,33 @@ def deepgemm_moe_permute(
             topk_ids, local_num_experts, expert_map
         )
 
+    # PPU NOTE: V900 (ppu0017) unified contiguous GEMM consumes BLOCK_M-aligned
+    # expert tiles: each expert's rows must start on a block_m boundary and the
+    # unused rows of a tile must be marked -1 so the scheduler skips them. The
+    # legacy arch8 nopad entry accepts unaligned (raw-count) regions, and there
+    # block_m == 1, so rounding is a no-op and the layout is bit-identical.
+    # ep_scatter derives expert_start_loc from the counts it is handed, so feed
+    # it block_m-rounded counts on V900 without changing ep_scatter itself.
+    # The gate must stay in lockstep with the unified-entry remap gate
+    # (is_ppu_17() and dg_has_renamed_entries()): the aligned layout is only
+    # consumed by the unified contiguous entry, which is enabled only for the
+    # renamed/unified DeepGEMM line. On V900 with an old (2.6-line) package the
+    # alignment getter may still report 128 while the GEMM keeps the legacy
+    # raw-count signature, so aligning there would mismatch boundaries; require
+    # dg_has_renamed_entries() to keep that fallback combo on raw-count nopad.
+    align_v900 = is_ppu_17() and dg_has_renamed_entries() and block_m > 1
+    if align_v900:
+        scatter_counts = (
+            (expert_num_tokens.to(torch.int64) + (block_m - 1)) // block_m * block_m
+        ).to(expert_num_tokens.dtype)
+    else:
+        scatter_counts = expert_num_tokens
+
     ep_scatter(
         recv_x=aq,
         recv_x_scale=aq_scale,
         recv_topk=topk_ids.to(torch.int32),
-        num_recv_tokens_per_expert=expert_num_tokens,
+        num_recv_tokens_per_expert=scatter_counts,
         expert_start_loc=expert_start_loc,
         expert_map=expert_map,
         output_tensor=aq_out,
@@ -743,6 +785,25 @@ def deepgemm_moe_permute(
         is_block_wise_quant=is_block_wise_quant,
         is_channel_wise_quant=is_channel_wise_quant,
     )
+
+    if align_v900:
+        # scatter_1 labels the whole rounded region with the expert id; only the
+        # first expert_num_tokens[e] rows of each region carry real tokens (the
+        # rest are padding the scatter never wrote). Mark those padding rows -1
+        # so the contiguous kernel skips them and they never reach the output.
+        starts = torch.cumsum(scatter_counts.to(torch.int64), 0) - scatter_counts.to(
+            torch.int64
+        )
+        row_expert = expert_ids.to(torch.int64)
+        in_region = row_expert >= 0
+        safe_expert = row_expert.clamp(min=0)
+        offset_in_region = (
+            torch.arange(M_sum, device=device, dtype=torch.int64) - starts[safe_expert]
+        )
+        is_padding = in_region & (
+            offset_in_region >= expert_num_tokens.to(torch.int64)[safe_expert]
+        )
+        expert_ids[is_padding] = -1
 
     return aq_out, aq_scale_out, expert_ids, inv_perm, expert_num_tokens
 

@@ -1,0 +1,107 @@
+name: Build CPU UT base image
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - docker/cpu-ut.Dockerfile
+      - requirements/dev.txt
+      - .github/actions/build-cpu-ut-image/**
+      - .github/workflows/build-cpu-ut-image.yaml
+  push:
+    branches: [main]
+    paths:
+      - docker/cpu-ut.Dockerfile
+      - requirements/dev.txt
+      - .github/actions/build-cpu-ut-image/**
+      - .github/workflows/build-cpu-ut-image.yaml
+  schedule:
+    - cron: "17 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      push:
+        description: Push image to GHCR (official main only)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-cpu-ut-image-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      should_push: ${{ steps.policy.outputs.should_push }}
+    steps:
+      - name: Evaluate exact-case publish policy
+        id: policy
+        shell: bash
+        env:
+          DISPATCH_PUSH: ${{ inputs.push }}
+        run: |
+          set -euo pipefail
+          should_push=false
+          case "$GITHUB_REPOSITORY" in
+            vllm-project/vllm-sail)
+              case "$GITHUB_REF" in
+                refs/heads/main)
+                  case "$GITHUB_EVENT_NAME" in
+                    push | schedule)
+                      should_push=true
+                      ;;
+                    workflow_dispatch)
+                      if [[ "$DISPATCH_PUSH" == true ]]; then
+                        should_push=true
+                      fi
+                      ;;
+                  esac
+                  ;;
+              esac
+              ;;
+          esac
+          echo "should_push=$should_push" >> "$GITHUB_OUTPUT"
+
+  build-dry-run:
+    needs: policy
+    if: needs.policy.outputs.should_push != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/build-cpu-ut-image
+        with:
+          push: 'false'
+
+  build-and-push:
+    needs: policy
+    if: needs.policy.outputs.should_push == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: ./.github/actions/build-cpu-ut-image
+        with:
+          push: 'true'

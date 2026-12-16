@@ -14,9 +14,9 @@ tokenspeed-mla==0.1.2
 # Range matches the vLLM 0.32 pin and the validated PPU runtime (5.16.1).
 transformers>=5.16.1,<5.20.0
 # SAIL DeepGEMM wheel from the PPU package index.
-deep_gemm==1.1.0+v1.1.0.ppu2.2.0
+deep_gemm==1.1.0+v1.1.0.ppu2.2.1
 # SAIL DeepSelect wheel from the PPU package index.
-deep_select==1.0.0
+deep_select==1.0.1+v1.0.1.ppu2.2.1
 
 # PPU SDK dependencies — supplied by the SDK and NOT installable from PyPI.
 # Their availability is checked at runtime: acext, flash_attn, flash_attn_3.

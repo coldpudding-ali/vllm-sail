@@ -1,0 +1,57 @@
+name: Build CPU UT image
+description: Build and optionally push the CPU UT base container image
+
+inputs:
+  push:
+    description: Whether to push the built image to GHCR
+    required: true
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Determine image tags
+      id: meta
+      shell: bash
+      run: |
+        set -euo pipefail
+        image=ghcr.io/vllm-project/vllm-sail/cpu-ut
+        short_sha=$(git rev-parse --short=12 HEAD)
+        dev_hash=$(sha256sum requirements/dev.txt | cut -c1-12)
+        {
+          echo "short_sha=$short_sha"
+          echo "dev_hash=$dev_hash"
+          echo 'tags<<EOF'
+          echo "$image:latest"
+          echo "$image:sha-$short_sha"
+          echo "$image:dev-$dev_hash"
+          echo 'EOF'
+        } >> "$GITHUB_OUTPUT"
+
+    - uses: docker/setup-buildx-action@v3
+
+    - name: Build CPU UT image
+      id: build
+      uses: docker/build-push-action@v6
+      with:
+        context: .
+        file: docker/cpu-ut.Dockerfile
+        platforms: linux/amd64
+        push: ${{ inputs.push == 'true' }}
+        tags: ${{ steps.meta.outputs.tags }}
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+
+    - name: Summarize image build
+      shell: bash
+      env:
+        PUSHED: ${{ inputs.push }}
+        TAGS: ${{ steps.meta.outputs.tags }}
+        DIGEST: ${{ steps.build.outputs.digest }}
+      run: |
+        {
+          echo '### CPU UT base image'
+          printf 'Pushed: %s\n\n' "$PUSHED"
+          printf 'Tags:\n\n~~~\n%s\n~~~\n\n' "$TAGS"
+          printf 'Digest: %s\n' "${DIGEST:-not exported}"
+        } >> "$GITHUB_STEP_SUMMARY"

@@ -2,11 +2,13 @@
 """CPU-only contracts for the PPU command control plane."""
 
 import copy
+import gzip
+import http.client
 import importlib
 import io
 import json
 from pathlib import Path
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 import pytest
 import yaml
@@ -117,6 +119,13 @@ def review(ident, login, state):
     return {"id": ident, "user": {"login": login}, "state": state}
 
 
+def comment_event(body, login="author"):
+    return {
+        **EVENT,
+        "comment": {**EVENT["comment"], "body": body, "user": {**USER, "login": login}},
+    }
+
+
 @pytest.mark.parametrize(
     "body",
     [
@@ -128,9 +137,7 @@ def review(ident, login, state):
     ],
 )
 def test_exact_commands(body):
-    event = copy.deepcopy(EVENT)
-    event["comment"]["body"] = body
-    assert module().parse_command(event) == body.strip()
+    assert module().parse_command(comment_event(body)) == body.strip()
 
 
 @pytest.mark.parametrize(
@@ -147,10 +154,8 @@ def test_exact_commands(body):
     ],
 )
 def test_malformed_commands_request_help(body):
-    event = copy.deepcopy(EVENT)
-    event["comment"]["body"] = body
     with pytest.raises(module().Rejected) as exc:
-        module().parse_command(event)
+        module().parse_command(comment_event(body))
     for command in ("/ci run", "/ci run --allow-stale", "/ci retry", "/ci cancel"):
         assert command in str(exc.value)
 
@@ -336,9 +341,7 @@ def runs(gh, *responses, page=1):
 
 
 def command_setup(body="/ci run", login="author", value="read", existing=None):
-    event = copy.deepcopy(EVENT)
-    event["comment"].update(body=body, user={"login": login, "type": "User"})
-    control, gh, sleeps = make_controller(event)
+    control, gh, sleeps = make_controller(comment_event(body, login))
     gh.page(REACTIONS, []).page(COMMENTS, [])
     gh.add("POST", ROOT + REACTIONS, {})
     gh.add("POST", ROOT + COMMENTS, {"id": 60})
@@ -814,7 +817,7 @@ def executor_setup(inputs=None, needs=None):
                 needs
                 or {
                     "validate": {"result": "success"},
-                    "cpu": {"result": "success"},
+                    "cpu": {"result": "skipped"},
                     "ppu": {"result": "success"},
                 }
             ),
@@ -897,28 +900,31 @@ def test_validate_fails_for_changed_head_closed_or_revoked_authorization(change)
 
 
 @pytest.mark.parametrize(
-    "validate,cpu,ppu,state,description",
+    "validate,run_cpu,cpu,ppu,state,description",
     [
-        ("success", "success", "success", "success", "Passed"),
-        ("failure", "skipped", "skipped", "failure", "validate"),
-        ("success", "success", "failure", "failure", "ppu"),
-        ("success", "success", "skipped", "failure", "ppu"),
-        ("cancelled", "skipped", "skipped", "error", "Cancelled"),
-        ("failure", "skipped", "cancelled", "error", "Cancelled"),
-        ("skipped", "success", "success", "failure", "validate"),
-        ("success", "failure", "success", "failure", "cpu"),
-        ("success", "skipped", "success", "failure", "cpu"),
-        ("success", None, "success", "failure", "cpu"),
-        ("success", "cancelled", "success", "error", "Cancelled"),
-        ("success", "failure", "cancelled", "error", "Cancelled"),
+        ("success", "false", "skipped", "success", "success", "Passed"),
+        ("success", "true", "success", "success", "success", "Passed"),
+        ("failure", "false", "skipped", "skipped", "failure", "validate failed"),
+        ("skipped", "false", "skipped", "success", "failure", "validate failed"),
+        ("success", "false", "skipped", "failure", "failure", "ppu failed"),
+        ("success", "false", "skipped", "skipped", "failure", "ppu failed"),
+        ("success", "false", "skipped", None, "failure", "ppu failed"),
+        ("success", "false", "success", "success", "failure", "cpu failed"),
+        ("success", "false", "failure", "success", "failure", "cpu failed"),
+        ("success", "true", "failure", "success", "failure", "cpu failed"),
+        ("success", "true", "skipped", "success", "failure", "cpu failed"),
+        ("success", "true", None, "success", "failure", "cpu failed"),
+        ("cancelled", "false", "skipped", "skipped", "error", "Cancelled"),
+        ("failure", "false", "skipped", "cancelled", "error", "Cancelled"),
+        ("success", "true", "cancelled", "success", "error", "Cancelled"),
     ],
 )
 def test_report_mapping_and_finishes_old_sha_without_reauthorization(
-    validate, cpu, ppu, state, description
+    validate, run_cpu, cpu, ppu, state, description
 ):
     control, gh, _ = executor_setup(
         needs={
-            "validate": {"result": validate},
+            "validate": {"result": validate, "outputs": {"run_cpu": run_cpu}},
             "cpu": {"result": cpu},
             "ppu": {"result": ppu},
         }
@@ -927,11 +933,39 @@ def test_report_mapping_and_finishes_old_sha_without_reauthorization(
     status = gh.writes(f"/statuses/{SHA}")[0][2]
     assert status["state"] == state
     assert status["context"] == "PPU CI"
-    assert description in status["description"] and "attempt 2" in status["description"]
+    assert status["description"] == f"{description} (attempt 2)"
     assert status["target_url"].endswith("/900/attempts/2")
     assert MARKER in reply(gh)
     assert status["description"] in reply(gh) and status["target_url"] in reply(gh)
     assert not any("/pulls/" in c[1] or "/collaborators/" in c[1] for c in gh.calls)
+
+
+@pytest.mark.parametrize(
+    "cpu,ppu,state,description",
+    [
+        ("skipped", "success", "success", "Passed (upstream reuse only)"),
+        ("skipped", "failure", "failure", "ppu failed"),
+        ("skipped", "skipped", "failure", "ppu failed"),
+        ("skipped", "cancelled", "error", "Cancelled"),
+        ("failure", "success", "failure", "cpu failed"),
+        ("success", "success", "failure", "cpu failed"),
+    ],
+)
+def test_report_upstream_reuse_only_requires_ppu_success(cpu, ppu, state, description):
+    control, gh, _ = executor_setup(
+        needs={
+            "validate": {
+                "result": "success",
+                "outputs": {"upstream_reuse_only": "true", "run_cpu": "false"},
+            },
+            "cpu": {"result": cpu},
+            "ppu": {"result": ppu},
+        }
+    )
+    control.report()
+    status = gh.writes(f"/statuses/{SHA}")[0][2]
+    assert status["state"] == state
+    assert description in status["description"]
 
 
 @pytest.mark.parametrize("intervening_list_503", [False, True])
@@ -1014,20 +1048,42 @@ def test_rejected_or_failed_run_never_cancels_existing_prior_sha_run(failure_mod
 
 
 @pytest.mark.parametrize(
-    "cpu,state,description",
+    "run_cpu,cpu,ppu,state,description",
     [
-        ("success", "success", "Passed (PPU skipped: no PPU-impacting changes)"),
-        ("failure", "failure", "cpu failed"),
-        ("skipped", "failure", "cpu failed"),
-        ("cancelled", "error", "Cancelled"),
+        (
+            "false",
+            "skipped",
+            "success",
+            "success",
+            "Passed (PPU skipped: no PPU-impacting changes)",
+        ),
+        ("false", "failure", "success", "failure", "cpu failed"),
+        ("false", "skipped", "failure", "failure", "ppu failed"),
+        ("false", "skipped", "skipped", "failure", "ppu failed"),
+        ("false", "skipped", "cancelled", "error", "Cancelled"),
+        (
+            "true",
+            "success",
+            "success",
+            "success",
+            "Passed (PPU skipped: no PPU-impacting changes)",
+        ),
+        ("true", "failure", "success", "failure", "cpu failed"),
+        ("true", "skipped", "success", "failure", "cpu failed"),
+        ("true", "cancelled", "success", "error", "Cancelled"),
     ],
 )
-def test_report_docs_only_execution_still_requires_cpu_checks(cpu, state, description):
+def test_report_docs_only_execution_enforces_expected_cpu_and_ppu_results(
+    run_cpu, cpu, ppu, state, description
+):
     control, gh, _ = executor_setup(
         needs={
-            "validate": {"result": "success", "outputs": {"skip_ppu": "true"}},
+            "validate": {
+                "result": "success",
+                "outputs": {"skip_ppu": "true", "run_cpu": run_cpu},
+            },
             "cpu": {"result": cpu},
-            "ppu": {"result": "success"},
+            "ppu": {"result": ppu},
         }
     )
     control.report()
@@ -1035,6 +1091,27 @@ def test_report_docs_only_execution_still_requires_cpu_checks(cpu, state, descri
     assert status["state"] == state
     assert status["description"] == f"{description} (attempt 2)"
     assert status["description"] in reply(gh)
+
+
+@pytest.mark.parametrize(
+    "base_ref,expected_run_cpu",
+    [("main", "false"), ("master", "false"), ("releases/v0.34.0", "true")],
+)
+def test_validate_sets_run_cpu_only_for_non_default_base_branches(
+    base_ref, expected_run_cpu, github_output
+):
+    control, gh, _ = executor_setup()
+    gh.add("GET", ROOT + "/pulls/7", {**PR, "base": {**PR["base"], "ref": base_ref}})
+    gh.page(
+        "/pulls/7/files",
+        [{"filename": "tests/ut/test_ppu_ci_command.py", "status": "modified"}],
+    )
+    control.validate()
+    outputs = dict(
+        line.split("=", 1) for line in github_output.read_text().splitlines()
+    )
+    assert outputs["skip_ppu"] == "true"
+    assert outputs["run_cpu"] == expected_run_cpu
 
 
 @pytest.mark.parametrize("owner,patch", [(BOT, True), (USER, False)])
@@ -1103,9 +1180,7 @@ def test_notify_filters_event_author_and_labels(change, notify):
             assert command in text
         assert "<!-- ppu-ci-authorized -->" in text
         assert "new commits" in text.lower()
-        assert (
-            "Bare CPU UT and the remaining runtime/source UT run with `/ci run`" in text
-        )
+        assert "CI selects the required test lanes from the PR diff" in text
         assert "automatic" not in text and "behind" in text
 
 
@@ -1185,7 +1260,7 @@ def test_cli_module_starts_without_torch_or_vllm(tmp_path):
     assert result.returncode == 0, result.stderr
 
 
-def test_review_latest_is_submission_time_not_review_creation_id():
+def test_pr_review_latest_is_submission_time_not_review_creation_id():
     control, gh, _ = make_controller()
     permission(gh)
     gh.add(
@@ -1220,7 +1295,7 @@ def test_dispatch_poll_stops_after_slow_lookup_and_still_accepts(monkeypatch):
     assert reactions(gh)[-1] == "rocket"
 
 
-def test_review_approval_and_comment_are_paginated():
+def test_pr_review_approval_and_comment_are_paginated():
     control, gh, _ = make_controller()
     permission(gh)
     gh.add(
@@ -1332,6 +1407,100 @@ def test_client_empty_response_and_http_errors(monkeypatch):
         gh.request("POST", "/dispatch", {})
 
 
+def test_client_requests_and_decompresses_gzip_responses(monkeypatch):
+    seen = []
+
+    class GzipResponse(io.BytesIO):
+        def __init__(self, payload: bytes):
+            super().__init__(gzip.compress(payload))
+            self.headers = http.client.HTTPMessage()
+            self.headers["Content-Encoding"] = "gzip"
+
+    def open_request(request, timeout):
+        seen.append(request)
+        if request.full_url.endswith("/empty"):
+            return GzipResponse(b"")
+        return GzipResponse(json.dumps({"ok": True}).encode())
+
+    monkeypatch.setattr("urllib.request.urlopen", open_request)
+    gh = module().GitHub("fixture", sleep=lambda _: None)
+    assert gh.request("GET", "/runs") == {"ok": True}
+    assert seen[-1].get_header("Accept-encoding") == "gzip"
+    assert gh.request("GET", "/empty") is None
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: http.client.IncompleteRead(b"partial", 42),
+        lambda: EOFError("truncated gzip"),
+        lambda: ConnectionResetError("peer reset"),
+        lambda: URLError("transient error"),
+    ],
+)
+def test_client_get_retries_transient_transport_errors(monkeypatch, exc_factory):
+    calls, sleeps = 0, []
+
+    def open_request(request, timeout):
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            raise exc_factory()
+        return io.BytesIO(b'{"recovered":true}')
+
+    monkeypatch.setattr("urllib.request.urlopen", open_request)
+    gh = module().GitHub("fixture", sleep=sleeps.append)
+    assert gh.request("GET", "/runs") == {"recovered": True}
+    assert calls == 3
+    assert sleeps == [0.5, 1.0]
+
+
+def test_client_get_raises_after_exhausting_retries(monkeypatch):
+    calls, sleeps = 0, []
+
+    def fail(request, timeout):
+        nonlocal calls
+        calls += 1
+        raise http.client.IncompleteRead(b"part", 10)
+
+    monkeypatch.setattr("urllib.request.urlopen", fail)
+    gh = module().GitHub("fixture", sleep=sleeps.append)
+    with pytest.raises(http.client.IncompleteRead):
+        gh.request("GET", "/runs")
+    assert calls == 3
+    assert sleeps == [0.5, 1.0]
+
+
+def test_client_never_retries_post_or_http_errors(monkeypatch):
+    calls, sleeps = 0, []
+
+    def fail_incomplete(request, timeout):
+        nonlocal calls
+        calls += 1
+        raise http.client.IncompleteRead(b"part", 10)
+
+    monkeypatch.setattr("urllib.request.urlopen", fail_incomplete)
+    gh = module().GitHub("fixture", sleep=sleeps.append)
+    with pytest.raises(http.client.IncompleteRead):
+        gh.request("POST", "/dispatch", {})
+    assert calls == 1
+    assert sleeps == []
+
+    calls = 0
+
+    def fail_http(request, timeout):
+        nonlocal calls
+        calls += 1
+        raise http_error(404)
+
+    monkeypatch.setattr("urllib.request.urlopen", fail_http)
+    with pytest.raises(HTTPError) as exc_info:
+        gh.request("GET", "/missing")
+    assert exc_info.value.code == 404
+    assert calls == 1
+    assert sleeps == []
+
+
 def test_cli_uses_env_transport_and_propagates_report_status_error(
     tmp_path, monkeypatch
 ):
@@ -1415,7 +1584,7 @@ def test_native_retry_can_reuse_successful_validate_and_report_new_attempt():
         NEEDS=json.dumps(
             {
                 "validate": {"result": "success"},
-                "cpu": {"result": "success"},
+                "cpu": {"result": "skipped"},
                 "ppu": {"result": "success"},
             }
         ),
@@ -1442,7 +1611,7 @@ def test_stdlib_only_python310_syntax_and_physical_line_budget():
     from pathlib import Path
 
     source = Path(module().__file__).read_text()
-    assert len(source.splitlines()) <= 675
+    assert len(source.splitlines()) <= 700
     tree = ast.parse(source, feature_version=(3, 10))
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -1467,6 +1636,14 @@ def test_stdlib_only_python310_syntax_and_physical_line_budget():
             },
         ],
         [{"filename": "vllm_sail/patch/README.md", "status": "modified"}],
+        [
+            {
+                "filename": ".github/workflows/publish-public-wiki.yaml",
+                "status": "modified",
+            },
+            {"filename": "scripts/ci/public_docs.py", "status": "modified"},
+            {"filename": "tests/ut/test_public_docs.py", "status": "modified"},
+        ],
         [
             {"filename": "tools/render_env_docs.py", "status": "modified"},
             {
@@ -1505,8 +1682,10 @@ def test_stdlib_only_python310_syntax_and_physical_line_budget():
         ],
         [{"filename": ".github/ISSUE_TEMPLATE/bug_report.yml", "status": "modified"}],
         [{"filename": ".github/CODEOWNERS", "status": "modified"}],
+        [{"filename": ".github/workflows/ut.yaml", "status": "modified"}],
         [{"filename": "tests/ppu/AUTHORING.md", "status": "modified"}],
         [{"filename": "tests/ppu/README.md", "status": "modified"}],
+        [{"filename": "tests/upstream_reuse/README.md", "status": "modified"}],
         [{"filename": "THIRD_PARTY_NOTICES.md", "status": "modified"}],
         [{"filename": "LICENSES/PyTorch.txt", "status": "modified"}],
         [
@@ -1534,11 +1713,13 @@ def test_validate_skips_ppu_for_non_executable_changes(files, github_output, cap
     )
     assert outputs == {
         "pr_head_ref": "feature/ci",
+        "run_cpu": "true",
         "skip_ppu": "true",
         "existing_build_run_id": "",
         "wheel_source_sha": "",
         "run_all_tests": "false",
         "changed_files": "",
+        "upstream_reuse_only": "false",
     }
     assert not any(
         c[1] == ROOT + RUNS or "/artifacts" in c[1] or "/compare/" in c[1]
@@ -1548,13 +1729,51 @@ def test_validate_skips_ppu_for_non_executable_changes(files, github_output, cap
 
 
 @pytest.mark.parametrize(
+    "filename,expected_skip",
+    [
+        ("docs/guide.md", "true"),
+        ("tests/upstream_reuse/modules/kv_cache.json", "false"),
+    ],
+)
+def test_validate_without_github_sha_degrades_safely(
+    filename, expected_skip, github_output
+):
+    control, gh, _ = executor_setup()
+    control.env.pop("GITHUB_SHA", None)
+    gh.add("GET", ROOT + "/pulls/7", {**PR, "changed_files": 1})
+    gh.page("/pulls/7/files", [{"filename": filename, "status": "modified"}])
+    gh.add(
+        "GET",
+        ROOT + f"/git/trees/{SHA}",
+        {
+            "truncated": False,
+            "tree": [
+                {
+                    "path": "scripts/ci/ppu_upstream_reuse.sh",
+                    "mode": "100755",
+                    "type": "blob",
+                    "sha": BLOB,
+                }
+            ],
+        },
+        params={"recursive": 1},
+    )
+    control.validate()
+    outputs = dict(
+        line.split("=", 1) for line in github_output.read_text().splitlines()
+    )
+    assert outputs["skip_ppu"] == expected_skip
+    assert outputs["upstream_reuse_only"] == "false"
+    assert outputs["pr_head_ref"] == "feature/ci"
+
+
+@pytest.mark.parametrize(
     "files",
     [
         [
             {"filename": "docs/guide.md", "status": "modified"},
             {"filename": "vllm_sail/platform.py", "status": "modified"},
         ],
-        [{"filename": ".github/workflows/ut.yaml", "status": "modified"}],
         [{"filename": ".github/workflows/release.yaml", "status": "modified"}],
         [
             {"filename": "tools/render_env_docs.py", "status": "modified"},
@@ -1688,6 +1907,15 @@ def test_changed_paths_are_complete_rename_aware_and_cached(status):
     assert control.changed_paths(PR, SHA) == expected
     assert control.changed_paths(PR, SHA) == expected
     assert len([c for c in gh.calls if c[1].endswith("/pulls/7/files")]) == 1
+
+
+@pytest.mark.parametrize("change", [{"sha": "d" * 40}, {"ref": "releases/next"}])
+def test_changed_paths_rejects_base_changes_during_file_listing(change):
+    control, gh, _ = make_controller()
+    pr = {**PR, "base": {**PR["base"], "ref": "main", "sha": "c" * 40}}
+    gh.page("/pulls/7/files", [{"filename": "docs/guide.md", "status": "modified"}])
+    gh.add("GET", ROOT + "/pulls/7", {**pr, "base": {**pr["base"], **change}})
+    assert control.changed_paths(pr, SHA) is None
 
 
 def test_changed_paths_cache_api_failure_and_log_once(capsys):
@@ -1838,11 +2066,8 @@ def test_ci_reuse_files_cover_controller_and_reachable_reusable_workflows():
         "scripts/ci/ppu_runtime_container.sh",
         "scripts/ci/ppu_image_stack.py",
         "scripts/ci/ppu_ci_deps.sh",
-        "tests/upstream_reuse/REUSE_MANIFEST.toml",
-        "tests/upstream_reuse/conftest.py",
-        "tests/upstream_reuse/_reuse_harness.py",
-        "tests/upstream_reuse/test_reuse_direct.py",
-        "tests/upstream_reuse/test_reuse_adapted.py",
+        "scripts/ci/ppu_upstream_reuse.py",
+        "scripts/ci/ppu_reuse_runner.py",
     ],
 )
 def test_reuse_acceptance_inputs_are_in_the_ci_equivalence_inventory(path):
@@ -1958,6 +2183,7 @@ def validate_pair(control, gh, github_output):
         k: raw[k]
         for k in (
             "pr_head_ref",
+            "run_cpu",
             "skip_ppu",
             "existing_build_run_id",
             "wheel_source_sha",
@@ -1997,6 +2223,7 @@ def test_executor_rejects_forged_extra_inputs_before_apis(extra, mode, github_ou
 def reuse_result(mode, run_id="555", source=OLD):
     return {
         "pr_head_ref": "feature/ci",
+        "run_cpu": "true",
         "skip_ppu": "false",
         "existing_build_run_id": run_id if mode == "full" else "",
         "wheel_source_sha": source if mode != "none" else "",
@@ -2851,11 +3078,10 @@ def test_nightly_report_keeps_case_verdict_separate_and_redacts_summary(
                 {
                     "select": {
                         "result": "success",
-                        "outputs": {"recipe_models": "glm-5.3", "legacy_models": ""},
+                        "outputs": {"recipe_models": "glm-5.3"},
                     },
                     "build": {"result": "success"},
                     "recipe": {"result": case_result},
-                    "legacy": {"result": "skipped"},
                 }
             ),
             "SUMMARY_DIR": str(tmp_path),
@@ -2881,17 +3107,18 @@ def test_nightly_report_keeps_case_verdict_separate_and_redacts_summary(
     assert states(gh) == []
 
 
-def test_nightly_report_summarizes_multi_case_mixed_lanes_in_table(tmp_path):
+def test_nightly_report_summarizes_multi_case_recipe_results_in_table(tmp_path):
     from scripts.ci.ppu_pr_nightly import NightlyController
 
-    legacy_dir = tmp_path / "ppu-pr-nightly-legacy-deepseek-v4-int8-900-2"
-    legacy_dir.mkdir()
-    (legacy_dir / "summary.json").write_text(
+    pass_dir = tmp_path / "ppu-recipe-model_sanity-minimax-m3-900-2"
+    pass_dir.mkdir()
+    (pass_dir / "summary.json").write_text(
         json.dumps(
             {
                 "status": "pass",
                 "failure_reason": "not_applicable",
                 "gsm8k": {"score": 0.91, "evaluated_samples": 1319},
+                "micro_e2e": "pass",
                 "extra": "PRIVATE_SECRET",
             }
         )
@@ -2917,12 +3144,10 @@ def test_nightly_report_summarizes_multi_case_mixed_lanes_in_table(tmp_path):
                     "select": {
                         "result": "success",
                         "outputs": {
-                            "legacy_models": "deepseek-v4-int8",
-                            "recipe_models": "glm-5.3,deepseek-v4-flash",
+                            "recipe_models": "minimax-m3,glm-5.3,deepseek-v4-flash",
                         },
                     },
                     "build": {"result": "success"},
-                    "legacy": {"result": "success"},
                     "recipe": {"result": "failure"},
                 }
             ),
@@ -2936,7 +3161,7 @@ def test_nightly_report_summarizes_multi_case_mixed_lanes_in_table(tmp_path):
         control.report()
     body = reply(gh)
     assert f"PR Nightly `all` at `{SHA}` — **Failed** (1/3 passed)" in body
-    assert "| `deepseek-v4-int8` | legacy | pass | 91.00% (1319) | — | — |" in body
+    assert "| `minimax-m3` | recipe | pass | 91.00% (1319) | pass | — |" in body
     assert (
         "| `glm-5.3` | recipe | fail | 85.00% (1319) | pass | `gsm8k_gate_failed` |"
         in body
@@ -2951,15 +3176,16 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
 ):
     from scripts.ci.ppu_pr_nightly import NightlyController
 
-    # Attempt 1: legacy deepseek-v4-int8 passed, recipe glm-5.3 failed,
+    # Attempt 1: minimax-m3 passed, recipe glm-5.3 failed,
     # recipe deepseek-v4-flash failed.
     for dirname, payload in (
         (
-            "ppu-pr-nightly-legacy-deepseek-v4-int8-900-1",
+            "ppu-recipe-model_sanity-minimax-m3-900-1",
             {
                 "status": "pass",
                 "failure_reason": "not_applicable",
                 "gsm8k": {"score": 0.91, "evaluated_samples": 1319},
+                "micro_e2e": "pass",
             },
         ),
         (
@@ -2992,21 +3218,19 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
         d.mkdir()
         (d / "summary.json").write_text(json.dumps(payload))
 
-    # Case A: Re-run failed jobs succeeded for both lanes (2/2 passed).
+    # Case A: Re-run failed jobs succeeded for both cases (2/2 passed).
     current, gh, _ = make_controller(
-        {"inputs": {**INPUTS, "case_id": "deepseek-v4-int8,glm-5.3"}},
+        {"inputs": {**INPUTS, "case_id": "minimax-m3,glm-5.3"}},
         {
             "NEEDS": json.dumps(
                 {
                     "select": {
                         "result": "success",
                         "outputs": {
-                            "legacy_models": "deepseek-v4-int8",
-                            "recipe_models": "glm-5.3",
+                            "recipe_models": "minimax-m3,glm-5.3",
                         },
                     },
                     "build": {"result": "success"},
-                    "legacy": {"result": "success"},
                     "recipe": {"result": "success"},
                 }
             ),
@@ -3017,7 +3241,7 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
         "/actions/runs/900/jobs",
         [
             {
-                "name": "PR Nightly legacy accuracy / Accuracy deepseek-v4-int8",
+                "name": "PR Nightly Recipe / Model sanity & micro-E2E minimax-m3",
                 "run_attempt": 1,
                 "conclusion": "success",
             },
@@ -3035,28 +3259,25 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
     NightlyController(gh, current.event, current.env).report()
     body = reply(gh)
     assert (
-        f"PR Nightly `deepseek-v4-int8,glm-5.3` at `{SHA}` — **Passed** (2/2 passed)"
-        in body
+        f"PR Nightly `minimax-m3,glm-5.3` at `{SHA}` — **Passed** (2/2 passed)" in body
     )
-    assert "| `deepseek-v4-int8` | legacy | pass | 91.00% (1319) | — | — |" in body
+    assert "| `minimax-m3` | recipe | pass | 91.00% (1319) | pass | — |" in body
     assert "| `glm-5.3` | recipe | pass | 93.00% (1319) | pass | — |" in body
 
     # Case B: deepseek-v4-flash was rerun in attempt 2 and cancelled before
     # uploading attempt-2 summary; must NOT fall back to attempt-1 failure summary.
     current2, gh2, _ = make_controller(
-        {"inputs": {**INPUTS, "case_id": "deepseek-v4-int8,deepseek-v4-flash"}},
+        {"inputs": {**INPUTS, "case_id": "minimax-m3,deepseek-v4-flash"}},
         {
             "NEEDS": json.dumps(
                 {
                     "select": {
                         "result": "success",
                         "outputs": {
-                            "legacy_models": "deepseek-v4-int8",
-                            "recipe_models": "deepseek-v4-flash",
+                            "recipe_models": "minimax-m3,deepseek-v4-flash",
                         },
                     },
                     "build": {"result": "success"},
-                    "legacy": {"result": "success"},
                     "recipe": {"result": "cancelled"},
                 }
             ),
@@ -3067,7 +3288,7 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
         "/actions/runs/900/jobs",
         [
             {
-                "name": "PR Nightly legacy accuracy / Accuracy deepseek-v4-int8",
+                "name": "PR Nightly Recipe / Model sanity & micro-E2E minimax-m3",
                 "run_attempt": 1,
                 "conclusion": "success",
             },
@@ -3086,7 +3307,7 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
         NightlyController(gh2, current2.event, current2.env).report()
     body2 = reply(gh2)
     assert "(1/2 passed)" in body2
-    assert "| `deepseek-v4-int8` | legacy | pass | 91.00% (1319) | — | — |" in body2
+    assert "| `minimax-m3` | recipe | pass | 91.00% (1319) | pass | — |" in body2
     assert "| `deepseek-v4-flash` | recipe | cancelled | — | — | — |" in body2
     assert "gsm8k_gate_failed" not in body2
     assert "50.00%" not in body2
@@ -3115,12 +3336,10 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
                     "select": {
                         "result": "success",
                         "outputs": {
-                            "legacy_models": "",
                             "recipe_models": "glm-5.3-flash,deepseek-v4-flash",
                         },
                     },
                     "build": {"result": "success"},
-                    "legacy": {"result": "skipped"},
                     "recipe": {"result": "failure"},
                 }
             ),
@@ -3244,17 +3463,25 @@ def test_validate_rejects_control_char_repo_path(github_output):
     assert outputs["changed_files"] == ""
 
 
+@pytest.mark.parametrize(
+    "path", ["tests/ppu/README.md", "tests/upstream_reuse/modules/kv_cache.json"]
+)
 def test_validate_ready_run_all_tests_overrides_skip_ppu_and_over_300_files(
-    github_output,
+    path, github_output
 ):
     control1, gh1, _ = executor_setup()
-    files_doc = [{"filename": "tests/ppu/README.md", "status": "modified"}]
+    files = [{"filename": path, "status": "modified"}]
     gh1.add(
         "GET",
         ROOT + "/pulls/7",
-        {**PR, "labels": [{"name": "ready-run-all-tests"}], "changed_files": 1},
+        {
+            **PR,
+            "base": {**PR["base"], "ref": "main"},
+            "labels": [{"name": "ready-run-all-tests"}],
+            "changed_files": 1,
+        },
     )
-    gh1.page("/pulls/7/files", files_doc)
+    gh1.page("/pulls/7/files", files)
     gh1.page(RUNS, [], "workflow_runs", event="workflow_dispatch", status="success")
     control1.validate()
     parsed1 = dict(
@@ -3262,6 +3489,7 @@ def test_validate_ready_run_all_tests_overrides_skip_ppu_and_over_300_files(
     )
     assert parsed1["skip_ppu"] == "false"
     assert parsed1["run_all_tests"] == "true"
+    assert parsed1["upstream_reuse_only"] == "false"
 
     github_output.write_text("", encoding="utf-8")
     control2, gh2, _ = executor_setup()
@@ -3280,9 +3508,283 @@ def test_validate_ready_run_all_tests_overrides_skip_ppu_and_over_300_files(
     assert parsed2["changed_files"] == ""
 
 
+REUSE_LAUNCHER = "scripts/ci/ppu_upstream_reuse.sh"
+
+
+@pytest.mark.parametrize(
+    "extra_path,expected",
+    [
+        (None, "true"),
+        ("tests/upstream_reuse/modules/prefix_caching.json", "true"),
+        ("tests/upstream_reuse/modules/new_module.json", "true"),
+        ("tests/upstream_reuse/modules/invalid-name.json", "false"),
+        ("tests/upstream_reuse/modules/spec_decode.json.bak", "false"),
+        ("tests/upstream_reuse/config_fixtures/org/model/config.json", "false"),
+        ("tests/upstream_reuse/config_fixtures/helper.py", "false"),
+        ("scripts/ci/ppu_reuse_runner.py", "false"),
+        ("tests/conftest.py", "false"),
+        ("vllm_sail/platform.py", "false"),
+        (".github/vllm-main-verified.commit", "false"),
+        (".github/workflows/_ppu-upstream-reuse.yaml", "false"),
+        (REUSE_LAUNCHER, "false"),
+    ],
+)
+def test_validate_selects_upstream_reuse_only_for_module_lists(
+    extra_path, expected, github_output
+):
+    control, gh, _ = executor_setup()
+    files = [
+        {"filename": "tests/upstream_reuse/modules/kv_cache.json", "status": "modified"}
+    ]
+    if extra_path:
+        files.append({"filename": extra_path, "status": "modified"})
+    gh.add(
+        "GET",
+        ROOT + "/pulls/7",
+        {**PR, "base": {**PR["base"], "ref": "main"}, "changed_files": len(files)},
+    )
+    gh.page("/pulls/7/files", files)
+    launcher_tree = tree_payload(
+        [tree_entry(path) for path in module().REUSE_LAUNCHERS]
+    )
+    add_tree(gh, SHA, launcher_tree)
+    add_tree(gh, ENV["GITHUB_SHA"], launcher_tree)
+    control.validate()
+    outputs = dict(
+        line.split("=", 1) for line in github_output.read_text().splitlines()
+    )
+    assert outputs["upstream_reuse_only"] == expected
+    assert set(json.loads(outputs["changed_files"])) == {f["filename"] for f in files}
+    assert outputs["skip_ppu"] == outputs["run_all_tests"] == "false"
+
+
+@pytest.mark.parametrize(
+    "candidate_tree",
+    [
+        pytest.param(
+            tree_payload([tree_entry(REUSE_LAUNCHER, oid=OLD)]), id="old-launcher"
+        ),
+        pytest.param(
+            tree_payload(
+                [
+                    tree_entry(p, oid=OLD if p.endswith(".commit") else BLOB)
+                    for p in module().REUSE_LAUNCHERS
+                ]
+            ),
+            id="stale-upstream-pin",
+        ),
+        pytest.param(
+            tree_payload(
+                [
+                    tree_entry(p, oid=OLD if p.endswith("ppu_ci_deps.sh") else BLOB)
+                    for p in module().REUSE_LAUNCHERS
+                ]
+            ),
+            id="different-runtime",
+        ),
+        pytest.param(tree_payload([tree_entry(REUSE_LAUNCHER)]), id="missing-runner"),
+        pytest.param(tree_payload([]), id="missing-launcher"),
+        pytest.param(http_error(503), id="tree-unavailable"),
+    ],
+)
+def test_validate_keeps_regular_ppu_lanes_when_reuse_launcher_cannot_be_verified(
+    candidate_tree, github_output
+):
+    control, gh, _ = executor_setup()
+    gh.add("GET", ROOT + "/pulls/7", {**PR, "base": {**PR["base"], "ref": "main"}})
+    gh.page(
+        "/pulls/7/files",
+        [
+            {
+                "filename": "tests/upstream_reuse/modules/kv_cache.json",
+                "status": "modified",
+            }
+        ],
+    )
+    add_tree(gh, SHA, candidate_tree)
+    add_tree(
+        gh,
+        ENV["GITHUB_SHA"],
+        tree_payload([tree_entry(p) for p in module().REUSE_LAUNCHERS]),
+    )
+    control.validate()
+    outputs = dict(
+        line.split("=", 1) for line in github_output.read_text().splitlines()
+    )
+    assert outputs["upstream_reuse_only"] == outputs["skip_ppu"] == "false"
+
+
+@pytest.mark.parametrize(
+    "base,changed,previous_filename",
+    [("release/next", 1, None), ("main", 2, None), ("main", 1, "tests/ut/case.py")],
+)
+def test_validate_keeps_other_ci_for_release_incomplete_or_mixed_scope(
+    base, changed, previous_filename, github_output
+):
+    control, gh, _ = executor_setup()
+    file = {
+        "filename": "tests/upstream_reuse/modules/kv_cache.json",
+        "status": "modified",
+    }
+    if previous_filename:
+        file.update(status="renamed", previous_filename=previous_filename)
+    gh.add(
+        "GET",
+        ROOT + "/pulls/7",
+        {**PR, "base": {**PR["base"], "ref": base}, "changed_files": changed},
+    )
+    gh.page("/pulls/7/files", [file])
+    control.validate()
+    outputs = dict(
+        line.split("=", 1) for line in github_output.read_text().splitlines()
+    )
+    assert outputs["upstream_reuse_only"] == outputs["skip_ppu"] == "false"
+
+
 def test_skip_ppu_constants_synced_with_selector_neutral_companion_set():
     from scripts.ci import ppu_e2e_select
 
     mod = module()
     assert mod.SKIP_PPU_FILES <= ppu_e2e_select.NEUTRAL_COMPANION_FILES
     assert set(mod.SKIP_PPU_PREFIXES) <= set(ppu_e2e_select.NEUTRAL_COMPANION_PREFIXES)
+
+
+@pytest.mark.parametrize("mode", ["validate", "report"])
+def test_cli_executor_modes_fall_back_to_env_when_event_file_missing(
+    tmp_path, github_output, mode
+):
+    control, gh, _ = executor_setup()
+    gh.routes.pop(("GET", ROOT, ()), None)
+    gh.add(
+        "GET",
+        ROOT + "/pulls/7",
+        {**PR, "base": {**PR["base"], "ref": "main"}},
+    )
+    env = {
+        **control.env,
+        "GITHUB_EVENT_PATH": str(tmp_path / "missing-event.json"),
+        "INPUTS_JSON": json.dumps(INPUTS),
+        "DEFAULT_BRANCH": "main",
+    }
+    assert module().main([mode], env=env, github=gh, sleep=lambda _: None) == 0
+    assert not any(call[1] == ROOT for call in gh.calls)
+    if mode == "validate":
+        outputs = dict(
+            line.split("=", 1) for line in github_output.read_text().splitlines()
+        )
+        assert outputs["run_cpu"] == "false"
+        assert outputs["pr_head_ref"] == "feature/ci"
+    else:
+        assert gh.writes(f"/statuses/{SHA}")[-1][2]["state"] == "success"
+
+
+def test_cli_validate_falls_back_to_api_default_branch_when_env_empty(tmp_path):
+    control, gh, _ = executor_setup()
+    env = {
+        **control.env,
+        "GITHUB_EVENT_PATH": str(tmp_path / "missing-event.json"),
+        "INPUTS_JSON": json.dumps(INPUTS),
+        "DEFAULT_BRANCH": "  ",
+    }
+    assert module().main(["validate"], env=env, github=gh, sleep=lambda _: None) == 0
+    assert any(call[1] == ROOT for call in gh.calls)
+
+
+@pytest.mark.parametrize("mode", ["command", "notify"])
+def test_cli_comment_and_notify_modes_fail_closed_without_event_file(tmp_path, mode):
+    env = {
+        **ENV,
+        "GITHUB_EVENT_PATH": str(tmp_path / "missing-event.json"),
+        "INPUTS_JSON": json.dumps(INPUTS),
+        "DEFAULT_BRANCH": "main",
+    }
+    with pytest.raises(FileNotFoundError):
+        module().main([mode], env=env, github=FakeGitHub(), sleep=lambda _: None)
+
+
+@pytest.mark.parametrize(
+    "event_content,inputs_json",
+    [
+        *(pytest.param(None, value) for value in (None, "", "{bad", "[]", "null")),
+        pytest.param(
+            "{bad-json", json.dumps(INPUTS), id="corrupt-event-with-valid-inputs"
+        ),
+    ],
+)
+def test_cli_validate_fails_closed_on_invalid_event_or_inputs_json(
+    tmp_path, event_content, inputs_json
+):
+    event_path = tmp_path / "event.json"
+    if event_content is not None:
+        event_path.write_text(event_content)
+    summary = tmp_path / "summary.txt"
+    env = {
+        **ENV,
+        "GITHUB_EVENT_PATH": str(event_path),
+        "GITHUB_STEP_SUMMARY": str(summary),
+    }
+    if inputs_json is not None:
+        env["INPUTS_JSON"] = inputs_json
+    assert module().main(["validate"], env=env, github=FakeGitHub()) == 1
+    assert "validation failed" in summary.read_text().lower()
+
+
+def wheel_donor_cli_env(event_path, **overrides):
+    return {
+        **ENV,
+        "GITHUB_TOKEN": "fixture",
+        "GITHUB_API_URL": "https://api.github.example",
+        "CANDIDATE_SHA": SHA,
+        "GITHUB_EVENT_PATH": str(event_path),
+        **overrides,
+    }
+
+
+@pytest.mark.parametrize(
+    "extra_env,event_branch,expect_root_call",
+    [
+        pytest.param({"DEFAULT_BRANCH": "main"}, None, False, id="environment"),
+        pytest.param({}, None, True, id="repository-api"),
+        pytest.param({"DEFAULT_BRANCH": ""}, "main", False, id="event-file"),
+    ],
+)
+def test_wheel_donors_main_resolves_default_branch_before_lookup(
+    tmp_path, github_output, extra_env, event_branch, expect_root_call
+):
+    from scripts.ci import ppu_wheel_donors
+
+    event_path = tmp_path / "event.json"
+    if event_branch is not None:
+        event_path.write_text(
+            json.dumps({"repository": {"default_branch": event_branch}})
+        )
+    gh = FakeGitHub()
+    if expect_root_call:
+        gh.add("GET", ROOT, {"default_branch": "main"})
+    nightly_runs = f"/actions/workflows/{ppu_wheel_donors.NIGHTLY_WHEELS}/runs"
+    gh.page(
+        nightly_runs,
+        [],
+        "workflow_runs",
+        limit=1,
+        page_size=5,
+        branch="main",
+        event="schedule",
+        status="completed",
+    )
+    gh.page(RUNS, [], "workflow_runs", event="workflow_dispatch", status="success")
+    ppu_wheel_donors.main(env=wheel_donor_cli_env(event_path, **extra_env), github=gh)
+    assert any(call[1] == ROOT for call in gh.calls) is expect_root_call
+    assert any(call[1] == ROOT + nightly_runs for call in gh.calls)
+
+
+def test_wheel_donors_main_fails_closed_on_corrupt_event_file(tmp_path):
+    from scripts.ci import ppu_wheel_donors
+
+    bad_event = tmp_path / "event.json"
+    bad_event.write_text("{bad")
+    with pytest.raises(json.JSONDecodeError):
+        ppu_wheel_donors.main(
+            env=wheel_donor_cli_env(bad_event, DEFAULT_BRANCH="main"),
+            github=FakeGitHub(),
+        )

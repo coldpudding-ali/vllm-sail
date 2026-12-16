@@ -578,3 +578,126 @@ def test_m_grouped_fp4_gemm_nt_nopad(tokens, experts, n, k):
     w_deq = ref.dequantize_mxfp4(w_q, w_scale_row, uint16_scale=False)
     expected = ref.ref_grouped_gemm(a_deq, w_deq, expert_ids, bias)
     ref.assert_close(out, expected, "mxfp4", chip="cap89")
+
+
+@pytest.fixture
+def step5_dense_layer(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm.models.step5.nvidia import model, mtp
+
+    from vllm_sail.patch.enhancement import dense
+
+    dense.install_step5_dense()
+    monkeypatch.setattr(mtp, "_get_mtp_vllm_config", lambda config: config)
+    monkeypatch.setattr(mtp, "_build_mtp_norm", lambda config: torch.nn.Identity())
+    monkeypatch.setattr(mtp, "Step5MTPSharedHead", lambda **kwargs: torch.nn.Identity())
+    monkeypatch.setattr(
+        mtp, "Step5DecoderLayer", lambda *args, **kwargs: torch.nn.Identity()
+    )
+
+    def make(kind):
+        if kind == "eh_proj":
+            config = SimpleNamespace(
+                model_config=SimpleNamespace(
+                    hf_text_config=SimpleNamespace(
+                        hidden_size=4096, fp32_residual_connection=False
+                    )
+                ),
+                quant_config=None,
+            )
+            return mtp.Step5MultiTokenPredictorLayer(config, "draft.92").eh_proj.to(
+                device="cuda", dtype=torch.bfloat16
+            )
+        cls = (
+            model.Step5FusedQKVIndexerLinear
+            if kind == "qkv_indexer"
+            else model.Step5SparseIndexerIndexTPLinear
+        )
+        layer = cls.__new__(cls)
+        torch.nn.Module.__init__(layer)
+        n = 5008 if kind == "qkv_indexer" else 4
+        layer.register_parameter(
+            "weight",
+            torch.nn.Parameter(_randn(n, 4096, seed=72) * 0.05, requires_grad=False),
+        )
+        if kind == "qkv_indexer":
+            layer.qkv_size = 3472
+        return layer
+
+    return make
+
+
+@pytest.mark.cap89
+@pytest.mark.parametrize("kind", ["qkv_indexer", "indexer_w", "eh_proj"])
+def test_step5_special_dense_numeric_fallback_and_graph(
+    kind, step5_dense_layer, monkeypatch
+):
+    from vllm_sail.utils import deep_gemm as dg
+
+    layer = step5_dense_layer(kind)
+    calls = []
+    original = dg.bf16_gemm_nt
+
+    def tracked(*args, **kwargs):
+        calls.append(tuple(args[0].shape))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(dg, "bf16_gemm_nt", tracked)
+
+    def apply(value):
+        result = layer(value)
+        if kind == "qkv_indexer":
+            assert result[0].shape[-1] == layer.qkv_size
+            return torch.cat(result, dim=-1)
+        if kind == "indexer_w":
+            assert result[1] is None
+            return result[0]
+        return result
+
+    with torch.inference_mode():
+        x = _randn(1, layer.weight.shape[1], seed=73)
+        monkeypatch.setenv("VLLM_SAIL_DENSE_BF16_DEEPGEMM", "0")
+        ref.assert_close(apply(x), ref.ref_gemm(x, layer.weight), "bf16")
+        assert not calls
+        monkeypatch.setenv("VLLM_SAIL_DENSE_BF16_DEEPGEMM", "1")
+        compiled = torch.compile(apply, backend="eager", fullgraph=True)
+        for m in (1, 64, 1):
+            x = _randn(m, layer.weight.shape[1], seed=80 + m)
+            actual = compiled(x)
+            assert actual.shape == (m, layer.weight.shape[0])
+            assert actual.dtype == torch.bfloat16
+            ref.assert_close(actual, ref.ref_gemm(x, layer.weight), "bf16")
+        assert calls
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                apply(x)
+        stream.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            captured = apply(x)
+        x.copy_(_randn(1, x.shape[1], seed=74))
+        graph.replay()
+        torch.cuda.synchronize()
+        ref.assert_close(captured, ref.ref_gemm(x, layer.weight), "bf16")
+        for shape in ((2, 8, x.shape[1]), (0, x.shape[1])):
+            value = _randn(*shape, seed=75)
+            actual = apply(value)
+            assert actual.shape == (*shape[:-1], layer.weight.shape[0])
+            if value.numel():
+                expected = ref.ref_gemm(
+                    value.reshape(-1, value.shape[-1]), layer.weight
+                )
+                ref.assert_close(actual, expected.reshape(actual.shape), "bf16")
+        layer.cpu()
+        calls.clear()
+        value = torch.randn(1, layer.weight.shape[1], dtype=torch.bfloat16)
+        torch.testing.assert_close(
+            apply(value),
+            torch.nn.functional.linear(value, layer.weight),
+            rtol=0,
+            atol=0,
+        )
+        assert not calls

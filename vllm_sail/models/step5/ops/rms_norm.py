@@ -16,6 +16,8 @@ def supports_fused_rms_norm(x, weight, out_dtype=None) -> bool:
     """Metadata only; reject unsupported devices, dtypes, ranks and huge reductions."""
     if not isinstance(x, torch.Tensor) or not isinstance(weight, torch.Tensor):
         return False
+    if x.is_neg() or weight.is_neg():
+        return False
     if x.layout != torch.strided or weight.layout != torch.strided:
         return False
     if not x.is_cuda or weight.device != x.device:
@@ -43,6 +45,8 @@ def supports_fused_add_rms_norm(x, residual, weight, out_dtype=None) -> bool:
     if not supports_fused_rms_norm(x, weight, out_dtype):
         return False
     if not isinstance(residual, torch.Tensor) or residual.layout != torch.strided:
+        return False
+    if residual.is_neg():
         return False
     if residual.device != x.device or residual.dtype not in _DTYPES:
         return False
@@ -177,6 +181,87 @@ def fused_add_rms_norm(
             block,
             True,
             tuple(residual.stride()),
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+    return output, residual_out
+
+
+def supports_three_input_rms_norm(x, shared, residual, weight, out_dtype=None):
+    return (
+        supports_fused_add_rms_norm(x, residual, weight, out_dtype)
+        and isinstance(shared, torch.Tensor)
+        and not shared.is_neg()
+        and x.ndim == 2
+        and x.shape[-1] == 4096
+        and x.dtype == shared.dtype == torch.bfloat16
+        and residual.dtype in (torch.bfloat16, torch.float32)
+        and weight.dtype == torch.float32
+        and shared.shape == x.shape
+        and shared.device == x.device
+        and all(t.is_contiguous() for t in (x, shared, residual, weight))
+        and not (torch.is_grad_enabled() and shared.requires_grad)
+    )
+
+
+@triton.jit
+def _three_input_rms_kernel(
+    X,
+    S,
+    R,
+    W,
+    Y,
+    R_OUT,
+    EPS: tl.constexpr,
+    ZERO_CENTERED: tl.constexpr,
+    H: tl.constexpr,
+    BLOCK: tl.constexpr,
+    RES_FP32: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.arange(0, BLOCK)
+    offset = row * H + col
+    x = tl.load(X + offset, col < H, other=0).to(tl.float32)
+    shared = tl.load(S + offset, col < H, other=0).to(tl.float32)
+    residual = tl.load(R + offset, col < H, other=0).to(tl.float32)
+    if RES_FP32:
+        # Match add_fp32(moe, shared) then the FP32 AddRMS sum: no intermediate
+        # rounding, same conversion and add order as the unfused path.
+        combined = (x + shared) + residual
+        tl.store(R_OUT + offset, combined, col < H)
+        value = combined
+    else:
+        # Match the two BF16 additions before the FP32 RMS reduction.
+        summed = (x + shared).to(tl.bfloat16).to(tl.float32)
+        combined = (summed + residual).to(tl.bfloat16)
+        tl.store(R_OUT + offset, combined, col < H)
+        value = combined.to(tl.float32)
+    variance = tl.sum(value * value, axis=0) / H
+    normalized = value * tl.rsqrt(variance + EPS)
+    scale = tl.load(W + col, col < H, other=0).to(tl.float32)
+    if ZERO_CENTERED:
+        scale = scale + 1.0
+    tl.store(Y + offset, normalized * scale, col < H)
+
+
+def three_input_rms_norm(
+    x, shared, residual, weight, variance_epsilon, zero_centered=False, out_dtype=None
+):
+    output = torch.empty_like(x, dtype=out_dtype or x.dtype)
+    residual_out = torch.empty_like(residual)
+    if x.shape[0]:
+        _three_input_rms_kernel[(x.shape[0],)](
+            x,
+            shared,
+            residual,
+            weight,
+            output,
+            residual_out,
+            variance_epsilon,
+            zero_centered,
+            x.shape[1],
+            triton.next_power_of_2(x.shape[1]),
+            residual.dtype == torch.float32,
             num_warps=4,
             enable_fp_fusion=False,
         )

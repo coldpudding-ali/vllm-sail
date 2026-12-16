@@ -1,0 +1,42 @@
+{
+  "schema_version": 2,
+  "model": "qwen3.8-flash-next-bf16-810e",
+  "chip": "810e",
+  "checkpoint": "Qwen/Qwen3.8-Flash-Next",
+  "checkpoint_tail": "Qwen/Qwen3.8-Flash-Next",
+  "benchmark": "gsm8k",
+  "evalscope_version": "1.14.1",
+  "dataset": {
+    "subset_list": [
+      "main"
+    ],
+    "few_shot_num": 4,
+    "few_shot_random": false,
+    "filters": {
+      "remove_until": "</think>"
+    },
+    "num_expected": 1319
+  },
+  "serving": {
+    "ppu_count": 8,
+    "config_digest": "e1d7b556117d4e15e75a370a3c25ace3602019bb06630680fe4bd6af48466fc1",
+    "preset": "prefill",
+    "variant": "bf16_810e"
+  },
+  "generation": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "max_tokens": 10240,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0
+  },
+  "score": 0.975,
+  "score_num": 1286,
+  "tolerance": {
+    "mode": "band",
+    "abs": 0.02
+  },
+  "measured_at": "2026-12-06T16:26:48+00:00"
+}

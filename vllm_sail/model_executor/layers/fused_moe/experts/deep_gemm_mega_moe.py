@@ -19,7 +19,6 @@ from vllm.model_executor.layers.fused_moe.router.base_router import (
 from vllm.model_executor.utils import is_weights_pre_processed, set_weight_attrs
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
-from vllm_sail.models.deepseek_v41.config import uses_int8_w8a8
 from vllm_sail.utils.deep_gemm_mega import (
     MEGA_MOE_FORMATS,
     MEGA_MOE_FP8_CHANNELWISE,
@@ -28,6 +27,7 @@ from vllm_sail.utils.deep_gemm_mega import (
     mega_moe_api,
     mega_moe_kernel_kwargs,
     mma_type_for_expert_dtype,
+    resolve_expert_dtype,
 )
 
 
@@ -54,21 +54,33 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
         max_num_tokens=None,
         prefix="",
         l2_input_scale=None,
+        post_expert_norm_eps=None,
+        mma_type=None,
     ):
-        if weight_format == MEGA_MOE_MXFP4 and uses_int8_w8a8(vllm_config):
+        if post_expert_norm_eps is not None:
+            raise NotImplementedError(
+                "SAIL MegaMoE does not support fused post-expert norm."
+            )
+        # GLM passes an explicit MMA for native MXFP4 checkpoints. Only
+        # infer the INT8 alias for callers using the upstream FP4 default.
+        if weight_format == MEGA_MOE_MXFP4 and mma_type is None:
+            expert_dtype = resolve_expert_dtype(vllm_config)
+            if expert_dtype == "int8":
+                weight_format = MEGA_MOE_INT8_CHANNELWISE
+            elif expert_dtype != "fp4":
+                raise ValueError("MXFP4 MegaMoE requires expert_dtype=fp4 or int8.")
+        if weight_format == MEGA_MOE_INT8_CHANNELWISE:
             if vllm_config.parallel_config.enable_eplb:
                 raise ValueError("SAIL INT8 MegaMoE does not yet support EPLB.")
-            weight_format = MEGA_MOE_INT8_CHANNELWISE
-        if weight_format == MEGA_MOE_INT8_CHANNELWISE:
             self.mma_type = mma_type_for_expert_dtype("int8")
         elif weight_format == MEGA_MOE_FP8_CHANNELWISE:
             self.mma_type = "fp8xfp8"
         elif weight_format == MEGA_MOE_MXFP4:
-            config = getattr(vllm_config, "model_config", None)
-            text_config = getattr(config, "hf_text_config", None)
-            if getattr(text_config, "expert_dtype", "fp4") != "fp4":
-                raise ValueError("MXFP4 MegaMoE requires expert_dtype=fp4.")
-            self.mma_type = mma_type_for_expert_dtype("fp4")
+            self.mma_type = (
+                mma_type_for_expert_dtype("fp4") if mma_type is None else mma_type
+            )
+            if self.mma_type not in ("fp4xfp4", "fp8xfp4", "bf16xfp4"):
+                raise ValueError("MXFP4 MegaMoE requires an FP4 weight MMA mode.")
         else:
             raise ValueError(
                 f"Unsupported SAIL MegaMoE weight format: {weight_format}."
@@ -77,12 +89,16 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
         self._kernel_kwargs = mega_moe_kernel_kwargs(
             self.mma_type, activation, fast_math
         )
-        max_local_experts = 127 if self.mma_type == "bf16xfp4" else 128
-        if num_local_experts > max_local_experts:
-            raise ValueError(
-                f"SAIL MegaMoE {self.mma_type} supports at most "
-                f"{max_local_experts} local experts per EP rank."
-            )
+        if self.mma_type == "fp4xfp4":
+            if num_experts > 2048:
+                raise ValueError("SAIL W4A4 MegaMoE supports at most 2048 experts.")
+        else:
+            max_local_experts = 127 if self.mma_type == "bf16xfp4" else 128
+            if num_local_experts > max_local_experts:
+                raise ValueError(
+                    f"SAIL MegaMoE {self.mma_type} supports at most "
+                    f"{max_local_experts} local experts per EP rank."
+                )
         self.l2_input_scale = l2_input_scale
         self.weight_format = weight_format
         self.activation = activation
@@ -237,17 +253,20 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
 
     def _register_weight(self, name, shape, spec):
         experts, n, k = shape
-        if self.weight_format == MEGA_MOE_INT8_CHANNELWISE:
-            for suffix, dims, dtype in (
-                ("weight", shape, torch.int8),
-                ("weight_scale", (experts, n), torch.float32),
-            ):
-                self.register_parameter(
-                    f"{name}_{suffix}",
-                    torch.nn.Parameter(
-                        torch.empty(dims, dtype=dtype), requires_grad=False
-                    ),
-                )
+        if self.mma_format.is_int8:
+            # INT8 uses separate raw weights and FP32 scales per output channel.
+            self.register_parameter(
+                f"{name}_weight",
+                torch.nn.Parameter(
+                    torch.zeros(experts, n, k, dtype=torch.int8), requires_grad=False
+                ),
+            )
+            self.register_parameter(
+                f"{name}_weight_scale",
+                torch.nn.Parameter(
+                    torch.zeros(experts, n, dtype=torch.float32), requires_grad=False
+                ),
+            )
             getattr(self, f"{name}_weight_scale").quant_method = "channel"
             return
         if self.weight_format == MEGA_MOE_FP8_CHANNELWISE:
@@ -291,18 +310,9 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
             )
         if shard_id not in ("w1", "w2", "w3"):
             raise ValueError(f"Unsupported expert shard id: {shard_id}")
-        if self.weight_format == MEGA_MOE_INT8_CHANNELWISE:
-            if is_scale and src.dtype == torch.float32:
-                # Checkpoint channel scales may include a trailing unit axis.
-                src = src.flatten()
-            rows = dst.shape[0] // (1 if shard_id == "w2" else 2)
-            expected = (rows, *dst.shape[1:])
-            if src.shape != expected or src.dtype != dst.dtype:
-                raise ValueError(
-                    f"Invalid INT8 {shard_id} tensor: {src.shape}, {src.dtype}; "
-                    f"expected {expected}, {dst.dtype}."
-                )
-        elif self.weight_format == MEGA_MOE_FP8_CHANNELWISE:
+        if self.mma_format.is_int8:
+            return self._load_int8_shard(dst, src, shard_id, is_scale)
+        if self.weight_format == MEGA_MOE_FP8_CHANNELWISE:
             rows = dst.shape[0] // (1 if shard_id == "w2" else 2)
             if src.shape != (rows, dst.shape[1]) or src.dtype != dst.dtype:
                 raise ValueError(
@@ -334,6 +344,28 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
             else:
                 rows = dst.shape[0] // 2
                 dst = dst[:rows] if shard_id == "w1" else dst[rows:]
+        dst.copy_(src)
+
+    def _load_int8_shard(self, dst, src, shard_id, is_scale):
+        """Load INT8 weights and FP32 channel scales in the raw layout; post-load processing interleaves them."""
+        rows = self.hidden_size if shard_id == "w2" else self.intermediate_size
+        if is_scale:
+            if src.dtype != torch.float32 or src.numel() != rows:
+                raise ValueError(
+                    f"Invalid {shard_id} INT8 channel scale {tuple(src.shape)} "
+                    f"{src.dtype}, expected {rows} FP32 values."
+                )
+            src = src.reshape(rows)
+        else:
+            width = self.intermediate_size if shard_id == "w2" else self.hidden_size
+            if src.dtype != torch.int8 or tuple(src.shape) != (rows, width):
+                raise ValueError(
+                    f"Invalid {shard_id} INT8 weight {tuple(src.shape)} "
+                    f"{src.dtype}, expected ({rows}, {width}) int8."
+                )
+        if shard_id != "w2":
+            split = dst.shape[0] // 2
+            dst = dst[:split] if shard_id == "w1" else dst[split:]
         dst.copy_(src)
 
     def get_symm_buffer(self):

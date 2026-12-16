@@ -95,3 +95,118 @@ def is_supported_config(cls, moe_config, weight_key, activation_key, activation_
     if supported and moe_config.has_bias and not cls._supports_bias():
         return False, "kernel does not support bias"
     return supported, reason
+
+
+from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEKernel
+from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
+
+_upstream_kernel_apply = FusedMoEKernel.apply
+
+
+def _max_tokens_across_dp() -> int:
+    from vllm.forward_context import get_forward_context, is_forward_context_available
+
+    if not is_forward_context_available():
+        return 0
+    dp_metadata = get_forward_context().dp_metadata
+    if dp_metadata is None:
+        return 0
+    if dp_metadata.local_sizes is not None:
+        return max(dp_metadata.local_sizes)
+    return int(dp_metadata.num_tokens_across_dp_cpu.max())
+
+
+@patch(
+    "vllm.model_executor.layers.fused_moe.modular_kernel",
+    "FusedMoEKernel.apply",
+    reason=(
+        "VLLM_SAIL_DEEPEP_LL_MAX_TOKENS caps the DeepEP low-latency capacity "
+        "below max_num_batched_tokens, so larger MoE batches must run as "
+        "rank-aligned dispatch/combine chunks."
+    ),
+    remove_when=(
+        "upstream chunks MoE batches above the prepare/finalize per-rank "
+        "token capacity."
+    ),
+)
+def apply(
+    self,
+    hidden_states,
+    w1,
+    w2,
+    topk_weights,
+    topk_ids,
+    activation,
+    global_num_experts,
+    expert_map,
+    apply_router_weight_on_input,
+    shared_experts=None,
+    shared_experts_input=None,
+):
+    from vllm.platforms import current_platform
+
+    capacity = None
+    if (
+        current_platform.is_ppu()
+        and not self.is_monolithic
+        and self.moe_config.moe_parallel_config.use_deepep_ll_kernels
+    ):
+        capacity = self.prepare_finalize.max_num_tokens_per_rank()
+    num_tokens = hidden_states.size(0)
+    max_tokens = (
+        max(num_tokens, _max_tokens_across_dp())
+        if capacity is not None and capacity < self.moe_config.max_num_tokens
+        else 0
+    )
+    if capacity is None or max_tokens <= capacity:
+        return _upstream_kernel_apply(
+            self,
+            hidden_states,
+            w1,
+            w2,
+            topk_weights,
+            topk_ids,
+            activation,
+            global_num_experts,
+            expert_map,
+            apply_router_weight_on_input,
+            shared_experts,
+            shared_experts_input,
+        )
+
+    from vllm.v1.worker.ubatching import dbo_enabled
+
+    from vllm_sail.model_executor.layers.fused_moe.deepep_ll_chunking import (
+        chunked_apply,
+        plan_chunks,
+    )
+
+    if dbo_enabled():
+        raise RuntimeError("DeepEP LL token chunking does not support DBO")
+
+    def apply_chunk(x, weights, ids, shared, shared_input):
+        return _upstream_kernel_apply(
+            self,
+            x,
+            w1,
+            w2,
+            weights,
+            ids,
+            activation,
+            global_num_experts,
+            expert_map,
+            apply_router_weight_on_input,
+            shared,
+            shared_input,
+        )
+
+    return chunked_apply(
+        apply_chunk,
+        hidden_states,
+        topk_weights,
+        topk_ids,
+        shared_experts,
+        shared_experts_input,
+        plan_chunks(num_tokens, max_tokens, capacity),
+        lambda out: isinstance(out, UnfinalizedMoEOutput),
+    )

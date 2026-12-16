@@ -26,6 +26,64 @@ def _run(argv: list[str], *, env: dict[str, str] | None = None) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_step5_uniform_bounded_forces_two_host_rejections(tmp_path):
+    compiler = _tool("c++")
+    header = ROOT / "csrc/plugin/step5/step5_uniform_bounded.h"
+    assert header.is_file()
+    source, binary = tmp_path / "bounded.cpp", tmp_path / "bounded"
+    source.write_text(
+        r"""#include "step5_uniform_bounded.h"
+#include <cassert>
+#include <vector>
+struct Forced {
+  mutable std::vector<uint64_t> calls;
+  uint32_t operator()(uint64_t sequence) const {
+    calls.push_back(sequence);
+    return calls.size() == 1 ? 0u : UINT32_MAX;
+  }
+};
+int main() {
+  uint32_t cases = 0;
+  for (uint32_t n = 345; n <= 352; ++n)
+    for (uint32_t token : {0u, (1u << 28) - 1})
+      for (uint32_t slot : {0u, 7u}) {
+        uint32_t threshold = (0u - n) % n;
+        for (uint32_t value : {0u, threshold - 1, threshold, UINT32_MAX}) {
+          Forced draw;
+          auto result = step5_uniform_router::bounded(value, n, token, slot, draw);
+          if (value < (1ull << 32) % n) {
+            assert(draw.calls.size() == 2);
+            assert(draw.calls[0] == ((1ull << 63) | (1ull << 32) | (8ull * token + slot)));
+            assert(draw.calls[1] == ((1ull << 63) | (2ull << 32) | (8ull * token + slot)));
+            assert(result == UINT32_MAX % n);
+          } else {
+            assert(draw.calls.empty());
+            assert(result == value % n);
+          }
+          ++cases;
+        }
+      }
+  assert(cases == 128);
+}
+"""
+    )
+    _run(
+        [
+            compiler,
+            "-std=c++20",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-I",
+            str(header.parent),
+            str(source),
+            "-o",
+            str(binary),
+        ]
+    )
+    _run([str(binary)])
+
+
 def _write_native_sdk_stubs(sdk: Path) -> None:
     """Headers ppu_compat.h takes directly on the HG toolchain."""
     sdk.mkdir(exist_ok=True)
@@ -350,11 +408,32 @@ def test_cmake_selects_architectures_before_enabling_hg(
     # Pass real environment values: CMake's set(ENV{...} "") unsets a variable
     # instead of representing an explicitly empty value inherited from a shell.
     env = os.environ.copy()
-    for name in ("PYTORCH_SAIL_ARCH", "VLLM_SAIL_HG_ARCH", "VLLM_PPU_HG_ARCH"):
+    for name in (
+        "PYTORCH_SAIL_ARCH",
+        "VLLM_SAIL_HG_ARCH",
+        "VLLM_PPU_HG_ARCH",
+        "HGCC",
+        "PPU_SDK",
+    ):
         env.pop(name, None)
+    # PPU MODIFICATION: the default branch now really probes for an hgcc, so
+    # pin PATH to plain system directories to keep "no V900-capable compiler
+    # is installed" deterministic on developer machines and SDK images.
+    env["PATH"] = "/usr/bin:/bin"
     env.update(environment)
     source = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
-    start = source.index("if(NOT CMAKE_HG_ARCHITECTURES)")
+    # PPU MODIFICATION: the default-architecture selection may live in the
+    # sail_default_hg_arch() function (its definition must be inside the slice
+    # for cmake -P to resolve the call) or inline; start the slice at whichever
+    # comes first so the test keeps covering "defaults are chosen before the
+    # HG language is enabled" under both layouts.
+    function_start = "function(sail_default_hg_arch"
+    block_start = "if(NOT CMAKE_HG_ARCHITECTURES)"
+    start = (
+        source.index(function_start)
+        if function_start in source
+        else source.index(block_start)
+    )
     end = source.index("project(vllm_sail_native", start)
     script = tmp_path / "architectures.cmake"
     script.write_text(
@@ -364,6 +443,57 @@ def test_cmake_selects_architectures_before_enabling_hg(
         + f'\nif(NOT "${{CMAKE_HG_ARCHITECTURES}}" STREQUAL "{expected}" '
         + f'OR NOT "${{PYTORCH_SAIL_ARCH}}" STREQUAL "{expected}")\n'
         + 'message(FATAL_ERROR "HG and Torch architectures must match the request")\n'
+        + "endif()\n",
+        encoding="utf-8",
+    )
+    _run([cmake, "-P", str(script)], env=env)
+
+
+@pytest.mark.parametrize("discovery", ["path", "environment", "cache-variable"])
+def test_cmake_default_arch_discovers_the_compiler_from_any_configured_source(
+    tmp_path, discovery
+):
+    # PPU MODIFICATION: review scenario on PR #590 (comment 4869297241). The
+    # direct CMake path must reach the help probe when the V900-capable
+    # compiler is supplied only on PATH, only through the HGCC environment
+    # variable, or only through CMAKE_HG_COMPILER. The pre-fix
+    # `set(_sail_hgcc "")` defined a normal variable that shadowed the
+    # find_program result, so the PATH-only case silently kept the pre-V900
+    # architecture list.
+    cmake = _tool("cmake")
+    mock_dir = tmp_path / "bin"
+    mock_dir.mkdir()
+    compiler = mock_dir / "hgcc"
+    compiler.write_text(
+        '#!/bin/sh\nprintf "targets: ppu_10 ppu_15 ppu_17\\n"\nexit 0\n'
+    )
+    compiler.chmod(0o755)
+    env = os.environ.copy()
+    for name in (
+        "PYTORCH_SAIL_ARCH",
+        "VLLM_SAIL_HG_ARCH",
+        "VLLM_PPU_HG_ARCH",
+        "HGCC",
+        "PPU_SDK",
+    ):
+        env.pop(name, None)
+    settings = ""
+    if discovery == "path":
+        env["PATH"] = str(mock_dir) + os.pathsep + env.get("PATH", "")
+    elif discovery == "environment":
+        env["HGCC"] = str(compiler)
+    else:
+        settings = f'set(CMAKE_HG_COMPILER "{compiler}")\n'
+    source = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+    start = source.index("function(sail_default_hg_arch")
+    end = source.index("project(vllm_sail_native", start)
+    script = tmp_path / "arch-discovery.cmake"
+    script.write_text(
+        settings
+        + source[start:end]
+        + '\nif(NOT "${CMAKE_HG_ARCHITECTURES}" STREQUAL "ppu_15;ppu_10;ppu_17"\n'
+        + '    OR NOT "${PYTORCH_SAIL_ARCH}" STREQUAL "ppu_15;ppu_10;ppu_17")\n'
+        + '  message(FATAL_ERROR "compiler discovery must reach the help probe")\n'
         + "endif()\n",
         encoding="utf-8",
     )
@@ -991,3 +1121,40 @@ int main() {
     executable = tmp_path / "bf16_load"
     _run([compiler, "-std=c++20", str(unit), "-o", str(executable)])
     _run([str(executable)])
+
+
+def test_selector_sm80_policy_preserves_other_devices_and_fallbacks(tmp_path):
+    """Production selects verified SM80 ranges, preserving explicit threads/raw thresholds."""
+    unit = tmp_path / "selector_policy.cpp"
+    unit.write_text(
+        r"""
+#include "step5_dsa_selector_v2_policy.h"
+using namespace step5_selector;
+static_assert(sm80_eligible(8, 0, 8192, 512, false));
+static_assert(!sm80_eligible(8, 9, 8192, 512, false));
+static_assert(!sm80_eligible(9, 0, 8192, 512, false));
+static_assert(!sm80_eligible(8, 0, 8192, 512, true));
+static_assert(!sm80_eligible(8, 0, 32768, 512, false));
+static_assert(!sm80_eligible(8, 0, 512, 8, false));
+static_assert(!sm80_eligible(8, 0, 8192, 511, false));
+static_assert(!sm80_eligible(8, 0, 8192, 1025, false));
+static_assert(!sm80_use256(191, 8192, 0, true));
+static_assert(sm80_use256(192, 8192, 0, true));
+static_assert(!sm80_use256(999, 8192, 0, false));
+static_assert(sm80_use256(1000, 8192, 0, false));
+static_assert(!sm80_use256(384, 16384, 0, true));
+static_assert(!sm80_use256(4096, 8192, 1024, true));
+static_assert(sm80_use256(1, 8192, 256, true));
+""",
+        encoding="utf-8",
+    )
+    _run(
+        [
+            _tool("c++"),
+            "-std=c++20",
+            "-fsyntax-only",
+            "-I",
+            str(ROOT / "csrc/plugin/step5"),
+            str(unit),
+        ]
+    )

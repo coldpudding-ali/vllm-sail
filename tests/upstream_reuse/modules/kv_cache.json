@@ -1,0 +1,126 @@
+{
+  "important": false,
+  "cpu": [
+    "tests/config/test_kv_cache_dtype.py",
+    "tests/distributed/test_kv_cache_events.py",
+    "tests/v1/core/test_contiguous_kv_packing.py",
+    "tests/v1/core/test_deferred_block_free.py",
+    "tests/v1/core/test_kv_cache_config_builder.py",
+    "tests/v1/core/test_kv_cache_metrics.py",
+    "tests/v1/core/test_kv_cache_planning.py",
+    "tests/v1/core/test_kv_cache_utils.py",
+    "tests/v1/core/test_kv_sharing.py",
+    "tests/v1/core/test_single_type_kv_cache_manager.py",
+    "tests/v1/core/test_swa_inflight_window_free.py",
+    "tests/v1/worker/test_kv_cache_allocation_scope.py"
+  ],
+  "ppu": [
+    {
+      "nodes": 1,
+      "cards_per_node": 1,
+      "files": [
+        "tests/kernels/test_cache_kernels.py",
+        "tests/v1/worker/test_gpu_block_table.py"
+      ]
+    },
+    {
+      "nodes": 1,
+      "cards_per_node": 2,
+      "files": [
+        "tests/kernels/attention/test_cache.py"
+      ]
+    }
+  ],
+  "metadata": {
+    "tests/config/test_kv_cache_dtype.py": {
+      "seconds": 16,
+      "min_passed": 6
+    },
+    "tests/distributed/test_kv_cache_events.py": {
+      "seconds": 19,
+      "min_passed": 17
+    },
+    "tests/kernels/attention/test_cache.py": {
+      "seconds": 157,
+      "min_passed": 1365,
+      "allowed_skips": {
+        "ROCm backend": 1,
+        "NVFP4 requires compute capability >= 10.0 (Blackwell).": 361,
+        "Triton implementation only supports NHD layout.": 436,
+        "Only CUDA implementation supports attn_head scaling.": 216,
+        "fp8_ds_mla requires kv_lora_rank == 512": 2,
+        "ds_mla only supports 16-bit input": 4,
+        "The NVFP4 DS-MLA kv-cache dtype requires SM 10.x": 4,
+        "nvfp4_ds_mla requires SM100": 1,
+        "CPU only": 4,
+        "tests/kernels/attention/test_cache.py:813: Skipped": 144
+      }
+    },
+    "tests/kernels/test_cache_kernels.py": {
+      "seconds": 18,
+      "min_passed": 1
+    },
+    "tests/v1/core/test_contiguous_kv_packing.py": {
+      "seconds": 24,
+      "min_passed": 34
+    },
+    "tests/v1/core/test_deferred_block_free.py": {
+      "seconds": 24,
+      "min_passed": 18,
+      "config_fixtures": [
+        "facebook/opt-125m"
+      ]
+    },
+    "tests/v1/core/test_kv_cache_config_builder.py": {
+      "seconds": 23,
+      "min_passed": 15,
+      "config_fixtures": [
+        "Qwen/Qwen3-0.6B"
+      ]
+    },
+    "tests/v1/core/test_kv_cache_metrics.py": {
+      "seconds": 19,
+      "min_passed": 16
+    },
+    "tests/v1/core/test_kv_cache_planning.py": {
+      "seconds": 68,
+      "min_passed": 80,
+      "config_fixtures": [
+        "Qwen/Qwen1.5-7B",
+        "Qwen/Qwen3-0.6B"
+      ]
+    },
+    "tests/v1/core/test_kv_cache_utils.py": {
+      "seconds": 100,
+      "min_passed": 129,
+      "config_fixtures": [
+        "Qwen/Qwen1.5-7B",
+        "Qwen/Qwen3-0.6B",
+        "facebook/opt-125m"
+      ]
+    },
+    "tests/v1/core/test_kv_sharing.py": {
+      "seconds": 17,
+      "min_passed": 2
+    },
+    "tests/v1/core/test_single_type_kv_cache_manager.py": {
+      "seconds": 35,
+      "min_passed": 70
+    },
+    "tests/v1/core/test_swa_inflight_window_free.py": {
+      "seconds": 20,
+      "min_passed": 7,
+      "config_fixtures": [
+        "facebook/opt-125m"
+      ]
+    },
+    "tests/v1/worker/test_gpu_block_table.py": {
+      "seconds": 26,
+      "min_passed": 20
+    },
+    "tests/v1/worker/test_kv_cache_allocation_scope.py": {
+      "seconds": 17,
+      "min_passed": 3
+    }
+  }
+}

@@ -40,7 +40,8 @@ concurrency:
 
 jobs:
   prepare:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
+    timeout-minutes: 15
     outputs:
       image: ${{ steps.plan.outputs.image }}
       sdk_url: ${{ steps.plan.outputs.sdk_url }}
@@ -61,27 +62,24 @@ jobs:
           path: ci-template
           token: ${{ secrets.TEMPLATE_TOKEN || github.token }}
           persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - run: python -m pip install packaging
+      - run: python3 -m pip install --no-cache-dir --break-system-packages packaging
       - name: Resolve the unchanged PTG matrix
         id: matrix
         env:
           SOURCE_DIR: .
           INPUTS_JSON: >-
             {"package_name":"vllm_sail","tag_version":${{ toJSON(inputs.tag_version || '') }},"python_versions":${{ toJSON(inputs.python_versions || '["312"]') }},"os_versions":${{ toJSON(inputs.os_versions || '["ubuntu2404"]') }},"runtime_versions":${{ toJSON(inputs.runtime_versions || '["3"]') }},"torch_versions":${{ toJSON(inputs.torch_versions || '["2.13.0"]') }},"sdk_versions":${{ toJSON(inputs.sdk_versions || '["2.2.0"]') }}}
-        run: python ci-template/ci-workflows/release-pypi/scripts/prepare_matrix.py
+        run: python3 ci-template/ci-workflows/release-pypi/scripts/prepare_matrix.py
       - name: Validate the release source and single build configuration
         id: plan
         env:
           MATRIX_JSON: ${{ steps.matrix.outputs.matrix }}
           TAG_VERSION: ${{ inputs.tag_version }}
-        run: python scripts/ci/release_wheels.py plan
+        run: python3 scripts/ci/release_wheels.py plan
 
   build-wheels:
     needs: prepare
-    runs-on: ubuntu-24.04
+    runs-on: sail-cluster
     timeout-minutes: 360
     container:
       image: ${{ needs.prepare.outputs.image }}
@@ -175,7 +173,8 @@ jobs:
   publish-github-release:
     needs: [prepare, build-wheels]
     if: needs.prepare.outputs.tag != ''
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
+    timeout-minutes: 15
     permissions:
       contents: write
     outputs:
@@ -189,10 +188,7 @@ jobs:
         with:
           name: release-wheels-${{ github.run_id }}
           path: release-assets
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - run: python -m pip install packaging
+      - run: python3 -m pip install --no-cache-dir --break-system-packages packaging
       - name: Publish both wheels to the exact tag
         id: publish
         env:
@@ -200,7 +196,7 @@ jobs:
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           RELEASE_CONFIGURATION: ${{ needs.prepare.outputs.configuration }}
           EXPECTED_MANIFEST_SHA256: ${{ needs.build-wheels.outputs.manifest_sha256 }}
-        run: python scripts/ci/release_wheels.py publish --directory release-assets
+        run: python3 scripts/ci/release_wheels.py publish --directory release-assets
 
   publish-ptg:
     needs: publish-github-release

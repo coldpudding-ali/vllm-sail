@@ -192,6 +192,9 @@ def test_built_wheel_and_sdist_are_self_contained(tmp_path: Path) -> None:
         )
         assert metadata["Name"] == "vllm-sail"
         assert metadata["Version"] == "0.0.0"
+        requires_dist = metadata.get_all("Requires-Dist", [])
+        assert "deep_select==1.0.1+v1.0.1.ppu2.2.1" in requires_dist
+        assert "deep_gemm==1.1.0+v1.1.0.ppu2.2.1" in requires_dist
         _assert_wheel_licenses(archive, root)
         config_paths = {
             path.relative_to(root).as_posix()

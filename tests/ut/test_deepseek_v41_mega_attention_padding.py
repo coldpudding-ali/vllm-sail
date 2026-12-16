@@ -88,6 +88,7 @@ def test_mega_attention_initializes_only_padding_after_upstream(
     modules(
         "vllm.model_executor.layers.quantization.utils.quant_utils",
         kFp8DynamicTokenSym="kFp8DynamicTokenSym",
+        kInt8DynamicTokenSym="kInt8DynamicTokenSym",
     )
     modules(
         "vllm.models.deepseek_v41.common.ops",
@@ -123,7 +124,9 @@ def test_mega_attention_initializes_only_padding_after_upstream(
     )
 
     module = load_patch("vllm_sail/models/deepseek_v41/flash_mla_mega_attn.py")
-    attn = module.PPUDeepseekV4MegaAttnAttention()
+    # Exercise forward independently of constructor admission and cache allocation.
+    cls = module.PPUDeepseekV4MegaAttnAttention
+    attn = cls.__new__(cls)
     attn.swa_cache_layer = SimpleNamespace(prefix="layer.swa")
     output = QuantizedOutput([float("nan")] * capacity, [float("nan")] * capacity)
     q, kv, positions = object(), object(), object()

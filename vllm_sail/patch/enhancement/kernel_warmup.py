@@ -195,6 +195,18 @@ def _ppu_deep_gemm_warmup_enabled() -> bool:
     import vllm_sail.envs as ppu_envs
     from vllm_sail.utils.deep_gemm import is_deep_gemm_supported
 
+    # PPU MODIFICATION: probe the V900 BF16 dense gate fail-closed. A real
+    # vllm_sail.utils.deep_gemm always exports the symbol, so the decision is
+    # unchanged there; minimal synthetic loaders that only provide the legacy
+    # warmup contract fall back to the pre-1.7 environment selector spelling
+    # they were written against.
+    try:
+        from vllm_sail.utils.deep_gemm import (
+            bf16_dense_deepgemm_enabled as _bf16_dense_gate,
+        )
+    except ImportError:
+        _bf16_dense_gate = None
+
     if envs.VLLM_DEEP_GEMM_WARMUP == "skip" or not is_deep_gemm_supported():
         return False
     moe_backend = ppu_envs.VLLM_SAIL_MOE_BACKEND
@@ -202,7 +214,11 @@ def _ppu_deep_gemm_warmup_enabled() -> bool:
     return (
         (not moe_backend or moe_backend == "deepgemm")
         or (not dense_backend or dense_backend == "deepgemm")
-        or (ppu_envs.VLLM_SAIL_DENSE_BF16_DEEPGEMM)
+        or (
+            _bf16_dense_gate()
+            if _bf16_dense_gate is not None
+            else ppu_envs.VLLM_SAIL_DENSE_BF16_DEEPGEMM
+        )
     )
 
 

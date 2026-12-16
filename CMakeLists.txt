@@ -23,6 +23,37 @@ cmake_minimum_required(VERSION 3.26)
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/ResolveCmakeHgcc.cmake")
 vllm_sail_resolve_cmake_hgcc()
 
+# Default HG architecture list for the installed toolchain: ppu_17 joins only
+# when the installed hgcc advertises the target (older SDK toolchains keep the
+# pre-V900 list so unconfigured builds do not fail on an unknown target).
+function(sail_default_hg_arch out_var)
+  # PPU MODIFICATION: discover the compiler without pre-defining the result
+  # variable (a normal variable set to "" shadows the find_program cache
+  # entry and makes the search a no-op), and honour $ENV{HGCC} so a compiler
+  # provided only through the environment or PATH is still probed.
+  if(CMAKE_HG_COMPILER)
+    set(_sail_hgcc "${CMAKE_HG_COMPILER}")
+  elseif(NOT "$ENV{HGCC}" STREQUAL "")
+    set(_sail_hgcc "$ENV{HGCC}")
+  else()
+    find_program(_sail_hgcc NAMES hgcc HINTS "$ENV{PPU_SDK}/bin" NO_CACHE)
+  endif()
+  set(_sail_hgcc_help "")
+  set(_sail_hgcc_rc 1)
+  if(_sail_hgcc)
+    execute_process(COMMAND "${_sail_hgcc}" --help
+      OUTPUT_VARIABLE _sail_hgcc_help
+      ERROR_VARIABLE _sail_hgcc_help
+      RESULT_VARIABLE _sail_hgcc_rc
+      TIMEOUT 60)
+  endif()
+  if(_sail_hgcc_rc EQUAL 0 AND _sail_hgcc_help MATCHES "ppu_17")
+    set(${out_var} "ppu_15;ppu_10;ppu_17" PARENT_SCOPE)
+  else()
+    set(${out_var} "ppu_15;ppu_10" PARENT_SCOPE)
+  endif()
+endfunction()
+
 # ---------------------------------------------------------------------------
 # HG language configuration. MUST precede project().
 # ---------------------------------------------------------------------------
@@ -36,7 +67,7 @@ if(NOT CMAKE_HG_ARCHITECTURES)
   elseif(DEFINED ENV{VLLM_SAIL_HG_ARCH})
     set(CMAKE_HG_ARCHITECTURES "$ENV{VLLM_SAIL_HG_ARCH}")
   else()
-    set(CMAKE_HG_ARCHITECTURES "ppu_15;ppu_10")
+    sail_default_hg_arch(CMAKE_HG_ARCHITECTURES)
   endif()
 endif()
 # setup.py resolves the environment once and passes both variables. Keep direct
@@ -45,7 +76,7 @@ string(REGEX REPLACE "[ \t\r\n]+" ";" CMAKE_HG_ARCHITECTURES "${CMAKE_HG_ARCHITE
 list(FILTER CMAKE_HG_ARCHITECTURES EXCLUDE REGEX "^$")
 list(REMOVE_DUPLICATES CMAKE_HG_ARCHITECTURES)
 if(NOT CMAKE_HG_ARCHITECTURES)
-  set(CMAKE_HG_ARCHITECTURES "ppu_15;ppu_10")
+  sail_default_hg_arch(CMAKE_HG_ARCHITECTURES)
 endif()
 set(PYTORCH_SAIL_ARCH "${CMAKE_HG_ARCHITECTURES}")
 message(STATUS "vllm-sail: HG and SAIL Torch architectures: ${CMAKE_HG_ARCHITECTURES}")
@@ -149,9 +180,37 @@ ppu_add_extension(_upstream_C SOURCES ${PPU_UPSTREAM_EXT_SRC})
 # Upstream guards both the declaration and schema/CUDA implementation binding.
 # The independently built HGGC corpus must enable them as well as compile the TU.
 target_compile_definitions(_upstream_C PRIVATE VLLM_ENABLE_FUSED_GDN_DECODE=1)
+# Tune the 16-head BF16 prefill pipeline independently of the decode and selector TUs.
+set_property(SOURCE csrc/plugin/step5/step5_native_prefill_h16.hg APPEND PROPERTY COMPILE_OPTIONS
+  -O3
+  -mllvm -ppu-max-vreg-count=256
+  -mllvm -ppu-sink-matrix-addr=true
+  -mllvm -ppu-max-alloca-byte-size=320
+  -mllvm -ppu-sink-async-addr=true
+  -mllvm -ppu-sink-load-addr=true
+  -mllvm -ppu-sink-store-addr=true
+  -mllvm -ppu-alloca-half-ldst-simplify=true
+  -mllvm -ppu-force-warpage=true
+  -mllvm -ppu-force-vregrr=true)
+
 ppu_add_extension(_upstream_moe_C SOURCES ${PPU_UPSTREAM_MOE_EXT_SRC})
 
 # Plugin-owned HGGC kernels and stable-ABI bindings, under private _ppu_* namespaces.
+set_property(SOURCE csrc/plugin/step5/step5_dsa_fp8_prefill.hg PROPERTY COMPILE_OPTIONS
+  -O3 --use_fast_math
+  -mllvm -ppu-max-vreg-count=256
+  -mllvm -ppu-sink-matrix-addr=true
+  -mllvm -ppu-sink-async-addr=true
+  -mllvm -ppu-sink-load-addr=true
+  -mllvm -ppu-sink-store-addr=true
+  -mllvm -ppu-max-alloca-byte-size=320
+  -mllvm -ppu-alloca-half-ldst-simplify=true
+  -mllvm -ppu-force-warpage=true
+  -mllvm -ppu-force-vregrr=true)
+# The Zhenwu 810E SM80 DSA attention pipeline is tuned with aggregate sinking; its
+# ppu.tc01 instructions are excluded from the ppu_15 pass inside the source.
+set_property(SOURCE csrc/plugin/step5/step5_dsa_attention_sm80.hg PROPERTY COMPILE_OPTIONS
+  -mllvm -ppu-sink-aggre=true)
 ppu_add_extension(_C
   INCLUDE_ROOT csrc/plugin
   SOURCES ${PPU_PLUGIN_EXT_SRC})

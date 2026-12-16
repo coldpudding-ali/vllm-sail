@@ -33,7 +33,7 @@ inline void common(const at::Tensor& q, const at::Tensor& cache, const at::Tenso
   tensor(cache, q, at::kBFloat16, 4); tensor(regions, q, at::kLong, 2);
   tensor(table, q, at::kInt, 2); tensor(pos, q, at::kLong, 1);
   const auto* prop = at::cuda::getDeviceProperties(q.get_device());
-  TORCH_CHECK(prop->major == 8 && prop->minor == 9 && std::strstr(prop->name, "890P"), "native DSA: only PPU 1.5/890P is supported");
+  TORCH_CHECK(prop->major == 8 && prop->minor == 9, "native DSA: only PPU 1.5 (sm89) is supported");
   TORCH_CHECK(q.size(2) == 192 && (q.size(1) == 8 || q.size(1) == 16) && out.sizes() == q.sizes(), "native DSA: unsupported head/output geometry");
   TORCH_CHECK(cache.size(0) > 0 && cache.size(1) > 0 && cache.size(3) == 384 &&
     (cache.size(2) == 16 || cache.size(2) == 32 || cache.size(2) == 64 || cache.size(2) == 128), "native DSA: unsupported cache geometry");

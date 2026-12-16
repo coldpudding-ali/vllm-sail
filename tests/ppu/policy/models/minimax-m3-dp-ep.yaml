@@ -1,6 +1,6 @@
 schema_version: ppu-test-policy/v1
 model_id: MiniMaxAI/MiniMax-M3
-recipe: tests/ppu/recipes/MiniMaxAI/MiniMax-M3.yaml
+recipe: recipes/models/MiniMaxAI/MiniMax-M3.yaml
 hardware: zhenwu_m890
 tiers:
   fast_sanity:

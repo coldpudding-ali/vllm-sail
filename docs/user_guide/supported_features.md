@@ -98,6 +98,16 @@ checkpoint revision, quantization, context length, parallelism and SDK when
 reporting a successful model run. Newly compiled model-specific operations need
 numerical and model-level validation on each target device.
 
+### Step5 static expert replicas (experimental)
+
+`VLLM_SAIL_STEP5_STATIC_REDUNDANT_EXPERTS=32` maps the 352-expert MXFP4
+checkpoint to 384 physical slots, duplicating experts 0–31; default `0` keeps
+original placement. Requires `--moe-backend deep_gemm_mega_moe`,
+`--all2all-backend deepep_low_latency` and
+`VLLM_SAIL_MEGA_MOE_MMA_TYPE=fp4xfp4`. Keep EPLB off and core
+`num_redundant_experts=0`; DBO, context parallelism, sleep mode and
+routed-expert output are unsupported.
+
 ## Selecting a backend
 
 See [Configuration](configuration.md) for runtime choices and defaults. Build

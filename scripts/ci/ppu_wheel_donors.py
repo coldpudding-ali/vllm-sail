@@ -248,11 +248,28 @@ def select_donors(controller, candidate):
             print("Native wheel donor candidates: none")
 
 
-def main():
-    with open(os.environ["GITHUB_EVENT_PATH"]) as stream:
-        event = json.load(stream)
-    github = GitHub(os.environ["GITHUB_TOKEN"], os.environ["GITHUB_API_URL"])
-    select_donors(Controller(github, event), os.environ["CANDIDATE_SHA"])
+def load_event(env):
+    path = env.get("GITHUB_EVENT_PATH")
+    if path:
+        try:
+            with open(path) as stream:
+                event = json.load(stream)
+        except FileNotFoundError:
+            event = None
+        else:
+            if not isinstance(event, dict):
+                raise ValueError("Invalid event payload")
+            return event
+    branch = env.get("DEFAULT_BRANCH", "").strip()
+    return {"repository": {"default_branch": branch}} if branch else {}
+
+
+def main(env=None, github=None):
+    env = os.environ if env is None else env
+    github = github or GitHub(
+        env["GITHUB_TOKEN"], env.get("GITHUB_API_URL", "https://api.github.com")
+    )
+    select_donors(Controller(github, load_event(env), env), env["CANDIDATE_SHA"])
 
 
 if __name__ == "__main__":

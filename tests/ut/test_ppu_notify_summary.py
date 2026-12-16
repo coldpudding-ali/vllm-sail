@@ -152,17 +152,22 @@ class NotifySummaryTest(unittest.TestCase):
             Path(__file__).resolve().parents[2]
             / ".github/workflows/ppu-accuracy-nightly.yaml"
         )
-        jobs = yaml.safe_load(workflow.read_text())["jobs"]
+        workflow_doc = yaml.safe_load(workflow.read_text())
+        notify_input = workflow_doc[True]["workflow_dispatch"]["inputs"]["notify"]
+        self.assertEqual("boolean", notify_input["type"])
+        self.assertIs(False, notify_input["default"])
+        jobs = workflow_doc["jobs"]
         self.assertEqual(
             "${{ steps.select.outputs.full_run }}",
             jobs["select"]["outputs"]["full_run"],
         )
+        self.assertIn("-f notify=true", jobs["dispatch-release"]["steps"][0]["run"])
         job = jobs["notify-summary"]
         condition = " ".join(job["if"].split())
         self.assertTrue(condition.startswith("always() && !cancelled() &&"))
         self.assertIn(
-            "(github.event_name == 'workflow_dispatch' && needs.select.result == 'success' && "
-            "needs.select.outputs.full_run == 'true')",
+            "(github.event_name == 'workflow_dispatch' && inputs.notify == true && "
+            "needs.select.result == 'success' && needs.select.outputs.full_run == 'true')",
             condition,
         )
         self.assertIn(
@@ -1049,10 +1054,9 @@ def test_nightly_joins_reusable_jobs_and_public_recipe_summaries(tmp_path, monke
         "GITHUB_RUN_ID": "123",
         "NOTIFY_SELECT_RESULT": "success",
         "NOTIFY_BUILD_RESULT": "success",
-        "NOTIFY_LEGACY_RESULT": "skipped",
         "NOTIFY_RECIPE_RESULT": "failure",
-        "NOTIFY_LEGACY_MATRIX": "",
-        "NOTIFY_RECIPE_MATRIX": '{"include":[{"key":"atlas"},{"key":"borealis"}]}',
+        "NOTIFY_RECIPE_MATRIX": '{"include":[{"key":"atlas"}]}',
+        "NOTIFY_RECIPE_810E_MATRIX": '{"include":[{"key":"borealis"}]}',
     }.items():
         monkeypatch.setenv(key, value)
 
@@ -1076,7 +1080,9 @@ def test_nightly_joins_reusable_jobs_and_public_recipe_summaries(tmp_path, monke
     prefix = "Recipe model sanity & micro-E2E / Model sanity & micro-E2E "
     jobs = {
         prefix + "atlas": notify.JobExecution("success", 1, 101, 1800),
-        prefix + "borealis": notify.JobExecution("failure", 2, 202, 30),
+        "Recipe model sanity & micro-E2E (810E) / Model sanity & micro-E2E borealis": (
+            notify.JobExecution("failure", 2, 202, 30)
+        ),
     }
     with patch.object(nightly, "run_jobs", return_value=(jobs, 60)):
         report = nightly.collect(tmp_path)
@@ -1115,39 +1121,6 @@ def test_nightly_joins_reusable_jobs_and_public_recipe_summaries(tmp_path, monke
     ]
 
 
-def test_nightly_legacy_matrix_uses_only_public_artifact(tmp_path, monkeypatch):
-    import ppu_notify_nightly as nightly
-
-    for key, value in {
-        "GITHUB_REPOSITORY": "example/framework",
-        "GITHUB_RUN_ID": "123",
-        "NOTIFY_SELECT_RESULT": "success",
-        "NOTIFY_BUILD_RESULT": "success",
-        "NOTIFY_LEGACY_RESULT": "failure",
-        "NOTIFY_RECIPE_RESULT": "skipped",
-        "NOTIFY_LEGACY_MATRIX": '{"include":[{"model":"atlas"}]}',
-        "NOTIFY_RECIPE_MATRIX": "",
-    }.items():
-        monkeypatch.setenv(key, value)
-    artifact = tmp_path / "ppu-nightly-legacy-atlas-123-2"
-    artifact.mkdir()
-    (artifact / "summary.json").write_text(
-        json.dumps(
-            {
-                "status": "fail",
-                "failure_reason": "server_startup_failed",
-                "gsm8k": {"gate": "not_available"},
-            }
-        )
-    )
-    jobs = {
-        "Accuracy atlas / Accuracy atlas": notify.JobExecution("failure", 2, 456, 30)
-    }
-    with patch.object(nightly, "run_jobs", return_value=(jobs, 45)):
-        report = nightly.collect(tmp_path)
-    assert report["results"][0]["phase"] == "startup"
-
-
 if __name__ == "__main__":
     unittest.main()
 
@@ -1171,3 +1144,28 @@ def test_nightly_version_prefix_is_allowlisted(monkeypatch):
             assert markdown["text"].startswith(f"### {prefix}")
         else:
             assert "masked.example" not in str(markdown)
+
+
+def test_reuse_summary_requires_matching_job_and_module_results(tmp_path):
+    import ppu_notify_nightly as nightly
+
+    job = notify.JobExecution("success", 2, 31, 100)
+    path = tmp_path / "reuse-summary-1-2" / "reuse-summary.json"
+    path.parent.mkdir()
+
+    def collect(outcome="success"):
+        return nightly.reuse_results(tmp_path, "1", job, outcome)
+
+    assert collect()[0]["status"] == "fail"
+    module = {"files": 1, "passed": 3, "failed_files": [], "seconds": 3.7}
+
+    def save():
+        path.write_text(json.dumps({"modules": {"spec_decode": module}, "errors": []}))
+
+    save()
+    assert collect()[0]["model"] == "reuse-spec_decode"
+    assert collect()[0]["status"] == "pass"
+    assert collect("failure")[-1]["status"] == "fail"
+    module["failed_files"] = ["tests/test_failure.py"]
+    save()
+    assert collect()[0]["status"] == "fail"

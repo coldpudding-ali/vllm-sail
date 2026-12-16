@@ -25,90 +25,13 @@ accuracy_<model_key>_<chip>.pending-review.json    unreviewed first-run output
 `chip` is derived from the detected device capability (`(8,0) → 810e`,
 `(8,9) → 890p`).
 
-## Cases vs. goldens
+## Recipe policies and goldens
 
-One checkpoint may be exercised by several **cases** in
-`scripts/ci/ppu_e2e_models.json`, each with its own `vllm serve` argv
-(`server_cmd`) and therefore its own run configuration. Two identifiers keep
-the two concepts apart:
-
-| Field | Meaning | Used for |
-|-------|---------|----------|
-| `key` | catalog case label | job name, artifact name, serve log |
-| `model_key` | evaluator model-config key | **golden identity** |
-
-Goldens are keyed on `model_key`, **not** on the case: cases over the same
-weights share one baseline, so a second case cannot quietly establish a
-second, laxer reference for the same checkpoint. Adding a case therefore needs
-no new golden file — only a `model_key` and an optional `server_cmd`.
-
-A golden created for a checkpoint whose common failure mode is a *high*
-score is still bounded on the upper side: the band is symmetric, so drift in
-either direction fails.
-
-### Adding an accuracy case
-
-```jsonc
-{
-  "key": "deepseek-v4-mxfp4-dp-ep",      // unique; becomes the job label
-  "category": "accuracy",
-  "model_key": "deepseek_v4_mxfp4",       // must exist in MODEL_CONFIGS
-  "model_id": "T-HEAD/...",               // resolved against the offline cache
-  "served_name": "deepseek-v4-mxfp4",
-  "board": "ZW-M890P",
-  "ppu_count": 8,                         // cards the container gets
-  "extra_serve_flags": "--trust-remote-code",
-  // null / omitted: use the evaluator's built-in argv.  A non-empty array
-  // replaces that argv wholesale, so include every flag this case needs.
-  "server_cmd": [
-    "vllm", "serve", "{model}",
-    "--served-model-name", "{served_name}",
-    "--host", "127.0.0.1", "--port", "{port}",
-    "--trust-remote-code",
-    "--enable-auto-tool-choice",
-    "--data-parallel-size", "8", "--enable-expert-parallel",
-    "--all2all-backend", "deepep_low_latency",
-    "--max-model-len", "16384"
-  ],
-  // Optional: extra environment for the server process only, merged over the
-  // inherited environment (HF_HOME etc. survive). Omit for the default env.
-  "server_env": {"VLLM_ENGINE_READY_TIMEOUT_S": "6000"}
-}
-```
-
-`{model}` expands to the resolved checkpoint, `{port}` to `VLLM_PORT`, and
-`{served_name}` to the per-run nonce (`<served_name>-run-<hex>`), so the
-readiness probe and evalscope keep addressing the process this case started.
-Unknown braces are left untouched. Whenever `server_cmd` is set it must keep
-`--served-model-name {served_name}` and `--host`/`--port`, otherwise the
-readiness probe can never match the process and the job burns the full
-engine-ready budget. Mirror these keys in `MODEL_CONFIGS` of
-`scripts/eval/ppu_gsm8k_eval.py` if the case needs a new `model_key`.
-
-The parallel layout belongs to the case recipe, not to this example: a case
-pins whatever `--tensor-parallel-size` / `--data-parallel-size` its own recipe
-calls for, and `ppu_count` above only says how many cards the container gets.
-Never add `--enforce-eager`: CI measures the production path, which runs with
-CUDA graphs captured, and eager mode would both hide a graph-capture
-regression and change the numbers the golden was recorded from.
-`--max-model-len 16384` is likewise part of every recipe — without it the
-server falls back to the checkpoint's 1M-token window and spends ~997s
-capturing graphs that no GSM8K sample can use.
-
-`server_env` exists because some launch recipes need variables that no CLI flag
-expresses — `VLLM_ENGINE_READY_TIMEOUT_S` for a `--data-parallel-size 8
---enable-expert-parallel` cold start, `DG_USE_MOE_DYNAMIC_TILE` for the Kimi
-MXFP4 path. It is scoped to the `vllm serve` child, so two cases over the same
-weights can run with different variables in the same job.
-
-## Checkpoint resolution
-
-The accuracy lane never resolves a path: it records and serves the model id,
-and vLLM finds the snapshot through the offline cache. The path-mirroring rule
-below applies to the offline lane, whose cases may record a checkpoint path
-under either `/nas_aisw/datasets` or `/ppusw/datasets`. Both mount the same
-NFS export. `resolve_checkpoint` tries the recorded path first and then each
-mirrored root (`_offline_runner.CHECKPOINT_ROOT_MIRRORS`).
+A `model_sanity` policy selects a serving configuration. The resolved Recipe's
+`golden_model_key` identifies the **checkpoint**, not the policy slug: different
+parallel layouts can use the same reviewed baseline for the same model and chip.
+See the [Recipe CI matrix](../../../ppu/README.md) for enabled policies and
+the [authoring guide](../../../ppu/AUTHORING.md) for adding a policy.
 
 ## Schema (`schema_version: 2`)
 
@@ -227,47 +150,26 @@ as it did.
 
 ## Nightly CI
 
-`ppu-accuracy-nightly.yaml` runs every accuracy **case** once a night against
-the wheels of the newest successful PPU CI build. The checkout inside the
-runtime container is read-only, so `scripts/ci/ppu_e2e_accuracy.sh` copies
-every `accuracy_*.json` from this directory into the writable results tree
-before evaluating (`GOLDEN_SEED_DIR`, default
-`/source/tests/e2e/models/_golden`). Consequences:
+The Nightly workflow selects Recipe `model_sanity` policies. Leave `models`
+blank or pass `recipe:all` for the full set; pass `recipe:<slug1,slug2>` for a
+subset. Recipe checks the committed golden's identity, dataset, generation
+settings and score band. It does not promote or seed a new baseline.
 
-* A checkpoint with a committed golden here **is** gated on the band.
-* A checkpoint without one reports `created`, uploads
-  `accuracy_<model>_<chip>.pending-review.json` inside the run's
-  `ppu-accuracy-<case_id>-*` artifact, and only enforces `score >= threshold`.
-
-Several cases sharing one checkpoint therefore produce one golden candidate
-per case but gate against the single baseline for that checkpoint; import the
-first pending file you accept and the sibling cases will gate against it on
-the next run.
-
-Promotion stays a human step: review the pending artifact, commit it here as
-`accuracy_<model>_<chip>.json`, and the next run gates against it.
-
-`chip` is whatever device the nightly runner exposes, not the catalog `board`
-field: the lane runs on the self-hosted `8-ppu-m890p` runner, so
-`deepseek_v4_int8` is currently captured against the ZW-M890P int8 path.
+The `chip` field identifies the device exposed to the Nightly runtime. The
+Recipe lanes select Zhenwu M890 and Zhenwu 810E separately and use one golden
+per checkpoint and chip. A Zhenwu 810E Recipe case without a golden retains
+`gsm8k.pending-review.json` after a full per-question capture above the score
+floor; its accuracy gate reports failure until the candidate is reviewed and
+committed here as `accuracy_<model>_<chip>.json`.
 
 ## Capturing / refreshing
 
-Run the eval script or test on the target PPU machine with `--update-golden`:
+Use the standalone evaluator on the target PPU with the intended checkpoint,
+chip and sampling contract. For example:
 
 ```bash
 python scripts/eval/ppu_gsm8k_eval.py \
     --model-key deepseek_v4_int8 --update-golden
-```
-
-Add `--case-id <key> --server-cmd '[ ... ]'` to reproduce a specific catalog
-case; both only affect the serve log and the argv, never the golden identity.
-
-Or via pytest:
-
-```bash
-pytest tests/e2e/models/test_model_accuracy.py::test_deepseek_v4_int8_accuracy \
-    --update-golden
 ```
 
 ## Pending-review → formal promotion
@@ -297,14 +199,23 @@ first run cannot silently become the baseline. Promote it by either:
 | `qwen3.8-flash-next` | 890p | 4 | `Qwen3.8-Flash-Next-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken` | 0.9742 seeded |
 | `step-5-preview-fp8` | 890p | 8 | `Step-5-Preview-MoE-Quant-W-FP8-PerChannel-A-FP8-PerToken` | 0.9727 seeded |
 
-`Cards` is the PPU count each catalog case asks the container for, not a
-property of the weight or of the golden: a case may switch to DP+EP or
-another TP without touching its baseline.
+`Cards` describes a serving layout, not the golden identity. For example,
+the `deepseek_v4_int8` baseline is specific to `890p`, not interchangeable
+with the `810e` baseline (`accuracy_deepseek_v4_int8_810e.json`).
 
-`deepseek_v4_int8` is listed as `890p` because the nightly lane runs on the
-`8-ppu-m890p` runner even though its catalog `board` is `OAM-810E`. A run on a
-real 810E host looks for `accuracy_deepseek_v4_int8_810e.json`, finds none,
-and gates on the threshold instead of the wrong board's band.
+The following Zhenwu 810E baselines were promoted from the reviewed full
+1,319-question GSM8K captures in [Nightly run 47649088278](https://github.com/vllm-project/vllm-sail/actions/runs/47649088278):
+
+| Golden file | Measured accuracy |
+| --- | ---: |
+| `accuracy_deepseek_v4_int8_810e.json` | 0.9689 |
+| `accuracy_kimi-k2.6-w4a8-int8_810e.json` | 0.9757 |
+| `accuracy_minimax-m3-w8a8-int8_810e.json` | 0.9735 |
+| `accuracy_minimax-m3.1-flash-w8a8-int8_810e.json` | 0.9704 |
+| `accuracy_qwen3.8-27b_810e.json` | 0.9735 |
+| `accuracy_qwen3.8-flash-next-bf16-810e_810e.json` | 0.9750 |
+| `accuracy_qwen3_5_397b_a17b_w8a8_int8_810e.json` | 0.9689 |
+| `accuracy_step-5-preview-w8a8-int8_810e.json` | 0.9712 |
 
 The `glm_5_3_flash_mxfp4` golden comes from the full 1,319-question
 [GSM8K capture on Zhenwu M890 TP2](https://github.com/vllm-project/vllm-sail/actions/runs/44549040525).

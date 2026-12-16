@@ -35,7 +35,7 @@ from vllm.models.deepseek_v41 import attention as _dsv41_attention
 from vllm.platforms import current_platform
 
 import vllm_sail.envs as ppu_envs
-from vllm_sail.patch.utils import patch
+from vllm_sail.patch.utils import PATCH_MARKER, patch
 
 _MODULE = "vllm.models.deepseek_v41.attention"
 
@@ -79,3 +79,20 @@ def _use_v41_mxfp8_kv_record() -> bool:
         )
         _logged = True
     return _cached
+
+
+@patch(
+    _MODULE,
+    "DeepseekV4SWACache.bind_kv_cache",
+    reason="Direct integer KV binds explicit INT8 encoding on the existing uint8 allocator without copying.",
+    remove_when="Upstream cache bindings can declare KV encoding independently of the raw allocator dtype.",
+)
+def _bind_swa_kv_cache(self, kv_cache):
+    target = f"{_MODULE}.DeepseekV4SWACache.bind_kv_cache"
+    original = getattr(_bind_swa_kv_cache, PATCH_MARKER)[target]
+    original(self, kv_cache)
+    if getattr(self, "_direct_int_kv", False):
+        from vllm_sail.models.deepseek_v41.ops.latent_store import int_kv_cache_view
+
+        self.kv_cache = int_kv_cache_view(self.kv_cache, 528)
+        self._kv_encoding = "int8_ue8m0_per32"

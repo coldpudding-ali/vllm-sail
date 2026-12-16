@@ -37,7 +37,6 @@ PPU_CI_QUEUE_S="${PPU_CI_QUEUE_S:-0}"
 mkdir -p "${RESULTS_DIR}"
 RESULTS_DIR="$(cd -- "${RESULTS_DIR}" && pwd)"
 rm -f -- "${RESULTS_DIR}/provenance.json" "${RESULTS_DIR}/runtime-fingerprint.json"
-unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY || true
 
 export PPU_RECIPE_PHASE_FILE="${RESULTS_DIR}/recipe-phase.txt"
 record_phase() {
@@ -137,7 +136,9 @@ def source_record(relative):
 
 
 try:
-    recipes = root / "tests/ppu/recipes"
+    # The trusted entrypoint may run against a release checkout.
+    recipes = root / ("tests/ppu/recipes" if recipe.startswith("tests/ppu/recipes/") else "recipes/models")
+    (root / recipe).resolve(strict=True).relative_to(recipes)
     if not recipes.is_dir() or recipes.is_symlink():
         raise ValueError("invalid recipes tree")
     tree_digest = hashlib.sha256()
@@ -208,9 +209,10 @@ export PIP_CONSTRAINT="/tmp/ppu-recipe-image-constraints.txt"
 python "${CI_SCRIPT_DIR}/ppu_image_stack.py" capture \
     --sdk /usr/local/PPU_SDK --output "${image_stack}" \
     --constraints "${PIP_CONSTRAINT}"
+numpy_version="$(python -c 'from importlib.metadata import version; print(version("numpy"))')"
+printf 'numpy===%s\n' "${numpy_version}" >> "${PIP_CONSTRAINT}"
 if [[ "${TIER}" == "model_sanity" ]]; then
-    numpy_version="$(python -c 'from importlib.metadata import version; print(version("numpy"))')"
-    printf 'numpy===%s\npyarrow<26\n' "${numpy_version}" >> "${PIP_CONSTRAINT}"
+    printf 'pyarrow<26\n' >> "${PIP_CONSTRAINT}"
 fi
 
 if [[ "${SKIP_WHEEL_INSTALL}" == "false" ]]; then
@@ -222,13 +224,15 @@ if [[ "${SKIP_WHEEL_INSTALL}" == "false" ]]; then
         ppu_ci_install_wheel_dependency transformers ''
     if [[ "${TIER}" == "model_sanity" ]]; then
         PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
-            python -m pip install "evalscope==1.14.1"
+            ppu_ci_pip_install_online "evalscope==1.14.1"
         python -c 'from evalscope import TaskConfig, run_task'
     fi
 elif [[ "${TIER}" == "model_sanity" ]]; then
     if ! python -c 'from evalscope import TaskConfig, run_task' >/dev/null 2>&1; then
+        # shellcheck source=scripts/ci/ppu_ci_deps.sh
+        source "${CI_SCRIPT_DIR}/ppu_ci_deps.sh"
         PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
-            python -m pip install "evalscope==1.14.1"
+            ppu_ci_pip_install_online "evalscope==1.14.1"
         python -c 'from evalscope import TaskConfig, run_task'
     fi
 fi
@@ -236,11 +240,15 @@ fi
 python "${CI_SCRIPT_DIR}/ppu_image_stack.py" verify \
     --sdk /usr/local/PPU_SDK --output "${image_stack}"
 
+# Clear cluster/runner HTTP(S) proxies after online dependency installation so
+# local vLLM serve probes and EvalScope loopback traffic never traverse a proxy.
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY || true
+
 cd /tmp
 unset PYTHONPATH
 
 record_phase platform_check
-python - "${RESULTS_DIR}" "${SKIP_WHEEL_INSTALL}" "${PPU_CI_RUNTIME_IMAGE_DIGEST:-}" "${PPU_CI_RUNTIME_IMAGE_ID:-}" <<'PY'
+python - "${RESULTS_DIR}" "${SKIP_WHEEL_INSTALL}" "${PPU_CI_RUNTIME_IMAGE_DIGEST:-}" "${PPU_CI_RUNTIME_IMAGE_ID:-}" "${image_stack}" <<'PY'
 import json
 import re
 import sys
@@ -258,19 +266,17 @@ assert current_platform.is_ppu(), f"expected PPU platform, got {current_platform
 assert torch.cuda.is_available(), "PPU device required"
 
 results_dir, skip_wheel_install, image_digest, image_id = sys.argv[1:5]
+image_stack_arg = sys.argv[5] if len(sys.argv) > 5 else ""
 SAFE_VERSION_RE = re.compile(
     r"\d+(?:\.\d+){1,3}(?:(?:a|b|rc|\.post|\.dev)\d+){0,2}(?:\+[A-Za-z0-9_-]{1,24})?"
 )
 BASE_VERSION_RE = re.compile(
     r"\d+(?:\.\d+){1,3}(?:(?:a|b|rc|\.post|\.dev)\d+){0,2}"
 )
+SAFE_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 
-def safe_version(dist_name: str, fallback: str | None = None) -> str | None:
-    try:
-        value = metadata.version(dist_name)
-    except metadata.PackageNotFoundError:
-        value = fallback
+def sanitize_version(value: object) -> str | None:
     if not isinstance(value, str):
         return None
     if SAFE_VERSION_RE.fullmatch(value):
@@ -282,6 +288,14 @@ def safe_version(dist_name: str, fallback: str | None = None) -> str | None:
     return None
 
 
+def safe_version(dist_name: str, fallback: str | None = None) -> str | None:
+    try:
+        value = metadata.version(dist_name)
+    except metadata.PackageNotFoundError:
+        value = fallback
+    return sanitize_version(value)
+
+
 versions = {
     "vllm": safe_version("vllm", getattr(vllm, "__version__", None)),
     "vllm_sail": safe_version("vllm-sail", getattr(vllm_sail, "__version__", None)),
@@ -290,6 +304,16 @@ versions = {
 if not versions["vllm"] or not versions["vllm_sail"]:
     raise SystemExit("Unable to determine installed vllm/vllm_sail versions")
 
+stack_data = {}
+if image_stack_arg and Path(image_stack_arg).is_file():
+    stack_data = json.loads(Path(image_stack_arg).read_text(encoding="utf-8"))
+for pkg_name, pkg_ver in (stack_data.get("packages") or {}).items():
+    if not versions.get(pkg_name):
+        versions[pkg_name] = sanitize_version(pkg_ver)
+for pkg_name in ("flashinfer-python", "flashinfer", "sailify"):
+    if not versions.get(pkg_name):
+        versions[pkg_name] = safe_version(pkg_name)
+
 fingerprint = {
     "schema": 1,
     "install_mode": "prebuilt_image" if skip_wheel_install == "true" else "wheel_overlay",
@@ -297,6 +321,11 @@ fingerprint = {
     "runtime_image_id": image_id if re.fullmatch(r"sha256:[0-9a-f]{64}", image_id) else None,
     "versions": {k: v for k, v in versions.items() if v is not None},
 }
+for sha_key in ("sdk_sha256", "torch_sha256"):
+    raw_sha = stack_data.get(sha_key)
+    if isinstance(raw_sha, str) and SAFE_SHA256_RE.fullmatch(raw_sha):
+        fingerprint[sha_key] = raw_sha
+
 results_path = Path(results_dir)
 (results_path / "runtime-fingerprint.json").write_text(
     json.dumps(fingerprint, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -307,20 +336,58 @@ if provenance_path.is_file() and not provenance_path.is_symlink():
     provenance["runtime_versions"] = fingerprint["versions"]
     if fingerprint["runtime_image_digest"]:
         provenance["runtime_image_digest"] = fingerprint["runtime_image_digest"]
+    for sha_key in ("sdk_sha256", "torch_sha256"):
+        if fingerprint.get(sha_key):
+            provenance[sha_key] = fingerprint[sha_key]
     provenance_path.write_text(
         json.dumps(provenance, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
 PY
 
 record_phase model_cache_check
+assets_map=""
 if [[ "${TIER}" == "light_perf" && "${PPU_LIGHT_PERF_CAPTURE_BASELINE:-false}" == "true" && -n "${PPU_LIGHT_PERF_LOCAL_CHECKPOINT:-}" ]]; then
     test -r "${PPU_LIGHT_PERF_LOCAL_CHECKPOINT}/config.json"
 else
-    python - "${MODEL_ID}" <<'PY'
+    assets_map="$(mktemp "${TMPDIR:-/tmp}/ppu-recipe-assets.XXXXXX")"
+    trap 'rm -f -- "${assets_map}"' EXIT
+    python - "${MODEL_ID}" "${CI_SCRIPT_DIR}/ppu_recipe_810e_checkpoints.json" "${assets_map}" <<'PY'
+import json
+import os
 import sys
-from huggingface_hub import snapshot_download
+from pathlib import Path
 
-snapshot_download(repo_id=sys.argv[1], local_files_only=True)
+from huggingface_hub import snapshot_download
+from huggingface_hub.errors import LocalEntryNotFoundError
+
+model_id, catalog_path, output_path = sys.argv[1:]
+try:
+    snapshot_download(repo_id=model_id, local_files_only=True)
+except LocalEntryNotFoundError:
+    if os.environ.get("PPU_CI_RECIPE_HARDWARE") != "zhenwu_810e":
+        raise
+    catalog = json.loads(Path(catalog_path).read_text(encoding="utf-8"))
+    entry = catalog.get(model_id)
+    if entry is None:
+        raise
+    root = (Path(os.environ["HF_HOME"]).parent / "checkpoints").resolve()
+    if "path" in entry:
+        candidates = [root / entry["path"]]
+    else:
+        namespace = root / "LLM" / model_id.split("/", 1)[0]
+        candidates = namespace.glob(f"*/{entry['checkpoint_name']}")
+    checkpoints = {candidate.resolve() for candidate in candidates}
+    checkpoints = {
+        path for path in checkpoints
+        if root in path.parents and path.is_dir() and (path / "config.json").is_file()
+        and os.access(path / "config.json", os.R_OK)
+    }
+    if len(checkpoints) != 1:
+        raise SystemExit(f"Expected one offline checkpoint for {model_id}") from None
+    (checkpoint,) = checkpoints
+    Path(output_path).write_text(
+        json.dumps({entry["asset"]: str(checkpoint)}), encoding="utf-8"
+    )
 PY
 fi
 
@@ -330,6 +397,12 @@ python "${ROOT_DIR}/scripts/ci/ppu_recipe.py" validate --all --require-vllm-pars
 if [[ "${TIER}" == "light_perf" ]]; then
     record_phase light_perf_measurement
     capture_args=()
+    if [[ -s "${assets_map}" ]]; then
+        mv -- "${assets_map}" "${RESULTS_DIR}/checkpoint-assets.json"
+        capture_args+=(--assets-map "${RESULTS_DIR}/checkpoint-assets.json")
+    elif [[ -n "${assets_map}" ]]; then
+        rm -f -- "${assets_map}"
+    fi
     if [[ "${PPU_LIGHT_PERF_CAPTURE_BASELINE:-false}" == "true" ]]; then
         capture_args+=(--capture-baseline)
         if [[ -n "${PPU_LIGHT_PERF_LOCAL_CHECKPOINT:-}" ]]; then
@@ -352,6 +425,9 @@ runner_args=(
     --vllm-parser required
     --queue-s "${PPU_CI_QUEUE_S}"
 )
+if [[ -n "${assets_map}" && -s "${assets_map}" ]]; then
+    runner_args+=(--assets-map "${assets_map}")
+fi
 if [[ -n "${VARIANT}" ]]; then
     runner_args+=(--variant "${VARIANT}")
 fi

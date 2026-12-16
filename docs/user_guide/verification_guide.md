@@ -76,10 +76,18 @@ not establish that module imports, patch installation or device inference work.
 
 ### CI jobs
 
-The [CPU matrix](../../.github/workflows/ut.yaml) runs for PRs through an
-authorized `/ci run`, as well as pushes to `main` or `master` and manual dispatch.
-Opening or updating a PR does not start it. CPU UT runs independently of the
-PPU build, and both tiers contribute to the tested head's `PPU CI` status:
+The [CPU UT workflow](../../.github/workflows/ut.yaml) runs automatically on
+`pull_request` for PRs targeting `main` or `master` and on `push` to either
+branch. It also supports `workflow_dispatch`. The `CPU UT` check gates each PR
+on all four Python versions (3.10–3.13) passing on the PR merge ref; it does
+not wait for `/ci run`.
+
+An authorized [`/ci run`](../../.github/workflows/ppu-pr-ci.yaml) runs the PPU
+hardware lanes on the PR head and reports a separate `PPU CI` status. For PRs
+targeting `main` or `master`, `/ci run` skips the duplicate `CPU UT` job; PRs
+targeting other branches (such as release branches) still run `CPU UT` inside
+`/ci run`. It skips the PPU stages when changes do not affect PPU runtime,
+builds or recipes.
 
 | Job | Environment and checks | Failure handling |
 | --- | --- | --- |
@@ -110,16 +118,12 @@ jobs runs PPU inference or `tests/e2e`.
 The PR recipe job runs every model policy with a `fast_sanity` tier by default.
 PRs on pre-Recipe branches run the legacy Qwen smoke, which is also available
 through the manual PPU debug workflow.
-The registered accuracy nightly runs `model_sanity` (including GSM8K and
-micro-E2E). When recipes are enabled, scheduled Nightly skips the legacy
-accuracy cases covered by recipes. Other cases still run on the legacy lane.
-With recipes disabled, the full legacy matrix runs; manual legacy case
-selection is unchanged.
-Each replacement is declared in the model policy's `replaces_legacy_cases`
-list and requires a matching legacy accuracy case and a `model_sanity` tier.
-See [PPU Recipe CI Matrix](../../tests/ppu/README.md) for the generated table
-of active PR `fast_sanity`, Nightly `model_sanity`, and remaining legacy
-Nightly configurations.
+Nightly runs Recipe `model_sanity` (GSM8K and micro-E2E). Set
+`PPU_RECIPE_PUBLIC_ENABLED=true`; there is no fallback when Recipe CI is disabled.
+Leave `models` blank or use `recipe:all` for all runnable policies, or select a
+subset with `recipe:<slug1,slug2>`. The optional `light_perf:deepseek-v4.1-flash`
+lane requires wheels from the same run. See the [Recipe CI matrix](../../tests/ppu/README.md)
+for PR and Nightly policy coverage.
 
 The runner administrator must
 set `PPU_CI_PRIVATE_RESULTS_ROOT` in the runner service environment on every
@@ -132,6 +136,11 @@ subdirectory. Retained directories and files use modes `0700` and `0600`.
 Set an operator-managed cleanup policy based on the baseline comparison window
 and available space; remove expired run attempts and abandoned staging directories
 only when no writer is active.
+
+For K8s pin UT failures, mount the same private results storage and set
+`PPU_CI_PRIVATE_RESULTS_ROOT` inside the Actions job container. Failed
+attempts retain available worker and cluster logs under
+`vllm-sail/<run_id>-<attempt>/pin_ut/main-verified/` in that root.
 
 The console, job summary, and downloadable summary report the recipe outcome,
 retention status (`retained`, `not_configured`, or `failed`), and an allowlisted
@@ -151,54 +160,29 @@ were produced, even when a failed recipe did not write a result summary.
 
 ### Upstream test reuse
 
-Upstream reuse runs on a single M890 card in the authorized PPU pipeline, not
-automatically on PRs or a nightly schedule. Trusted CI selects its Docker
-runtime in the workflow. PR Preview uses the runner's existing runtime.
-Upstream reuse enables the SAIL plugin with the validated CI wheels and
-preserves the image's torch/torchvision stack. It reuses the image's pytest,
-tblib, Numba and Transformers when they satisfy the test environment. Older
-images get any missing packages installed under the image constraints.
+[Module inventories and local reproduction](../../tests/upstream_reuse/README.md)
+describe how to select and run whole upstream pytest files. The ordinary PR
+suite includes Spec Decoding. The main Nightly schedule and bot dispatches
+of `recipe:all` on `main` with a wheel build also run KV Cache and Prefix
+Caching. To run just the upstream modules, select `models=upstream_reuse`.
+Nightly reuse uses the PR runtime image and wheels from the same run.
 
-The container reads `HF_HOME=/nas_aisw/datasets/hf_cache` in offline mode. The
-cache and `/nas_aisw/datasets/checkpoints/LLM` are mounted read-only at their host
-paths, so snapshot symlinks into the checkpoint tree remain valid. Imported
-model code uses a writable temporary `HF_MODULES_CACHE`; no checkpoints are
-downloaded or modified. Missing model files still fail strict reuse, including
-cache entries whose snapshot directory exists but is empty. Diagnostics record
-the cache and checkpoint paths.
+The CPU reuse job disables platform plugins and verifies that zero accelerators
+are visible. M890 jobs enable the SAIL plugin and check every visible device.
+Both use the pinned vLLM tests, validated wheels and the SDK and Torch stack
+from the CI image. Each file runs in a fresh process. PPU jobs mount the
+offline Hugging Face cache and checkpoint root read-only. A config fixture
+can supply metadata for a test that needs no model weights.
 
-For a local diagnostic in a prepared CPU environment with the exact upstream
-checkout, run the CPU entries with plugin loading disabled. This checks upstream
-behavior only and is not PPU qualification:
+Check the job summary for file counts, failures, durations and allocations.
+The `reuse-plan-*`, `reuse-shard-*` and `reuse-summary-*` artifacts contain the
+plan, per-file logs, JUnit XML, runtime identities and verified results.
+The gate rejects missing files, shards or ranks, unexpected skips, and files
+without passing tests.
 
-```bash
-VLLM_PLUGINS='' VLLM_TARGET_DEVICE=cpu VLLM_SOURCE_ROOT=/path/to/pinned/vllm \
-  python -m pytest tests/upstream_reuse -q -rs \
-  -m "upstream_source and not ppu" --require-upstream-source \
-  --strict-upstream-reuse --upstream-reuse-target=cpu \
-  --upstream-reuse-report-dir=/path/to/reuse-report
-```
-
-Strict reuse requires each active entry to collect its declared minimum and
-actually pass at least one upstream case. Missing dependencies, import errors,
-empty runs and undeclared skips fail CI. Parked entries do not count as coverage.
-Reviewed skips identify the node, reason and maximum count; an all-skipped entry
-still fails. Reports retain per-entry JUnit XML, logs and execution counts.
-On offline runners, only Hugging Face repositories explicitly declared for the
-selected tests are checked before pytest. Pooling reuse excludes the two
-embedding-dimension cases that require Hugging Face model configuration. The
-39 remaining cases run offline without Hub cache dependencies and are required
-by the gate. This does not qualify either embedding model's support.
-
-The PPU pipeline consumes validated wheels for single-card M890 reuse, records
-source/wheel/upstream identities and verifies installed-package imports and the
-SDK/Torch stack. 810E is explicitly deferred because no CI runner is available.
-The authorized `/ci run` dispatcher uses default-branch workflow definitions;
-new reusable-job wiring becomes active after merge. Before merge, the existing
-`ci-preview` PR path can execute the changed pipeline for validation. Neither a
-local CPU run nor a deferred device establishes M890 or 810E correctness.
-Sources without `scripts/ci/ppu_upstream_reuse.sh`, such as release branches
-cut before this lane, skip M890 reuse and the PPU CI gate accepts that skip.
+The authorized `/ci run` dispatcher loads workflows from the default branch.
+Use `ci-preview` to verify workflow changes before merge. Older release
+branches keep their single-card launcher or skip reuse if they predate it.
 
 ## 3. Run device correctness tests
 
@@ -246,11 +230,11 @@ PyTorch reference. On PPU, a missing native dispatch registration fails the
 suite rather than skipping it.
 
 Coverage includes all supported head ratios, BF16/FP32 recurrent state and norm
-weights, FP16/BF16/FP32 gate bias, SiLU/sigmoid output gates, MTP lengths 1–8,
+weights, FP16/BF16/FP32 gate bias, SiLU/sigmoid output gates, MTP lengths 1–16,
 strided rows and state slots, padding and NULL slots, and repeated accepted-token
 rewind with changing request lengths. Every round checks outputs, candidate
-state writes, unused state storage and output-buffer guards. The suite also
-tests numerical boundaries and the layer's post-convolution entry point.
+state writes, unused state storage and output-buffer guards. Layer tests cover
+Triton fallback at width 17 and with `beta_scale=2.0`.
 
 The native-versus-Triton output keeps upstream's relative-L2 limit of `5e-4`;
 pointwise output/state comparisons retain the upstream model-path tolerances
@@ -269,6 +253,24 @@ python -m pytest tests/ut/test_gdn_mtp_reference.py -q
 
 CPU oracle tests and device-test collection do not establish native accuracy.
 Record actual execution counts and skips from the PPU command above.
+
+### Step5 sparse operator replay
+
+`tests/nvtx_based_ut/step5/run_step5_dsa_nvtx_ut.py` checks GPU occupancy at
+startup. If other compute processes are present, the runner prints one console
+warning and continues correctness checks and timing. Result files and per-case
+output do not include additional occupancy markers. Performance measurements
+under contention may be inaccurate and must not be used for exclusive-device
+performance acceptance. Numerical errors, compilation or execution failures
+still fail the UT, and device-query failures at startup are not ignored.
+
+Copy the entire `tests/nvtx_based_ut/step5/` directory to a device environment
+with matching vLLM 0.35.x, vLLM SAIL and the selected backend dependencies
+installed. Preserve the relative locations of all five Python files and provide
+the complete input TXT/caselist files and their referenced tensor dumps. Existing
+standalone copies must be synchronized to obtain this behavior. Direct calls to
+`benchmark_step5_sparse_nvtx.py compare` still reject occupied devices by
+default; pass `--allow-busy-device` explicitly to warn and continue instead.
 
 ## 4. Run a model
 

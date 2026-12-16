@@ -1,0 +1,4 @@
+# Recipe source manifest for vLLM SAIL, aligned with the vllm-project/recipes layout.
+schema_version: 1
+serving_schema: ppu-serving/v1
+bundle_schema: sail-recipe-bundle/v1

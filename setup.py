@@ -35,7 +35,9 @@ Environment variables:
 * ``VLLM_SAIL_SKIP_EXT``  force a pure-Python wheel.
 * ``VLLM_SAIL_PREBUILT_EXT_DIR`` directory containing the five extension files
                                   to package without invoking CMake/HGCC.
-* ``PYTORCH_SAIL_ARCH``  -> HG and Torch architecture lists (default ``ppu_15;ppu_10``).
+* ``PYTORCH_SAIL_ARCH``  -> HG and Torch architecture lists (default
+  ``ppu_15;ppu_10``, extended with ``ppu_17`` when the installed hgcc supports
+  the target).
 * ``VLLM_SAIL_HG_ARCH``   plugin architecture list; must match ``PYTORCH_SAIL_ARCH``
                          when both are nonempty.
 * ``VLLM_SAIL_HG_STD``    -> ``CMAKE_HG_STANDARD`` (default ``20``).

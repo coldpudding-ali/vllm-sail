@@ -2,8 +2,8 @@ name: Upstream post-merge compatibility
 
 on:
   schedule:
-    # Gear 1: post-merge probe every 5h (4-6h window, off-round minute).
-    - cron: "23 */5 * * *"
+    # Gear 1: daily fallback post-merge probe (06:30 CST / 22:30 UTC).
+    - cron: "30 22 * * *"
     # Gear 2: daily 1x small-step pin bump.
     - cron: "41 1 * * *"
   workflow_dispatch:
@@ -28,11 +28,6 @@ on:
         required: false
         default: ""
         type: string
-      ops_image:
-        description: Optional digest-pinned operator runtime image for RC ops qualification
-        required: false
-        default: ""
-        type: string
       force:
         description: Re-run probe even when cursor already recorded target SHA
         required: false
@@ -44,13 +39,22 @@ permissions:
   actions: read
 
 concurrency:
-  group: upstream-post-merge-state
+  group: >-
+    ${{ (github.event_name == 'schedule' && vars.PPU_UPSTREAM_CANARY_SCHEDULE_DISABLED == 'true') &&
+    format('upstream-post-merge-disabled-schedule-{0}', github.run_id) ||
+    'upstream-post-merge-state' }}
   cancel-in-progress: false
 
 jobs:
   route:
     name: Poll upstream & select gear
-    runs-on: ubuntu-latest
+    if: ${{ github.event_name != 'schedule' || vars.PPU_UPSTREAM_CANARY_SCHEDULE_DISABLED != 'true' }}
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 15
     outputs:
       selected_gear: ${{ steps.route.outputs.selected_gear }}
@@ -72,7 +76,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - name: Discover prior cursor and active PR CI runs
+      - name: Discover prior cursor
         id: prior
         uses: actions/github-script@v7
         with:
@@ -99,26 +103,7 @@ jobs:
               );
             }
 
-            // 1. Count active PPU PR CI runs so post-merge probe yields priority.
-            let activePrRuns = 0;
-            for (const status of ["in_progress", "queued"]) {
-              const res = await withRetry(
-                `listWorkflowRuns(ppu-pr-ci.yaml, ${status})`,
-                () =>
-                  github.rest.actions.listWorkflowRuns({
-                    owner,
-                    repo,
-                    workflow_id: "ppu-pr-ci.yaml",
-                    status,
-                    per_page: 20,
-                  }),
-                2
-              ).catch(() => ({ data: { total_count: 0 } }));
-              activePrRuns += (res.data && res.data.total_count) || 0;
-            }
-            fs.writeFileSync("state/active-pr-runs.txt", String(activePrRuns));
-
-            // 2. Discover globally newest non-expired post-merge cursor artifact across the
+            // Discover globally newest non-expired post-merge cursor artifact across the
             // retention window (including late reruns of older workflow runs), failing closed
             // on any unrecovered GitHub REST error instead of falling back to stale/empty state.
             const perPage = 100;
@@ -345,7 +330,6 @@ jobs:
             fi
           fi
 
-          active_pr="$(cat state/active-pr-runs.txt 2>/dev/null || echo 0)"
           force_arg=()
           if [[ "${FORCE_PROBE}" == "true" ]]; then
             force_arg=(--force)
@@ -359,7 +343,6 @@ jobs:
             --cursor-file state/cursor.json \
             --changed-files-file state/changed-files.txt \
             --changed-files-base-sha "${base_ppu_green_sha}" \
-            --active-pr-runs "${active_pr}" \
             --vllm-repo state/vllm-diff \
             "${force_arg[@]}" \
             --github-output "$GITHUB_OUTPUT")"
@@ -420,7 +403,7 @@ jobs:
     with:
       pr_head_sha: ${{ github.sha }}
       # Candidate wheels and the canary's CPU/PPU checks share this SDK.
-      build_image: download.t-head.cn/docker_release/pytorch@sha256:a33a67832f7ec442c481421e94255518dd67e464406f8e610c15d2b594b21f80
+      build_image: download.t-head.cn/docker_release/pytorch@sha256:d339b143cdb53f9ae686d2c6fb501c295e41da2025e66c285552339bd305764b
       vllm_ref: ${{ needs.route.outputs.target_sha }}
       resolve_native_donors: true
       diagnostics_mode: public
@@ -436,15 +419,17 @@ jobs:
         ((needs.route.outputs.run_cpu == 'true' || needs.route.outputs.run_ppu == 'true') &&
          needs.build.result != 'success' && needs.build.result != 'skipped')
       )
-    runs-on: ubuntu-24.04
+    runs-on: sail-cluster
     timeout-minutes: 60
     outputs:
       has_cpu_artifact: ${{ steps.cpu_meta.outputs.has_cpu_artifact }}
       cpu_artifact_name: ${{ steps.cpu_meta.outputs.cpu_artifact_name }}
     container:
-      image: download.t-head.cn/docker_release/pytorch@sha256:a33a67832f7ec442c481421e94255518dd67e464406f8e610c15d2b594b21f80
+      image: download.t-head.cn/docker_release/pytorch@sha256:d339b143cdb53f9ae686d2c6fb501c295e41da2025e66c285552339bd305764b
     env:
       SAIL_PIP_INDEX_URL: https://mirrors.aliyun.com/pypi/simple/
+      MAX_JOBS: "16"
+      CARGO_BUILD_JOBS: "16"
       TARGET_SHA: ${{ needs.route.outputs.target_sha }}
       LAST_GREEN_SHA: ${{ needs.route.outputs.last_green_sha }}
       FALLBACK_GREEN_SHAS: ${{ needs.route.outputs.fallback_green_shas || '' }}
@@ -544,11 +529,6 @@ jobs:
             --sail-commit "${GITHUB_SHA}" \
             --vllm-commit "${TARGET_SHA}" >/dev/null
 
-          python3 -m pip install -q --no-deps --force-reinstall \
-            /tmp/post-merge-wheels/vllm/*.whl \
-            /tmp/post-merge-wheels/vllm-sail/*.whl
-          python3 -m pip install -q --index-url "${SAIL_PIP_INDEX_URL}" -r requirements/dev.txt
-
           baseline_arg=()
           if [[ -f /tmp/post-merge-route/cursor.json ]]; then
             cp /tmp/post-merge-route/cursor.json /tmp/post-merge-cpu/prev-baseline.json
@@ -556,19 +536,66 @@ jobs:
           fi
 
           set +e
-          python3 scripts/ci/ppu_upstream_post_merge.py cpu-check \
+          python3 scripts/ci/ppu_upstream_post_merge.py install-cpu-deps \
             --vllm-src /tmp/vllm-src \
             --sail-root "$PWD" \
-            --target-sha "${TARGET_SHA}" \
-            "${baseline_arg[@]}" \
+            --pip-index-url "${SAIL_PIP_INDEX_URL}" \
             --output-json /tmp/post-merge-cpu/cpu-result.json
           rc=$?
+          if [[ "$rc" -eq 0 ]]; then
+            python3 -m pip install -q --no-deps --force-reinstall \
+              /tmp/post-merge-wheels/vllm/*.whl \
+              /tmp/post-merge-wheels/vllm-sail/*.whl
+            wheel_rc=$?
+            if [[ "$wheel_rc" -ne 0 ]]; then
+              python3 - <<'PY' || true
+          import json
+          from pathlib import Path
+          out = Path("/tmp/post-merge-cpu/cpu-result.json")
+          out.parent.mkdir(parents=True, exist_ok=True)
+          out.write_text(
+              json.dumps(
+                  {
+                      "is_public_plugin_interface": False,
+                      "stage": "wheel_build",
+                      "status": "infra_error",
+                      "target_signature": "none",
+                  },
+                  indent=2,
+                  sort_keys=True,
+              )
+              + "\n",
+              encoding="utf-8",
+          )
+          PY
+              rc=2
+            fi
+          fi
+          if [[ "$rc" -eq 0 ]]; then
+            python3 scripts/ci/ppu_upstream_post_merge.py cpu-check \
+              --vllm-src /tmp/vllm-src \
+              --sail-root "$PWD" \
+              --target-sha "${TARGET_SHA}" \
+              "${baseline_arg[@]}" \
+              --output-json /tmp/post-merge-cpu/cpu-result.json
+            rc=$?
+          fi
           set -e
 
-          if [[ "$rc" -ne 0 && ( ( -n "${LAST_GREEN_SHA}" && "${LAST_GREEN_SHA}" != "${TARGET_SHA}" ) || -n "${FALLBACK_GREEN_SHAS}" ) ]]; then
+          if [[ "$rc" -ne 0 && "$rc" -ne 2 && -f /tmp/post-merge-cpu/cpu-result.json && ( ( -n "${LAST_GREEN_SHA}" && "${LAST_GREEN_SHA}" != "${TARGET_SHA}" ) || -n "${FALLBACK_GREEN_SHAS}" ) ]]; then
             python3 -m pip install -q --index-url "${SAIL_PIP_INDEX_URL}" -r requirements/build.txt
             SAIL_ROOT="$PWD"
             export SAIL_ROOT
+            BISECT_MAX_STAGE="$(python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          stage = json.loads(Path("/tmp/post-merge-cpu/cpu-result.json").read_text(encoding="utf-8")).get("stage")
+          if stage in ("compat_check", "plugin_registration", "patch_contracts", "patch_drift", "kernel_port_check"):
+              print(stage)
+          PY
+            )"
+            export BISECT_MAX_STAGE
             # shellcheck disable=SC2016
             probe_cmd='
               set -euo pipefail
@@ -576,12 +603,18 @@ jobs:
               if [[ -f /tmp/post-merge-cpu/prev-baseline.json ]]; then
                 base_arg=(--previous-baseline /tmp/post-merge-cpu/prev-baseline.json)
               fi
+              stage_arg=()
+              if [[ -n "${BISECT_MAX_STAGE:-}" ]]; then
+                stage_arg=(--max-stage "${BISECT_MAX_STAGE}")
+              fi
               python3 "${SAIL_ROOT}/scripts/ci/ppu_upstream_post_merge.py" cpu-bisect-probe \
                 --vllm-repo /tmp/vllm-src \
                 --sail-root "${SAIL_ROOT}" \
+                --sail-wheels-dir /tmp/post-merge-wheels/vllm-sail \
                 --candidate-sha "${CANDIDATE_SHA}" \
                 --verified-pin-file "${SAIL_ROOT}/.github/vllm-main-verified.commit" \
                 "${base_arg[@]}" \
+                "${stage_arg[@]}" \
                 --pip-index-url "${SAIL_PIP_INDEX_URL}" \
                 --output-json "${PROBE_RESULT_JSON}"
             '
@@ -676,12 +709,14 @@ jobs:
       needs.build.result == 'success' &&
       ((needs.route.outputs.run_cpu == 'true' && needs.cpu-fast-check.result == 'success') ||
        (needs.route.outputs.run_cpu != 'true' && needs.cpu-fast-check.result == 'skipped'))
-    runs-on: 8-ppu-m890p
-    timeout-minutes: 90
+    runs-on: sail-cluster
+    timeout-minutes: 120
+    container:
+      image: ghcr.io/actions/actions-runner:latest
     outputs:
       has_ppu_artifact: ${{ steps.ppu_meta.outputs.has_ppu_artifact }}
       ppu_artifact_name: ${{ steps.ppu_meta.outputs.ppu_artifact_name }}
-      smoke_outcome: ${{ steps.smoke.outcome }}
+      smoke_outcome: ${{ steps.classify_smoke.outputs.smoke_outcome }}
       cleanup_outcome: ${{ steps.cleanup.outcome }}
     concurrency:
       group: upstream-post-merge-ppu-slot
@@ -695,29 +730,70 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Prepare private runtime directories and Git configuration
+      - name: Prepare private runtime directories and masked K8s log_dir
         id: runtime
         run: |
-          config="$(mktemp "${RUNNER_TEMP}/git-config.XXXXXX")"
-          wheels="$(mktemp -d "${RUNNER_TEMP}/ppu-probe-wheels.XXXXXX")"
-          artifacts="$(mktemp -d "${RUNNER_TEMP}/ppu-probe-artifacts.XXXXXX")"
-          bisect_dir="$(mktemp -d "${RUNNER_TEMP}/ppu-probe-bisect.XXXXXX")"
-          owned_containers="$(mktemp "${RUNNER_TEMP}/ppu-probe-containers.XXXXXX")"
-          source_rel=".ppu-probe-source-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          umask 077
+          run_tag="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          owned_ledger="${RUNNER_TEMP}/ppu-probe-owned-${run_tag}.txt"
+          : > "$owned_ledger"
+          chmod 0600 "$owned_ledger"
+          private_log_dir() {
+            local dir
+            if command -v python3 >/dev/null; then
+              dir="$(python3 -c 'import os, sys, tempfile; p = tempfile.mkdtemp(prefix=f"ppu-probe-log-{sys.argv[1]}.", dir=os.environ["RUNNER_TEMP"]); os.chmod(p, 0o700); print(p)' "$run_tag")" || return 1
+            else
+              dir=$(mktemp -d "${RUNNER_TEMP}/ppu-probe-log-${run_tag}.XXXXXX") || return 1
+              chmod 0700 "$dir" || return 1
+            fi
+            printf '%s\n' "$dir" >> "$owned_ledger"
+            printf '%s\n' "$dir"
+          }
+          nonce() {
+            if command -v python3 >/dev/null; then
+              python3 -c 'import secrets; print(secrets.token_hex(16))'
+            else
+              od -An -tx1 -N16 /dev/urandom | tr -d ' \n'
+            fi
+          }
+          log_dir=$(private_log_dir)
+          printf '::add-mask::%s\n' "$log_dir"
+          printf 'log_dir=%s\n' "$log_dir" >> "$GITHUB_OUTPUT"
+          bisect_log_dir=$(private_log_dir)
+          printf '::add-mask::%s\n' "$bisect_log_dir"
+          printf 'bisect_log_dir=%s\n' "$bisect_log_dir" >> "$GITHUB_OUTPUT"
+          art_nonce=$(nonce)
+          [[ "$art_nonce" =~ ^[0-9a-f]{32}$ ]]
+          printf '::add-mask::%s\n' "$art_nonce"
+          printf 'art_nonce=%s\n' "$art_nonce" >> "$GITHUB_OUTPUT"
+          bisect_art_nonce=$(nonce)
+          [[ "$bisect_art_nonce" =~ ^[0-9a-f]{32}$ ]]
+          printf '::add-mask::%s\n' "$bisect_art_nonce"
+          printf 'bisect_art_nonce=%s\n' "$bisect_art_nonce" >> "$GITHUB_OUTPUT"
+          artifacts=$(mktemp -d "${RUNNER_TEMP}/ppu-probe-artifacts-${run_tag}.XXXXXX")
+          printf '%s\n' "$artifacts" >> "$owned_ledger"
+          printf 'artifacts=%s\n' "$artifacts" >> "$GITHUB_OUTPUT"
+          bisect_dir=$(mktemp -d "${RUNNER_TEMP}/ppu-probe-bisect-${run_tag}.XXXXXX")
+          printf '%s\n' "$bisect_dir" >> "$owned_ledger"
+          printf 'bisect_dir=%s\n' "$bisect_dir" >> "$GITHUB_OUTPUT"
+          source_rel=".ppu-probe-source-${run_tag}"
           source="${GITHUB_WORKSPACE}/${source_rel}"
+          trusted_rel=".ppu-probe-trusted-${run_tag}"
+          trusted="${GITHUB_WORKSPACE}/${trusted_rel}"
+          wheels_rel=".ppu-probe-wheels-${run_tag}"
+          wheels="${GITHUB_WORKSPACE}/${wheels_rel}"
+          upstream_rel=".ppu-probe-upstream-${run_tag}"
+          upstream="${GITHUB_WORKSPACE}/${upstream_rel}"
+          cursor_rel=".ppu-probe-cursor-${run_tag}"
+          cursor="${GITHUB_WORKSPACE}/${cursor_rel}"
+          mkdir -p "${wheels}"
           {
-            printf 'GIT_CONFIG_GLOBAL=%s\n' "$config"
-            printf 'wheels=%s\n' "$wheels"
-            printf 'artifacts=%s\n' "$artifacts"
-            printf 'bisect_dir=%s\n' "$bisect_dir"
-            printf 'owned_containers=%s\n' "$owned_containers"
-            printf 'source_rel=%s\n' "$source_rel"
-            printf 'source=%s\n' "$source"
+            printf 'source_rel=%s\nsource=%s\n' "$source_rel" "$source"
+            printf 'trusted_rel=%s\ntrusted=%s\n' "$trusted_rel" "$trusted"
+            printf 'wheels_rel=%s\nwheels=%s\n' "$wheels_rel" "$wheels"
+            printf 'upstream_rel=%s\nupstream=%s\n' "$upstream_rel" "$upstream"
+            printf 'cursor_rel=%s\ncursor=%s\n' "$cursor_rel" "$cursor"
           } >> "$GITHUB_OUTPUT"
-          {
-            printf 'GIT_CONFIG_GLOBAL=%s\n' "$config"
-            printf 'PPU_CI_OWNED_CONTAINERS_FILE=%s\n' "$owned_containers"
-          } >> "$GITHUB_ENV"
 
       - name: Check out vLLM SAIL
         uses: actions/checkout@v4
@@ -726,6 +802,53 @@ jobs:
           ref: ${{ github.sha }}
           path: ${{ steps.runtime.outputs.source_rel }}
           persist-credentials: false
+
+      - name: Verify checked-out revision
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          SOURCE_DIR: ${{ steps.runtime.outputs.source }}
+        run: test "$(git -c safe.directory="$SOURCE_DIR" -C "$SOURCE_DIR" rev-parse HEAD)" = "$EXPECTED_SHA"
+
+      - name: Check out trusted K8s entrypoint
+        uses: actions/checkout@v4
+        with:
+          github-server-url: https://github.com
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            scripts/ci/ppu_k8s_pod_entrypoint.sh
+            scripts/ci/ppu_recipe_retention.py
+          sparse-checkout-cone-mode: false
+          path: ${{ steps.runtime.outputs.trusted_rel }}
+          persist-credentials: false
+
+      - name: Verify trusted K8s entrypoint revision
+        id: verify-trusted
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
+        run: test "$(git -c safe.directory="$TRUSTED_DIR" -C "$TRUSTED_DIR" rev-parse HEAD)" = "$EXPECTED_SHA"
+
+      - name: Resolve upstream probe and bisect targets
+        id: upstream
+        env:
+          SOURCE_DIR: ${{ steps.runtime.outputs.source }}
+        run: |
+          verified="$(tr -d '[:space:]' < "${SOURCE_DIR}/.github/vllm-main-verified.commit")"
+          [[ "${verified}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid upstream pin" >&2; exit 1; }
+          [[ "${TARGET_SHA}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid target SHA" >&2; exit 1; }
+          expected="${TARGET_SHA}"
+          candidate=""
+          if [[ "$expected" != "$verified" ]]; then candidate="$expected"; fi
+          control_sha="${LAST_GREEN_SHA:-$verified}"
+          [[ "${control_sha}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid control SHA" >&2; exit 1; }
+          can_bisect=false
+          if [[ ( -n "$LAST_GREEN_SHA" && "$LAST_GREEN_SHA" != "$TARGET_SHA" ) || -n "$FALLBACK_GREEN_SHAS" ]]; then
+            can_bisect=true
+          fi
+          {
+            printf 'verified=%s\nexpected=%s\ncandidate=%s\n' "$verified" "$expected" "$candidate"
+            printf 'control_sha=%s\ncan_bisect=%s\n' "$control_sha" "$can_bisect"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Download CI-built wheels
         uses: actions/download-artifact@v4
@@ -742,92 +865,663 @@ jobs:
           name: ${{ needs.route.outputs.route_artifact_name }}
           path: ${{ steps.runtime.outputs.bisect_dir }}/route-cursor
 
-      - name: Run 1-card Qwen3.8-27B TP1 smoke via unified Recipe executor (with bisect on red)
+      - name: Set the CI runtime image
+        id: runtime-image
+        uses: actions/github-script@v7
+        with:
+          retries: 3
+          script: |
+            if (!/^[0-9a-f]{40}$/.test(context.sha)) {
+              throw new Error('Expected 40-character workflow commit SHA');
+            }
+            const { data } = await github.rest.repos.getContent({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              path: 'scripts/ci/ppu_ci_images.json',
+              ref: context.sha,
+            });
+            if (Array.isArray(data) || data.type !== 'file' || typeof data.content !== 'string') {
+              throw new Error('scripts/ci/ppu_ci_images.json must be a regular file');
+            }
+            const parsed = JSON.parse(Buffer.from(data.content, 'base64').toString('utf8'));
+            const keys = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? Object.keys(parsed).sort().join(',') : '';
+            if (keys !== 'runtime_image,schema' || parsed.schema !== 1 || typeof parsed.runtime_image !== 'string') {
+              throw new Error('Invalid schema in scripts/ci/ppu_ci_images.json');
+            }
+            const image = parsed.runtime_image;
+            const validHost = (hostPort) => {
+              let host = hostPort;
+              let hasPort = false;
+              if (hostPort.includes(':')) {
+                const idx = hostPort.lastIndexOf(':');
+                host = hostPort.slice(0, idx);
+                const portStr = hostPort.slice(idx + 1);
+                if (!/^[1-9][0-9]{0,4}$/.test(portStr) || Number(portStr) > 65535) return false;
+                hasPort = true;
+              }
+              if (!host || host.length > 253) return false;
+              if (host === 'localhost') return true;
+              const label = '[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
+              if (new RegExp(`^${label}(?:\\.${label})+$`).test(host)) return true;
+              return hasPort && new RegExp(`^${label}$`).test(host);
+            };
+            const validRepo = (repo) => {
+              if (!repo || repo.length > 255 || repo.includes('..') || repo.includes('//') || repo.includes('@')) return false;
+              const parts = repo.split('/');
+              return parts.length >= 2
+                && validHost(parts[0])
+                && parts.slice(1).every((seg) => /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/.test(seg));
+            };
+            let ok = Boolean(image) && !/[\s\x00-\x1f]/.test(image);
+            if (ok && image.includes('@')) {
+              const at = image.indexOf('@');
+              ok = validRepo(image.slice(0, at)) && /^sha256:[0-9a-f]{64}$/.test(image.slice(at + 1));
+            } else if (ok) {
+              const lastSlash = image.lastIndexOf('/');
+              const colon = image.lastIndexOf(':');
+              ok = colon > lastSlash && validRepo(image.slice(0, colon)) && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(image.slice(colon + 1));
+            }
+            if (!ok) {
+              throw new Error('Invalid runtime_image in scripts/ci/ppu_ci_images.json');
+            }
+            core.exportVariable('PPU_CI_RUNTIME_IMAGE', image);
+            core.setOutput('image', image);
+
+      - name: Run 1-card Qwen3.8-27B TP1 smoke on K8s PPU cluster
         id: smoke
+        uses: t-head/ci-infra/cluster-run@3661b2f715e378431ea06f2124fb0e78b4c1c20b
         env:
-          PPU_CI_SOURCE_DIR: ${{ steps.runtime.outputs.source }}
+          SAIL_K8S_SOURCE_REL: ${{ steps.runtime.outputs.source_rel }}
+          SAIL_K8S_TRUSTED_REL: ${{ steps.runtime.outputs.trusted_rel }}
+          SAIL_K8S_WHEELS_REL: ${{ steps.runtime.outputs.wheels_rel }}
+          SAIL_K8S_ART_NONCE: ${{ steps.runtime.outputs.art_nonce }}
           PPU_CI_SOURCE_SHA: ${{ github.sha }}
-          PPU_CI_WHEELS_DIR: ${{ steps.runtime.outputs.wheels }}
-          PPU_CI_ARTIFACT_DIR: ${{ steps.runtime.outputs.artifacts }}
-          BISECT_DIR: ${{ steps.runtime.outputs.bisect_dir }}
           PPU_CI_DEVICE_COUNT: "1"
           PPU_CI_REQUIRE_PR_ARTIFACT: "false"
           PPU_CI_WHEEL_SOURCE_SHA: ${{ github.sha }}
+          PPU_CI_EXPECTED_VLLM_COMMIT: ${{ steps.upstream.outputs.expected }}
+          PPU_CI_CANDIDATE_UPSTREAM_COMMIT: ${{ steps.upstream.outputs.candidate }}
           MODEL_ID: Qwen/Qwen3.8-27B
-          RECIPE_PATH: tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml
+          RECIPE_PATH: recipes/models/Qwen/Qwen3.8-27B.yaml
           POLICY_PATH: tests/ppu/policy/probes/qwen3.8-27b-tp1.yaml
           TIER: fast_sanity
-        run: |
-          umask 077
-          verified="$(tr -d '[:space:]' < "${PPU_CI_SOURCE_DIR}/.github/vllm-main-verified.commit")"
-          control_sha="${LAST_GREEN_SHA:-$verified}"
-          export PPU_CI_EXPECTED_VLLM_COMMIT="${TARGET_SHA}"
-          if [[ "${TARGET_SHA}" != "${verified}" ]]; then
-            export PPU_CI_CANDIDATE_UPSTREAM_COMMIT="${TARGET_SHA}"
-          fi
+          PPU_CI_RECIPE_HARDWARE: zhenwu_m890
+        with:
+          namespace: ppu-sched
+          nnodes: 0
+          nproc_per_node: 1
+          node_selector: board-type=ZW-M890P
+          job_suffix: probe-smoke
+          image: ${{ steps.runtime-image.outputs.image }}
+          timeout_minutes: 60
+          execution_timeout_minutes: 45
+          source_dir: /workspace/staged
+          log_dir: ${{ steps.runtime.outputs.log_dir }}
+          default_nas_mounts: none
+          host_volumes: /nas_aisw/datasets:/nas_aisw/datasets:ro,/nas_aisw/vllmci_dgcache:/nas_aisw/vllmci_dgcache:rw
+          container_options: |
+            shm_size: 32Gi
+          command: |
+            bash "${SOURCE_DIR}/${SAIL_K8S_TRUSTED_REL}/scripts/ci/ppu_k8s_pod_entrypoint.sh" recipe-sanity
 
-          set +e
-          bash "${PPU_CI_SOURCE_DIR}/scripts/ci/ppu_runtime_container.sh" recipe-sanity \
-            >"${PPU_CI_ARTIFACT_DIR}/launcher.log" 2>&1
-          rc=$?
-          set -e
-
-          if [[ "$rc" -ne 0 && ( ( -n "${LAST_GREEN_SHA}" && "${LAST_GREEN_SHA}" != "${TARGET_SHA}" ) || -n "${FALLBACK_GREEN_SHAS}" ) ]]; then
-            git init -q "${BISECT_DIR}/vllm-src"
-            git -C "${BISECT_DIR}/vllm-src" remote add origin https://github.com/vllm-project/vllm.git
-            git -C "${BISECT_DIR}/vllm-src" fetch --quiet --tags --depth=250 origin "${TARGET_SHA}" || true
-            git -C "${BISECT_DIR}/vllm-src" fetch --quiet --tags --depth=1 origin "${control_sha}" || true
-            cursor_arg=()
-            if [[ -f "${BISECT_DIR}/route-cursor/cursor.json" ]]; then
-              cursor_arg=(--cursor-file "${BISECT_DIR}/route-cursor/cursor.json")
-            fi
-
-            # shellcheck disable=SC2016
-            probe_cmd='
-              set -euo pipefail
-              python3 "${PPU_CI_SOURCE_DIR}/scripts/ci/ppu_upstream_post_merge.py" ppu-bisect-probe \
-                --vllm-repo "${BISECT_DIR}/vllm-src" \
-                --sail-root "${PPU_CI_SOURCE_DIR}" \
-                --sail-wheels-dir "${PPU_CI_WHEELS_DIR}/vllm-sail" \
-                --bisect-dir "${BISECT_DIR}" \
-                --candidate-sha "${CANDIDATE_SHA}" \
-                --build-image "download.t-head.cn/docker_release/pytorch@sha256:a33a67832f7ec442c481421e94255518dd67e464406f8e610c15d2b594b21f80" \
-                --verified-pin-file "${PPU_CI_SOURCE_DIR}/.github/vllm-main-verified.commit" \
-                --output-json "${PROBE_RESULT_JSON}"
-            '
-            python3 "${PPU_CI_SOURCE_DIR}/scripts/ci/ppu_upstream_post_merge.py" bisect \
-              --vllm-repo "${BISECT_DIR}/vllm-src" \
-              --last-green-sha "${control_sha}" \
-              --fallback-green-shas "${FALLBACK_GREEN_SHAS}" \
-              "${cursor_arg[@]}" \
-              --verified-pin-file "${PPU_CI_SOURCE_DIR}/.github/vllm-main-verified.commit" \
-              --red-sha "${TARGET_SHA}" \
-              --probe-cmd "${probe_cmd}" \
-              --default-stage ppu_probe_smoke \
-              --output-json "${BISECT_DIR}/bisect-result.json" >/dev/null || true
-          fi
-          exit "$rc"
-
-      - name: Retain private recipe probe diagnostics on runner
+      - name: Collect and validate K8s smoke pod artifacts
+        id: collect
         if: always() && steps.runtime.outcome == 'success'
         env:
-          PPU_CI_SOURCE_DIR: ${{ steps.runtime.outputs.source }}
+          LOG_DIR: ${{ steps.runtime.outputs.log_dir }}
+          JOB_NAME: ${{ steps.smoke.outputs.job_name }}
+          ART_NONCE: ${{ steps.runtime.outputs.art_nonce }}
+          PPU_CI_ARTIFACT_DIR: ${{ steps.runtime.outputs.artifacts }}
+          WORKER_OUTCOME: ${{ steps.smoke.outcome }}
+          ARTIFACT_MODE: recipe-sanity
+        run: &collect-probe-artifacts |
+          python3 -I - <<'PY'
+          import base64
+          import hashlib
+          import io
+          import json
+          import os
+          import posixpath
+          import re
+          import shutil
+          import tarfile
+          import tempfile
+          from pathlib import Path
+
+          MODE = os.environ["ARTIFACT_MODE"]
+          NONCE = os.environ["ART_NONCE"]
+          LOG_DIR = os.environ.get("LOG_DIR", "")
+          JOB_NAME = os.environ.get("JOB_NAME", "")
+          ARTIFACT_DIR = os.environ["PPU_CI_ARTIFACT_DIR"]
+          WORKER_OUTCOME = os.environ.get("WORKER_OUTCOME", "")
+
+          if not re.fullmatch(r"[0-9a-f]{32}", NONCE):
+              raise SystemExit("Invalid artifact nonce")
+
+          os.umask(0o077)
+          art_path = Path(ARTIFACT_DIR)
+          if art_path.is_symlink():
+              raise SystemExit("Artifact directory must not be a symlink")
+          art_path.mkdir(parents=True, exist_ok=True)
+          art_path.chmod(0o700)
+
+          ALLOW_RE = re.compile(
+              r"^(results/summary\.json|provenance\.json|recipe-phase\.txt|"
+              r"runtime-image-id\.txt|runtime-image-digest\.txt|runtime-fingerprint\.json|"
+              r"results/gsm8k_per_question\.jsonl|results/vllm_serve_fast_2l\.log|"
+              r"results/vllm_serve_fast_full\.log|results/vllm_serve_model_sanity\.log)$"
+          )
+          REQUIRED = {"results/summary.json", "provenance.json"}
+
+          if MODE == "ppu-probe-bisect":
+              ALLOW_RE = re.compile(r"^bisect-result\.json$")
+              REQUIRED = {"bisect-result.json"}
+
+          if not LOG_DIR or not os.path.isdir(LOG_DIR) or os.path.islink(LOG_DIR):
+              if WORKER_OUTCOME == "success" or MODE == "ppu-probe-bisect":
+                  raise SystemExit("Missing K8s log_dir for successful worker")
+              raise SystemExit(0)
+
+          if JOB_NAME:
+              if Path(JOB_NAME).name != JOB_NAME or JOB_NAME in (".", ".."):
+                  raise SystemExit("Invalid K8s job name")
+              job_log_dir = Path(LOG_DIR) / JOB_NAME
+              if job_log_dir.is_symlink():
+                  raise SystemExit("Refusing symlink job directory")
+          else:
+              matches = sorted(
+                  p for p in Path(LOG_DIR).iterdir()
+                  if p.name != "_setup" and p.is_dir() and not p.is_symlink()
+              )
+              job_log_dir = matches[0] if len(matches) == 1 else None
+
+          monitor_log = job_log_dir / "monitor.log" if job_log_dir is not None else None
+          if monitor_log is None or not monitor_log.exists():
+              if WORKER_OUTCOME == "success" or MODE == "ppu-probe-bisect":
+                  raise SystemExit("Missing worker monitor.log for successful worker")
+              raise SystemExit(0)
+          if monitor_log.is_symlink() or not monitor_log.is_file():
+              raise SystemExit("monitor.log must be a regular non-symlink file")
+
+          begin_re = re.compile(
+              r"^SAIL_K8S_ARTIFACT_BUNDLE_BEGIN ([0-9a-f]{32}) sha256=([0-9a-f]{64}) bytes=([0-9]+)$"
+          )
+          chunk_re = re.compile(
+              r"^SAIL_K8S_ARTIFACT_BUNDLE_CHUNK ([0-9a-f]{32}) ([0-9]+) ([A-Za-z0-9+/=]+)$"
+          )
+          end_re = re.compile(
+              r"^SAIL_K8S_ARTIFACT_BUNDLE_END ([0-9a-f]{32}) chunks=([0-9]+)$"
+          )
+          err_re = re.compile(r"^SAIL_K8S_ARTIFACT_BUNDLE_ERROR ([0-9a-f]{32}) (.+)$")
+          ts_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ")
+
+          raw_lines = [
+              ln.rstrip("\r")
+              for ln in monitor_log.read_text(encoding="utf-8", errors="replace").split("\n")
+          ]
+          if raw_lines and raw_lines[-1] == "":
+              raw_lines.pop()
+
+          worker_stream = [
+              ln[len("[worker-0] "):] for ln in raw_lines if ln.startswith("[worker-0] ")
+          ]
+          failed_stream = []
+          in_w0_group = False
+          target_pod = f"{JOB_NAME}-worker-0" if JOB_NAME else None
+          for ln in raw_lines:
+              if ln.startswith("::group::Failed worker log: "):
+                  pod_name = ln[len("::group::Failed worker log: "):].strip()
+                  in_w0_group = (pod_name == target_pod) if target_pod else pod_name.endswith("-worker-0")
+                  continue
+              if ln == "::endgroup::":
+                  in_w0_group = False
+                  continue
+              if in_w0_group and ts_re.match(ln):
+                  failed_stream.append(ts_re.sub("", ln, count=1))
+
+          marker_inline_re = re.compile(
+              rf"SAIL_K8S_ARTIFACT_BUNDLE_(?:BEGIN|CHUNK|END|ERROR) {NONCE}\b"
+          )
+
+          def _split_embedded_markers(lines):
+              out = []
+              for ln in lines:
+                  while ln:
+                      m = marker_inline_re.search(ln, 1)
+                      if not m:
+                          out.append(ln)
+                          break
+                      out.append(ln[:m.start()])
+                      ln = ln[m.start():]
+              return out
+
+          def _scan_stream(stream_lines):
+              valid = []
+              invalid = []
+              plain = []
+              in_bundle = False
+              cur_meta = None
+              cur_b64 = []
+              expected_seq = 0
+
+              def _reset():
+                  return False, None, [], 0
+
+              for line in _split_embedded_markers(stream_lines):
+                  m_err = err_re.match(line)
+                  if m_err and m_err.group(1) == NONCE:
+                      raise SystemExit(f"K8s artifact packer error: {m_err.group(2)}")
+                  m_begin = begin_re.match(line)
+                  if m_begin and m_begin.group(1) == NONCE:
+                      if in_bundle:
+                          invalid.append("Interrupted K8s artifact bundle before replay")
+                      in_bundle = True
+                      cur_meta = (m_begin.group(2), int(m_begin.group(3)))
+                      cur_b64 = []
+                      expected_seq = 0
+                      continue
+                  if in_bundle:
+                      m_chunk = chunk_re.match(line)
+                      if m_chunk and m_chunk.group(1) == NONCE:
+                          seq = int(m_chunk.group(2))
+                          if seq != expected_seq:
+                              invalid.append("Out-of-order or missing K8s artifact chunk")
+                              in_bundle, cur_meta, cur_b64, expected_seq = _reset()
+                              continue
+                          cur_b64.append(m_chunk.group(3))
+                          expected_seq += 1
+                          continue
+                      m_end = end_re.match(line)
+                      if m_end and m_end.group(1) == NONCE:
+                          declared_sha, declared_bytes = cur_meta
+                          declared_chunks = int(m_end.group(2))
+                          b64_payload = "".join(cur_b64)
+                          got_seq = expected_seq
+                          in_bundle, cur_meta, cur_b64, expected_seq = _reset()
+                          if got_seq != declared_chunks:
+                              invalid.append("K8s artifact bundle chunk count mismatch")
+                              continue
+                          if declared_bytes > 32 * 1024 * 1024:
+                              invalid.append("Artifact bundle exceeds 32 MiB size limit")
+                              continue
+                          try:
+                              candidate_tar = base64.b64decode(b64_payload, validate=True)
+                          except Exception:
+                              invalid.append("Corrupt base64 in K8s artifact bundle")
+                              continue
+                          if len(candidate_tar) != declared_bytes:
+                              invalid.append("Artifact bundle byte length mismatch")
+                              continue
+                          if hashlib.sha256(candidate_tar).hexdigest() != declared_sha:
+                              invalid.append("Artifact bundle SHA-256 mismatch")
+                              continue
+                          valid.append((declared_sha, candidate_tar))
+                          continue
+                      plain.append(line)
+                      continue
+                  plain.append(line)
+              if in_bundle:
+                  invalid.append("Truncated K8s artifact bundle in monitor.log")
+              return valid, invalid, plain
+
+          w_valid, w_invalid, w_plain = _scan_stream(worker_stream)
+          f_valid, f_invalid, f_plain = (
+              _scan_stream(failed_stream) if failed_stream else ([], [], [])
+          )
+          all_valid = w_valid + f_valid
+          plain_lines = w_plain if (w_valid or (worker_stream and not f_valid)) else f_plain
+
+          raw_tar = None
+          if all_valid:
+              if len({sha for sha, _ in all_valid}) > 1:
+                  raise SystemExit("Conflicting K8s artifact bundles for nonce")
+              raw_tar = (w_valid[-1] if w_valid else f_valid[-1])[1]
+          elif w_invalid or f_invalid:
+              raise SystemExit((w_invalid + f_invalid)[-1])
+          elif WORKER_OUTCOME == "success":
+              raise SystemExit("Missing K8s artifact bundle for successful worker")
+
+          stage_path = Path(tempfile.mkdtemp(prefix=".stage-", dir=art_path.parent))
+          try:
+              def _safe_write_bytes(dest: Path, data: bytes) -> None:
+                  dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                  cur = dest.parent
+                  while cur != cur.parent:
+                      if cur.is_symlink():
+                          raise SystemExit(f"Refusing symlink directory in artifact path: {cur}")
+                      if cur == stage_path:
+                          cur.chmod(0o700)
+                          break
+                      cur.chmod(0o700)
+                      cur = cur.parent
+                  fd = os.open(
+                      dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+                  )
+                  with os.fdopen(fd, "wb") as handle:
+                      handle.write(data)
+
+              extracted = {}
+              if raw_tar is not None:
+
+                  total_extracted = 0
+                  try:
+                      with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:gz") as tf:
+                          for member in tf:
+                              if (
+                                  member.issym()
+                                  or member.islnk()
+                                  or member.isdev()
+                                  or member.isfifo()
+                                  or not (member.isdir() or member.isreg())
+                              ):
+                                  raise SystemExit(f"Disallowed tar entry type: {member.name}")
+                              if MODE == "ppu-probe-bisect" and not (
+                                  member.isreg() and ALLOW_RE.fullmatch(member.name)
+                              ):
+                                  raise SystemExit("Unexpected bisect artifact member")
+                              if member.isdir():
+                                  continue
+                              if "\x00" in member.name or member.name.startswith("/"):
+                                  raise SystemExit(f"Unsafe tar entry path: {member.name}")
+                              norm = posixpath.normpath(member.name)
+                              if norm in ("", ".") or norm.startswith("../") or norm == ".." or norm.startswith("/"):
+                                  raise SystemExit(f"Path traversal in tar archive: {member.name}")
+                              if not ALLOW_RE.match(norm):
+                                  raise SystemExit(f"Disallowed file in K8s artifact bundle: {norm}")
+                              if norm in extracted:
+                                  raise SystemExit(f"Duplicate file in K8s artifact bundle: {norm}")
+                              if member.size > 24 * 1024 * 1024 or total_extracted + member.size > 32 * 1024 * 1024:
+                                  raise SystemExit(f"Artifact file exceeds extraction budget: {norm}")
+                              fobj = tf.extractfile(member)
+                              if fobj is None:
+                                  raise SystemExit(f"Unreadable tar member: {norm}")
+                              data = fobj.read()
+                              if len(data) != member.size:
+                                  raise SystemExit(f"Short read in tar archive: {norm}")
+                              total_extracted += len(data)
+                              extracted[norm] = data
+                  except tarfile.TarError as exc:
+                      raise SystemExit("Corrupt gzip tar stream in K8s artifact bundle") from exc
+              elif WORKER_OUTCOME == "success":
+                  raise SystemExit("Missing K8s artifact bundle for successful worker")
+
+              if WORKER_OUTCOME == "success":
+                  missing = sorted(REQUIRED - set(extracted))
+                  if missing:
+                      raise SystemExit(f"Missing required K8s artifacts: {', '.join(missing)}")
+
+              for rel_path, data in extracted.items():
+                  _safe_write_bytes(stage_path / rel_path, data)
+
+              if MODE == "ppu-probe-bisect":
+                  # Validate and rebuild clean public JSON; never pass raw unvalidated bytes.
+                  if "bisect-result.json" not in extracted:
+                      raise SystemExit("Missing bisect result")
+                  source_dir = (
+                      os.environ.get("PPU_CI_SOURCE_DIR")
+                      or os.environ.get("TRUSTED_DIR")
+                      or ""
+                  ).strip()
+                  pm_path = Path(source_dir) / "scripts" / "ci" / "ppu_upstream_post_merge.py" if source_dir else None
+                  if pm_path is None or not pm_path.is_file() or pm_path.is_symlink():
+                      raise SystemExit("Missing ppu_upstream_post_merge.py for bisect sanitization")
+                  import importlib.util
+                  import sys
+                  spec = importlib.util.spec_from_file_location("ppu_upstream_post_merge", pm_path)
+                  if spec is None or spec.loader is None:
+                      raise SystemExit("Unable to load bisect sanitizer")
+                  pm_mod = importlib.util.module_from_spec(spec)
+                  sys.modules[spec.name] = pm_mod
+                  spec.loader.exec_module(pm_mod)
+                  try:
+                      clean_json = pm_mod.sanitize_bisect_result_payload(extracted["bisect-result.json"])
+                  except ValueError as exc:
+                      raise SystemExit(f"Invalid or unsafe bisect-result.json: {exc}") from None
+                  except Exception:
+                      raise SystemExit("Invalid or unsafe bisect-result.json") from None
+                  clean_stage = stage_path / "bisect-result.clean.json"
+                  _safe_write_bytes(clean_stage, clean_json.encode("utf-8"))
+                  dest = art_path / "bisect-result.json"
+                  if dest.is_symlink() or dest.exists():
+                      raise SystemExit("Unexpected existing bisect result")
+                  os.replace(clean_stage, dest)
+                  raise SystemExit(0)
+
+              runtime_text = "\n".join(plain_lines) + ("\n" if plain_lines else "")
+              _safe_write_bytes(stage_path / "runtime.log", runtime_text.encode("utf-8"))
+
+              launcher_chunks = []
+              candidates = sorted(Path(LOG_DIR).glob("_setup/setup-*.log")) + [
+                  job_log_dir / name
+                  for name in ("stage.log", "submit.log", "cleanup.log", "summary.log")
+              ]
+              for path in candidates:
+                  if path.exists():
+                      if path.is_symlink() or not path.is_file():
+                          raise SystemExit(f"Refusing non-regular phase log: {path.name}")
+                      launcher_chunks.append(path.read_bytes())
+              _safe_write_bytes(stage_path / "launcher.log", b"".join(launcher_chunks))
+
+              pod_status_path = job_log_dir / "pod-status.json"
+              if pod_status_path.exists() and not pod_status_path.is_symlink() and pod_status_path.is_file():
+                  try:
+                      pod_doc = json.loads(pod_status_path.read_text(encoding="utf-8"))
+                  except Exception:
+                      pod_doc = None
+                  if isinstance(pod_doc, dict):
+                      statuses = pod_doc.get("status", {}).get("containerStatuses", [])
+                      image_id_raw = next(
+                          (
+                              c.get("imageID", "")
+                              for c in statuses
+                              if isinstance(c, dict) and c.get("name") == "worker" and c.get("imageID")
+                          ),
+                          "",
+                      )
+                      image_id_clean = image_id_raw.strip()
+                      m_dig = re.search(r"@(sha256:[0-9a-f]{64})$", image_id_clean)
+                      m_id = (
+                          None
+                          if m_dig
+                          else re.fullmatch(
+                              r"(?:docker://|containerd://)?(sha256:[0-9a-f]{64})",
+                              image_id_clean,
+                          )
+                      )
+                      if m_dig:
+                          dig_val = f"@{m_dig.group(1)}"
+                          if "runtime-image-digest.txt" not in extracted:
+                              _safe_write_bytes(stage_path / "runtime-image-digest.txt", (dig_val + "\n").encode("utf-8"))
+                          for jname in ("runtime-fingerprint.json", "provenance.json"):
+                              jpath = stage_path / jname
+                              if jpath.is_file():
+                                  try:
+                                      jobj = json.loads(jpath.read_text(encoding="utf-8"))
+                                      if isinstance(jobj, dict) and not jobj.get("runtime_image_digest"):
+                                          jobj["runtime_image_digest"] = dig_val
+                                          jpath.write_text(json.dumps(jobj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                                  except Exception:
+                                      pass
+                      elif m_id:
+                          id_val = m_id.group(1)
+                          if "runtime-image-id.txt" not in extracted:
+                              _safe_write_bytes(stage_path / "runtime-image-id.txt", (id_val + "\n").encode("utf-8"))
+                          for jname in ("runtime-fingerprint.json", "provenance.json"):
+                              jpath = stage_path / jname
+                              if jpath.is_file():
+                                  try:
+                                      jobj = json.loads(jpath.read_text(encoding="utf-8"))
+                                      if isinstance(jobj, dict) and not jobj.get("runtime_image_id"):
+                                          jobj["runtime_image_id"] = id_val
+                                          jpath.write_text(json.dumps(jobj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                                  except Exception:
+                                      pass
+
+              for item in stage_path.iterdir():
+                  shutil.move(str(item), str(art_path / item.name))
+          finally:
+              shutil.rmtree(stage_path, ignore_errors=True)
+          PY
+
+      - name: Retain private recipe probe diagnostics on runner
+        if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success'
+        env:
+          TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
           PPU_CI_SOURCE_SHA: ${{ github.sha }}
           PPU_CI_ARTIFACT_DIR: ${{ steps.runtime.outputs.artifacts }}
           TIER: fast_sanity
           MODEL_KEY: qwen3.8-27b-tp1-probe
+          LOG_DIR: ${{ steps.runtime.outputs.log_dir }}
+          JOB_NAME: ${{ steps.smoke.outputs.job_name }}
           RECIPE_OUTCOME: ${{ steps.smoke.outcome }}
         run: |
           umask 077
-          python3 -I "${PPU_CI_SOURCE_DIR}/scripts/ci/ppu_recipe_retention.py" || true
+          python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_recipe_retention.py" || true
+
+      - name: Classify PPU smoke outcome
+        id: classify_smoke
+        if: always()
+        env:
+          PPU_CI_SOURCE_DIR: ${{ steps.runtime.outputs.source }}
+          RUNTIME_OUTCOME: ${{ steps.runtime.outcome }}
+          TRUSTED_OUTCOME: ${{ steps.verify-trusted.outcome }}
+          IMAGE_OUTCOME: ${{ steps.runtime-image.outcome }}
+          SMOKE_STEP_OUTCOME: ${{ steps.smoke.outcome }}
+          SMOKE_JOB_STATUS: ${{ steps.smoke.outputs.job_status || '' }}
+          SMOKE_TASK_PODS: ${{ steps.smoke.outputs.task_pods || '' }}
+          COLLECT_OUTCOME: ${{ steps.collect.outcome }}
+          ARTIFACT_DIR: ${{ steps.runtime.outputs.artifacts }}
+        run: |
+          if [[ -n "${PPU_CI_SOURCE_DIR:-}" && -f "${PPU_CI_SOURCE_DIR}/scripts/ci/ppu_upstream_post_merge.py" ]]; then
+            art_args=()
+            if [[ -n "${ARTIFACT_DIR:-}" ]]; then
+              art_args=(--artifact-dir "${ARTIFACT_DIR}")
+            fi
+            python3 "${PPU_CI_SOURCE_DIR}/scripts/ci/ppu_upstream_post_merge.py" classify-probe-smoke \
+              --runtime-outcome "${RUNTIME_OUTCOME}" \
+              --trusted-outcome "${TRUSTED_OUTCOME}" \
+              --image-outcome "${IMAGE_OUTCOME}" \
+              --smoke-step-outcome "${SMOKE_STEP_OUTCOME}" \
+              --smoke-job-status "${SMOKE_JOB_STATUS}" \
+              --smoke-task-pods "${SMOKE_TASK_PODS}" \
+              --collect-outcome "${COLLECT_OUTCOME}" \
+              "${art_args[@]}" \
+              --github-output "${GITHUB_OUTPUT}" >/dev/null
+          else
+            printf 'smoke_outcome=infra_error\nallow_bisect=false\n' >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Prepare upstream checkout and cursor for K8s PPU bisect
+        id: prepare-bisect
+        if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success' && steps.classify_smoke.outputs.allow_bisect == 'true' && steps.upstream.outputs.can_bisect == 'true'
+        continue-on-error: true
+        env:
+          SOURCE_DIR: ${{ steps.runtime.outputs.source }}
+          CONTROL_SHA: ${{ steps.upstream.outputs.control_sha }}
+          FALLBACK_GREEN_SHAS: ${{ needs.route.outputs.fallback_green_shas || '' }}
+          UPSTREAM_DIR: ${{ steps.runtime.outputs.upstream }}
+          BISECT_DIR: ${{ steps.runtime.outputs.bisect_dir }}
+          CURSOR_DIR: ${{ steps.runtime.outputs.cursor }}
+          CURSOR_REL: ${{ steps.runtime.outputs.cursor_rel }}
+        run: |
+          git init -q "${UPSTREAM_DIR}"
+          git -C "${UPSTREAM_DIR}" remote add origin https://github.com/vllm-project/vllm.git
+          git -C "${UPSTREAM_DIR}" fetch --quiet --tags --depth=250 origin "${TARGET_SHA}" || true
+          git -C "${UPSTREAM_DIR}" fetch --quiet --tags --depth=1 origin "${CONTROL_SHA}" || true
+          IFS=',' read -r -a fallback_list <<< "${FALLBACK_GREEN_SHAS:-}"
+          for fb in ${fallback_list[@]+"${fallback_list[@]}"}; do
+            fb="$(printf '%s' "$fb" | tr -d '[:space:]')"
+            [[ "$fb" =~ ^[0-9a-f]{40}$ ]] || continue
+            git -C "${UPSTREAM_DIR}" fetch --quiet --tags --depth=1 origin "$fb" || true
+          done
+          python3 - <<'PY'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path(os.environ["SOURCE_DIR"]) / "scripts" / "ci"))
+          import ppu_upstream_post_merge as pm
+          fallbacks = [
+              s.strip()
+              for s in os.environ.get("FALLBACK_GREEN_SHAS", "").split(",")
+              if s.strip()
+          ]
+          ctrl, rng = pm.resolve_verified_bisect_control(
+              Path(os.environ["UPSTREAM_DIR"]),
+              primary_green=os.environ.get("CONTROL_SHA", ""),
+              red_sha=os.environ["TARGET_SHA"],
+              fallback_greens=fallbacks,
+          )
+          if not ctrl or not rng:
+              print("::warning::Unable to materialize complete bisect range on runner", file=sys.stderr)
+          PY
+          cursor="${BISECT_DIR}/route-cursor/cursor.json"
+          cursor_rel=''
+          if [[ ! -L "${cursor%/*}" && -f "$cursor" && ! -L "$cursor" ]]; then
+            mkdir -p "${CURSOR_DIR}"
+            install -m 0600 "$cursor" "${CURSOR_DIR}/cursor.json"
+            cursor_rel="$CURSOR_REL"
+          fi
+          printf 'cursor_rel=%s\n' "$cursor_rel" >> "$GITHUB_OUTPUT"
+
+      - name: Run 1-card PPU bisection on K8s cluster
+        id: bisect
+        if: always() && steps.prepare-bisect.outcome == 'success'
+        continue-on-error: true
+        uses: t-head/ci-infra/cluster-run@3661b2f715e378431ea06f2124fb0e78b4c1c20b
+        env:
+          SAIL_K8S_SOURCE_REL: ${{ steps.runtime.outputs.source_rel }}
+          SAIL_K8S_TRUSTED_REL: ${{ steps.runtime.outputs.trusted_rel }}
+          SAIL_K8S_WHEELS_REL: ${{ steps.runtime.outputs.wheels_rel }}
+          SAIL_K8S_ART_NONCE: ${{ steps.runtime.outputs.bisect_art_nonce }}
+          PPU_CI_SOURCE_SHA: ${{ github.sha }}
+          PPU_CI_DEVICE_COUNT: "1"
+          PPU_CI_REQUIRE_PR_ARTIFACT: "false"
+          PPU_CI_WHEEL_SOURCE_SHA: ${{ github.sha }}
+          SAIL_K8S_UPSTREAM_REL: ${{ steps.runtime.outputs.upstream_rel }}
+          SAIL_K8S_CURSOR_REL: ${{ steps.prepare-bisect.outputs.cursor_rel }}
+          TARGET_SHA: ${{ needs.route.outputs.target_sha }}
+          CONTROL_SHA: ${{ steps.upstream.outputs.control_sha }}
+          FALLBACK_GREEN_SHAS: ${{ needs.route.outputs.fallback_green_shas || '' }}
+          PPU_CI_RECIPE_HARDWARE: zhenwu_m890
+        with:
+          namespace: ppu-sched
+          nnodes: 0
+          nproc_per_node: 1
+          node_selector: board-type=ZW-M890P
+          job_suffix: probe-bisect
+          image: ${{ steps.runtime-image.outputs.image }}
+          timeout_minutes: 60
+          execution_timeout_minutes: 45
+          source_dir: /workspace/staged
+          log_dir: ${{ steps.runtime.outputs.bisect_log_dir }}
+          default_nas_mounts: none
+          host_volumes: /nas_aisw/datasets:/nas_aisw/datasets:ro,/nas_aisw/vllmci_dgcache:/nas_aisw/vllmci_dgcache:rw
+          container_options: |
+            shm_size: 32Gi
+          command: |
+            bash "${SOURCE_DIR}/${SAIL_K8S_TRUSTED_REL}/scripts/ci/ppu_k8s_pod_entrypoint.sh" ppu-probe-bisect
+
+      - name: Collect and validate K8s bisect result
+        id: collect-bisect
+        if: always() && steps.bisect.outcome != 'skipped'
+        continue-on-error: true
+        env:
+          PPU_CI_SOURCE_DIR: ${{ steps.runtime.outputs.source }}
+          LOG_DIR: ${{ steps.runtime.outputs.bisect_log_dir }}
+          JOB_NAME: ${{ steps.bisect.outputs.job_name }}
+          ART_NONCE: ${{ steps.runtime.outputs.bisect_art_nonce }}
+          PPU_CI_ARTIFACT_DIR: ${{ steps.runtime.outputs.bisect_dir }}
+          WORKER_OUTCOME: ${{ steps.bisect.outcome }}
+          ARTIFACT_MODE: ppu-probe-bisect
+        run: *collect-probe-artifacts
 
       - name: Record PPU bisection artifact metadata
         id: ppu_meta
         if: always() && steps.runtime.outcome == 'success'
         env:
+          COLLECT_OUTCOME: ${{ steps.collect-bisect.outcome }}
           BISECT_DIR: ${{ steps.runtime.outputs.bisect_dir }}
         run: |
-          if [[ -f "${BISECT_DIR}/bisect-result.json" ]]; then
+          if [[ "$COLLECT_OUTCOME" == success && -f "${BISECT_DIR}/bisect-result.json" && ! -L "${BISECT_DIR}/bisect-result.json" ]]; then
             {
               printf 'has_ppu_artifact=true\n'
               printf 'ppu_artifact_name=upstream-post-merge-ppu-%s-%s\n' "${GITHUB_RUN_ID}" "${GITHUB_RUN_ATTEMPT}"
@@ -852,186 +1546,131 @@ jobs:
         id: cleanup
         if: always()
         env:
-          GIT_CONFIG_TEMP: ${{ steps.runtime.outputs.GIT_CONFIG_GLOBAL }}
+          RUNTIME_OUTCOME: ${{ steps.runtime.outcome }}
+          SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
+          SMOKE_JOB_NAME: ${{ steps.smoke.outputs.job_name }}
+          BISECT_OUTCOME: ${{ steps.bisect.outcome }}
+          BISECT_JOB_NAME: ${{ steps.bisect.outputs.job_name }}
           WHEELS_DIR: ${{ steps.runtime.outputs.wheels }}
           ARTIFACT_DIR: ${{ steps.runtime.outputs.artifacts }}
           BISECT_DIR: ${{ steps.runtime.outputs.bisect_dir }}
-          SOURCE_DIR: ${{ steps.runtime.outputs.source }}
-          OWNED_CONTAINERS_FILE: ${{ steps.runtime.outputs.owned_containers }}
+          LOG_DIR: ${{ steps.runtime.outputs.log_dir }}
+          BISECT_LOG_DIR: ${{ steps.runtime.outputs.bisect_log_dir }}
+          SOURCE_REL: ${{ steps.runtime.outputs.source_rel }}
+          TRUSTED_REL: ${{ steps.runtime.outputs.trusted_rel }}
+          WHEELS_REL: ${{ steps.runtime.outputs.wheels_rel }}
+          UPSTREAM_REL: ${{ steps.runtime.outputs.upstream_rel }}
+          CURSOR_REL: ${{ steps.runtime.outputs.cursor_rel }}
         run: |
-          run_id="${GITHUB_RUN_ID:-}"
-          run_attempt="${GITHUB_RUN_ATTEMPT:-1}"
-          own_prefix=""
-          if [[ "${run_id}" =~ ^[A-Za-z0-9_.-]+$ && "${run_attempt}" =~ ^[A-Za-z0-9_.-]+$ ]]; then
-            own_prefix="vllm-sail-${run_id}-${run_attempt}-"
-          fi
+          : "${RUNNER_TEMP:?}" "${GITHUB_WORKSPACE:?}"
+          run_tag="${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}"
+          failed=0
 
-          targets=()
-          add_target() {
-            local candidate="${1:-}"
-            local existing
-            [[ -n "${candidate}" ]] || return 0
-            for existing in "${targets[@]+"${targets[@]}"}"; do
-              if [[ "${existing}" == "${candidate}" ]]; then
-                return 0
-              fi
-            done
-            targets+=("${candidate}")
-          }
-
-          read_host_ledger() {
-            local file="${1:-}"
-            local line tok
-            [[ -n "${file}" && ! -L "${file}" && -f "${file}" ]] || return 0
-            while IFS= read -r line || [[ -n "${line}" ]]; do
-              tok="$(printf '%s' "${line}" | tr -d '[:space:]')"
-              [[ -n "${tok}" ]] || continue
-              if [[ "${tok}" =~ ^[0-9a-f]{12,64}$ ]]; then
-                add_target "${tok}"
-              elif [[ -n "${own_prefix}" ]]; then
-                if [[ "${tok}" == "${own_prefix}"* && "${tok}" =~ ^vllm-sail-[A-Za-z0-9_.-]+$ ]]; then
-                  add_target "${tok}"
-                elif [[ "${tok}" == "cid-${own_prefix}"* && "${tok}" =~ ^cid-vllm-sail-[A-Za-z0-9_.-]+$ ]]; then
-                  add_target "${tok}"
-                fi
-              elif [[ "${tok}" =~ ^(cid-)?vllm-sail-[A-Za-z0-9_.-]+$ ]]; then
-                add_target "${tok}"
-              fi
-            done < "${file}"
-          }
-
-          read_mounted_cid_file() {
-            local file="${1:-}"
-            local tok inspect_out
-            [[ -n "${file}" && ! -L "${file}" && -f "${file}" ]] || return 0
-            tok="$(tr -d '[:space:]' < "${file}" 2>/dev/null || true)"
-            [[ -n "${tok}" ]] || return 0
-            if [[ -n "${own_prefix}" && "${tok}" == "cid-${own_prefix}"* && "${tok}" =~ ^cid-vllm-sail-[A-Za-z0-9_.-]+$ ]]; then
-              add_target "${tok}"
+          verify_pod_cleanup() {
+            local label=$1 outcome=$2 log_dir=$3 job_name=$4
+            if [[ -z "$outcome" || "$outcome" == "skipped" ]]; then
               return 0
             fi
-            if [[ "${tok}" =~ ^[0-9a-f]{12,64}$ && -n "${own_prefix}" ]]; then
-              inspect_out="$(docker inspect --format '{{index .Config.Labels "io.vllm-sail.run-id"}}:{{index .Config.Labels "io.vllm-sail.run-attempt"}}:{{.Name}}' "${tok}" 2>/dev/null || true)"
-              if [[ "${inspect_out}" == "${run_id}:${run_attempt}:"* || "${inspect_out}" == *":/${own_prefix}"* ]]; then
-                add_target "${tok}"
-              fi
+            if [[ ! "$job_name" =~ ^[a-z0-9][a-z0-9-]*$ || -z "$log_dir" || -L "$log_dir" || ! -d "$log_dir" ]]; then
+              printf '::error::Missing cluster cleanup verification metadata for %s\n' "$label" >&2
+              failed=1
+              return 0
+            fi
+            local job_dir="${log_dir}/${job_name}"
+            local cleanup_log="${job_dir}/cleanup.log"
+            if [[ -L "$job_dir" || ! -d "$job_dir" || -L "$cleanup_log" || ! -f "$cleanup_log" ]]; then
+              printf '::error::Missing cluster cleanup log for %s (%s)\n' "$label" "$job_name" >&2
+              failed=1
+              return 0
+            fi
+            if ! grep -Fq "Cleanup complete: ${job_name}" "$cleanup_log" || grep -Fq "Cleanup ended without confirmed cluster resource removal:" "$cleanup_log"; then
+              printf '::error::Cluster pod cleanup was not confirmed for %s (%s)\n' "$label" "$job_name" >&2
+              failed=1
             fi
           }
 
-          read_host_ledger "${OWNED_CONTAINERS_FILE:-}"
-          if [[ -n "${BISECT_DIR:-}" ]]; then
-            read_host_ledger "${BISECT_DIR}/owned-containers.txt"
-          fi
-          if [[ -n "${ARTIFACT_DIR:-}" ]]; then
-            read_mounted_cid_file "${ARTIFACT_DIR}/container-id.txt"
-          fi
-          if [[ -n "${BISECT_DIR:-}" && -d "${BISECT_DIR}" ]]; then
-            for cid_file in "${BISECT_DIR}"/art.*/container-id.txt; do
-              read_mounted_cid_file "${cid_file}"
-            done
-          fi
+          verify_pod_cleanup "smoke" "${SMOKE_OUTCOME:-}" "${LOG_DIR:-}" "${SMOKE_JOB_NAME:-}"
+          verify_pod_cleanup "bisect" "${BISECT_OUTCOME:-}" "${BISECT_LOG_DIR:-}" "${BISECT_JOB_NAME:-}"
 
-          if [[ -n "${own_prefix}" ]]; then
-            add_target "${own_prefix}recipe-sanity"
-            if ps_by_label="$(docker ps -aq --filter "label=io.vllm-sail.run-id=${run_id}" --filter "label=io.vllm-sail.run-attempt=${run_attempt}" 2>/dev/null)"; then
-              while IFS= read -r cid || [[ -n "${cid}" ]]; do
-                cid="$(printf '%s' "${cid}" | tr -d '[:space:]')"
-                if [[ "${cid}" =~ ^([0-9A-Fa-f]{12,64}|[A-Za-z0-9_.-]{1,128})$ ]]; then
-                  add_target "${cid}"
-                fi
-              done <<< "${ps_by_label}"
+          remove_target() {
+            local target=$1
+            if [[ -d "$target" && ! -L "$target" ]]; then
+              chmod -R u+w -- "$target" 2>/dev/null || true
             fi
-            if ps_by_name="$(docker ps -aq --filter "name=^/${own_prefix}" 2>/dev/null)"; then
-              while IFS= read -r cid || [[ -n "${cid}" ]]; do
-                cid="$(printf '%s' "${cid}" | tr -d '[:space:]')"
-                if [[ "${cid}" =~ ^([0-9A-Fa-f]{12,64}|[A-Za-z0-9_.-]{1,128})$ ]]; then
-                  add_target "${cid}"
-                fi
-              done <<< "${ps_by_name}"
-            fi
-          fi
-
-          is_absent_error() {
-            printf '%s\n' "${1:-}" | grep -Eiq 'no such (container|object)'
+            rm -rf -- "$target" || failed=1
+            if [[ -e "$target" || -L "$target" ]]; then failed=1; fi
           }
 
-          reclaim_target() {
-            local target="${1:-}"
-            local rm_err=""
-            local insp_err=""
-            [[ -n "${target}" ]] || return 0
-            docker stop --time=2 "${target}" >/dev/null 2>&1 || true
-            if rm_err="$(docker rm --force "${target}" 2>&1)"; then
-              return 0
-            fi
-            if is_absent_error "${rm_err}"; then
-              if docker inspect --format '{{.Id}}' "${target}" >/dev/null 2>&1; then
-                return 1
-              fi
-              return 0
-            fi
-            if insp_err="$(docker inspect --format '{{.Id}}' "${target}" 2>&1)"; then
-              return 1
-            fi
-            if is_absent_error "${insp_err}"; then
-              return 0
-            fi
-            return 1
+          is_valid_temp_target() {
+            local target=$1
+            [[ "${target%/*}" == "$RUNNER_TEMP" ]] || return 1
+            [[ "${target##*/}" =~ ^ppu-probe-[a-z]+-${run_tag}\.[a-zA-Z0-9_-]+$ || "${target##*/}" =~ ^ppu-probe-[a-z]+\.[a-zA-Z0-9_-]+$ ]]
           }
 
-          failed_targets=()
-          for target in "${targets[@]+"${targets[@]}"}"; do
-            if ! reclaim_target "${target}"; then
-              failed_targets+=("${target}")
+          owned_ledger="${RUNNER_TEMP}/ppu-probe-owned-${run_tag}.txt"
+          temp_targets=()
+          for target in "${WHEELS_DIR:-}" "${ARTIFACT_DIR:-}" "${BISECT_DIR:-}" "${LOG_DIR:-}" "${BISECT_LOG_DIR:-}"; do
+            [[ -n "$target" ]] || continue
+            if [[ "$target" == "${GITHUB_WORKSPACE}/${WHEELS_REL:-}" ]]; then continue; fi
+            if ! is_valid_temp_target "$target"; then
+              echo '::error::Unexpected probe temp path' >&2
+              failed=1
+              continue
             fi
+            temp_targets+=("$target")
           done
-
-          cleanup_dirs=(
-            "${WHEELS_DIR:-}"
-            "${ARTIFACT_DIR:-}"
-            "${SOURCE_DIR:-}"
-            "${GIT_CONFIG_TEMP:-}"
-          )
-          if [[ "${#failed_targets[@]}" -gt 0 ]]; then
-            if [[ -n "${OWNED_CONTAINERS_FILE:-}" && ! -L "${OWNED_CONTAINERS_FILE}" ]]; then
-              (umask 077; printf '%s\n' "${failed_targets[@]}" > "${OWNED_CONTAINERS_FILE}") || true
-              cleanup_dirs+=("${BISECT_DIR:-}")
-            elif [[ -n "${BISECT_DIR:-}" && -d "${BISECT_DIR}" && ! -L "${BISECT_DIR}/owned-containers.txt" ]]; then
-              (umask 077; printf '%s\n' "${failed_targets[@]}" > "${BISECT_DIR}/owned-containers.txt") || true
-            else
-              cleanup_dirs+=("${BISECT_DIR:-}")
-            fi
-          else
-            cleanup_dirs+=("${BISECT_DIR:-}" "${OWNED_CONTAINERS_FILE:-}")
-          fi
-
-          if ! rm -rf "${cleanup_dirs[@]}" 2>/dev/null; then
-            uid="$(id -u)"
-            gid="$(id -g)"
-            for dir in "${WHEELS_DIR:-}" "${ARTIFACT_DIR:-}" "${BISECT_DIR:-}"; do
-              if [[ "${#failed_targets[@]}" -gt 0 && -z "${OWNED_CONTAINERS_FILE:-}" && "${dir}" == "${BISECT_DIR:-}" ]]; then
+          if [[ -f "$owned_ledger" && ! -L "$owned_ledger" ]]; then
+            while IFS= read -r target || [[ -n "$target" ]]; do
+              [[ -n "$target" ]] || continue
+              if ! is_valid_temp_target "$target"; then
+                echo '::error::Unexpected probe temp path in ledger' >&2
+                failed=1
                 continue
               fi
-              if [[ -n "${dir}" && -d "${dir}" ]]; then
-                docker run --rm --runtime=runc --network=none \
-                  --env NVIDIA_VISIBLE_DEVICES=void --user 0:0 \
-                  -v "${dir}:/cleanup-target" \
-                  --entrypoint chown \
-                  download.t-head.cn/docker_release/pytorch@sha256:a33a67832f7ec442c481421e94255518dd67e464406f8e610c15d2b594b21f80 \
-                  -hR -- "${uid}:${gid}" /cleanup-target >/dev/null 2>&1 || true
-              fi
-            done
-            if [[ "${#failed_targets[@]}" -gt 0 ]]; then
-              rm -rf "${cleanup_dirs[@]}" 2>/dev/null || true
-            else
-              rm -rf "${cleanup_dirs[@]}"
+              temp_targets+=("$target")
+            done < "$owned_ledger"
+          fi
+          shopt -s nullglob
+          for target in "${RUNNER_TEMP}/ppu-probe-"*"-${run_tag}."* ; do
+            [[ -n "$target" ]] || continue
+            if ! is_valid_temp_target "$target"; then
+              echo '::error::Unexpected run-scoped temp path' >&2
+              failed=1
+              continue
             fi
+            temp_targets+=("$target")
+          done
+          shopt -u nullglob
+          for target in "${temp_targets[@]+"${temp_targets[@]}"}"; do
+            [[ -n "$target" ]] || continue
+            remove_target "$target"
+          done
+          if [[ -e "$owned_ledger" || -L "$owned_ledger" ]]; then
+            remove_target "$owned_ledger"
           fi
 
-          if [[ "${#failed_targets[@]}" -gt 0 ]]; then
-            printf 'Failed to confirm removal of owned PPU container(s): %s\n' "${failed_targets[*]}" >&2
-            exit 1
+          rel_targets=()
+          for rel in "${SOURCE_REL:-}" "${TRUSTED_REL:-}" "${WHEELS_REL:-}" "${UPSTREAM_REL:-}" "${CURSOR_REL:-}"; do
+            [[ -n "$rel" ]] || continue
+            if [[ ! "$rel" =~ ^\.ppu-[a-z0-9-]+-[0-9]+-[0-9]+$ || "$rel" != .ppu-probe-*-"${run_tag}" ]]; then
+              echo '::error::Unexpected probe staging path' >&2
+              failed=1
+              continue
+            fi
+            rel_targets+=("$rel")
+          done
+          if [[ "${RUNTIME_OUTCOME:-success}" != "success" ]]; then
+            for stem in source trusted wheels upstream cursor; do
+              cand=".ppu-probe-${stem}-${run_tag}"
+              if [[ -e "${GITHUB_WORKSPACE}/${cand}" || -L "${GITHUB_WORKSPACE}/${cand}" ]]; then
+                rel_targets+=("$cand")
+              fi
+            done
           fi
+          for rel in "${rel_targets[@]+"${rel_targets[@]}"}"; do
+            remove_target "${GITHUB_WORKSPACE}/${rel}"
+          done
+          if (( failed )); then exit 1; fi
 
   rc-pin-ut:
     name: RC PPU pin unit tests
@@ -1077,6 +1716,8 @@ jobs:
       needs.build.result == 'success' &&
       needs.cpu-fast-check.result == 'success'
     uses: ./.github/workflows/_ppu-recipe-model-sanity.yaml
+    secrets:
+      PPU_CI_MANIFEST_PULL_AUTH: ${{ secrets.PPU_CI_MANIFEST_PULL_AUTH }}
     permissions:
       contents: read
       actions: read
@@ -1085,119 +1726,13 @@ jobs:
       build_run_id: ${{ github.run_id }}
       vllm_ref: ${{ needs.route.outputs.target_sha }}
 
-  rc-ops-select:
-    name: RC PPU operator test selection
-    needs: [route, build, cpu-fast-check]
-    if: >-
-      needs.route.outputs.selected_gear == 'rc_qualify' &&
-      needs.route.outputs.target_sha != '' &&
-      inputs.ops_image != '' &&
-      needs.build.result == 'success' &&
-      needs.cpu-fast-check.result == 'success'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    outputs:
-      matrix: ${{ steps.select.outputs.matrix }}
-      has_tests: ${{ steps.select.outputs.has_tests }}
-      runtime_image: ${{ steps.select.outputs.runtime_image }}
-      selection_artifact: ${{ steps.select.outputs.selection_artifact }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: ppu-wheels-${{ github.run_id }}
-          path: ops-wheels
-          run-id: ${{ github.run_id }}
-          github-token: ${{ github.token }}
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: ppu-build-diagnostics-${{ github.run_id }}
-          path: ops-build-diagnostics
-          run-id: ${{ github.run_id }}
-          github-token: ${{ github.token }}
-
-      - name: Generate full RC operator test selection
-        id: select
-        env:
-          BUILD_IMAGE: ${{ needs.build.outputs.image }}
-          OPS_IMAGE_OVERRIDE: ${{ inputs.ops_image }}
-          EXPECTED_VLLM_COMMIT: ${{ needs.route.outputs.target_sha }}
-        run: |
-          mkdir -p ops-selection
-          RUNTIME_IMAGE="$(python3 - <<'PY'
-          import json, os
-          from pathlib import Path
-          from scripts.ci.ppu_ops_select import (
-              collect_changes,
-              digest_image,
-              github_outputs,
-              validate_config,
-              validate_environment,
-              write_json,
-          )
-          root = Path.cwd()
-          env_cfg = json.loads((root / "scripts/ci/ppu_ops_environment.json").read_bytes())
-          validate_config(json.loads((root / "scripts/ci/ppu_ops_tests.json").read_bytes()), root)
-          validate_environment(env_cfg)
-          runtime = digest_image(os.environ["OPS_IMAGE_OVERRIDE"])
-          github_outputs({"runtime_image": runtime})
-          write_json("ops-selection/changes.json", collect_changes(root, None, None, os.environ["GITHUB_SHA"]))
-          print(runtime)
-          PY
-          )"
-          cp scripts/ci/ppu_ops_tests.json scripts/ci/ppu_ops_environment.json ops-selection/
-          python3 scripts/ci/ppu_ops_select.py select --repo . \
-            --config ops-selection/ppu_ops_tests.json \
-            --environment ops-selection/ppu_ops_environment.json \
-            --changes ops-selection/changes.json \
-            --build-manifest ops-build-diagnostics/build-manifest.txt \
-            --wheel-manifest ops-wheels/wheel-manifest.json \
-            --build-run-id "${GITHUB_RUN_ID}" \
-            --build-image "${BUILD_IMAGE}" \
-            --runtime-image "${RUNTIME_IMAGE}" \
-            --expected-vllm-commit "${EXPECTED_VLLM_COMMIT}" \
-            --scope full \
-            --output ops-selection/selection.json
-          printf 'selection_artifact=ppu-ops-selection-%s-%s\n' "${GITHUB_RUN_ID}" "${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ steps.select.outputs.selection_artifact }}
-          path: ops-selection/
-          if-no-files-found: error
-          retention-days: 14
-
-  rc-ops-tests:
-    name: RC PPU operator qualification
-    needs: [route, build, rc-ops-select]
-    if: >-
-      needs.route.outputs.selected_gear == 'rc_qualify' &&
-      needs.rc-ops-select.result == 'success' &&
-      needs.rc-ops-select.outputs.has_tests == 'true'
-    uses: ./.github/workflows/_ppu-ops-tests.yaml
-    permissions:
-      contents: read
-      actions: read
-    with:
-      build_run_id: ${{ github.run_id }}
-      matrix: ${{ needs.rc-ops-select.outputs.matrix }}
-      selection_artifact: ${{ needs.rc-ops-select.outputs.selection_artifact }}
-      build_image: ${{ needs.build.outputs.image }}
-      expected_vllm_commit: ${{ needs.route.outputs.target_sha }}
-      image: ${{ needs.rc-ops-select.outputs.runtime_image }}
-
   daily-pin-bump:
     name: Open or update daily verified-pin PR
     needs: route
     if: >-
       needs.route.outputs.selected_gear == 'daily_pin_bump' &&
       needs.route.outputs.target_sha != ''
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 15
     permissions:
       contents: write
@@ -1408,7 +1943,7 @@ jobs:
 
   publish-and-triage:
     name: Publish allowlisted summary & dual-track triage
-    if: always()
+    if: ${{ always() && (github.event_name != 'schedule' || vars.PPU_UPSTREAM_CANARY_SCHEDULE_DISABLED != 'true') }}
     needs:
       - route
       - build
@@ -1417,10 +1952,13 @@ jobs:
       - rc-pin-ut
       - rc-fast-sanity
       - rc-model-sanity
-      - rc-ops-select
-      - rc-ops-tests
       - daily-pin-bump
-    runs-on: ubuntu-latest
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 15
     permissions:
       contents: read
@@ -1445,7 +1983,6 @@ jobs:
           SELECTED_GEAR: ${{ needs.route.outputs.selected_gear || 'probe' }}
           RUN_CPU: ${{ needs.route.outputs.run_cpu || 'false' }}
           RUN_PPU: ${{ needs.route.outputs.run_ppu || 'false' }}
-          OPS_IMAGE: ${{ inputs.ops_image || '' }}
         uses: actions/github-script@v7
         with:
           script: |
@@ -1652,10 +2189,6 @@ jobs:
                   required.add("RC PPU pin unit tests");
                   required.add("RC PPU recipe fast sanity");
                   required.add("RC PPU recipe model sanity");
-                  if ((process.env.OPS_IMAGE || "").trim()) {
-                    required.add("RC PPU operator test selection");
-                    required.add("RC PPU operator qualification");
-                  }
                 } else if (runPpu) {
                   required.add("PPU 1-card sliding-window smoke & bisect");
                 }
@@ -1752,7 +2285,6 @@ jobs:
           PPU_SKIP_REASON: ${{ needs.route.outputs.ppu_skip_reason || 'none' }}
           HAS_ROUTE_CURSOR: ${{ needs.route.outputs.has_route_cursor || 'false' }}
           HAS_NEWER_EXTERNAL_CURSOR: ${{ steps.latest_cursor.outputs.has_newer_external_cursor || 'false' }}
-          OPS_IMAGE: ${{ inputs.ops_image || '' }}
           BUILD_IMAGE: ${{ needs.build.outputs.image || '' }}
           ROUTE_RESULT: ${{ needs.route.result }}
           BUILD_RESULT: ${{ needs.build.result }}
@@ -1763,8 +2295,6 @@ jobs:
           RC_PIN_RESULT: ${{ needs.rc-pin-ut.result }}
           RC_FAST_RESULT: ${{ needs.rc-fast-sanity.result }}
           RC_MODEL_RESULT: ${{ needs.rc-model-sanity.result }}
-          RC_OPS_SELECT_RESULT: ${{ needs.rc-ops-select.result }}
-          RC_OPS_RESULT: ${{ needs.rc-ops-tests.result }}
           BUMP_RESULT: ${{ needs.daily-pin-bump.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           GITHUB_TOKEN: ${{ github.token }}
@@ -1787,7 +2317,6 @@ jobs:
             --run-cpu "${RUN_CPU}" \
             --run-ppu "${RUN_PPU}" \
             --ppu-skip-reason "${PPU_SKIP_REASON}" \
-            --ops-image "${OPS_IMAGE}" \
             --route-result "${ROUTE_RESULT}" \
             --build-result "${BUILD_RESULT}" \
             --cpu-result "${CPU_RESULT}" \
@@ -1797,8 +2326,6 @@ jobs:
             --rc-pin-result "${RC_PIN_RESULT}" \
             --rc-fast-result "${RC_FAST_RESULT}" \
             --rc-model-result "${RC_MODEL_RESULT}" \
-            --rc-ops-select-result "${RC_OPS_SELECT_RESULT}" \
-            --rc-ops-result "${RC_OPS_RESULT}" \
             --bump-result "${BUMP_RESULT}" \
             --github-output "${resolved_env}" >/dev/null
           # shellcheck disable=SC1090

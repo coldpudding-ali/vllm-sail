@@ -66,7 +66,7 @@ TOL: dict[str, tuple[float, float]] = {
 # ``("bf16", "cap80")`` covers the ACEXT fused MoE on ZW-810E.  Its expert
 # GEMMs accumulate the ``K`` reduction in bf16 rather than fp32, which leaves a
 # reproducible noise floor on top of the ordinary bf16 rounding band.  Measured
-# on swu113 over the six ``MOE_CASES`` of ``test_acext_moe_numeric.py`` the
+# on a Zhenwu 810E development box over the six ``MOE_CASES`` of ``test_acext_moe_numeric.py`` the
 # worst deviation was 3.268x the shared ``TOL["bf16"]`` band, so 3.5 keeps ~7%
 # head-room over that measurement while still rejecting a structural error (a
 # wrong expert, a wrong reduction axis or a dropped routing weight moves the

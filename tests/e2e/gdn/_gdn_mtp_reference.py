@@ -26,6 +26,7 @@ def gdn_mtp_reference(
     scale: float,
     norm_eps: float,
     output_gate_activation: str,
+    beta_scale: float = 1.0,
 ) -> torch.Tensor:
     """Return gated output and update each positive destination state slot."""
     _, value_heads, value_dim, key_dim = state.shape
@@ -41,7 +42,7 @@ def gdn_mtp_reference(
     k = k.repeat_interleave(value_heads // key_heads, dim=1)
     v = v.reshape(-1, value_heads, value_dim)
     decay = torch.exp(-A_log.float().exp() * F.softplus(a.float() + dt_bias.float()))
-    beta = b.float().sigmoid()
+    beta = b.float().sigmoid() * beta_scale
     if output_gate_activation == "silu":
         gate = F.silu(output_gate.float())
     elif output_gate_activation == "sigmoid":

@@ -26,7 +26,7 @@ jobs:
   prepare:
     # Keep the workflow definition trusted while allowing a different source branch.
     if: github.repository == 'vllm-project/vllm-sail' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
     timeout-minutes: 5
     outputs:
       sha: ${{ steps.source.outputs.sha }}
@@ -77,7 +77,7 @@ jobs:
   downloads:
     name: Wheel download directory
     needs: [prepare, build, publish]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:
       - name: Show wheel downloads and source identity

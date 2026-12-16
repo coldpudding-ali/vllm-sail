@@ -14,8 +14,8 @@ import pytest
 from tests.support.source import function
 
 
-@pytest.fixture
-def kernel(monkeypatch):
+@pytest.fixture(params=["split", "legacy"])
+def kernel(monkeypatch, request):
     def module(name, **attributes):
         value = ModuleType(name)
         value.__dict__.update(attributes)
@@ -28,15 +28,6 @@ def kernel(monkeypatch):
     dependencies = {
         "vllm.config": dict(get_current_vllm_config=Mock(spec=[])),
         "vllm.logger": dict(init_logger=lambda _: Mock(spec=["debug"])),
-        "vllm.model_executor.kernels.linear.scaled_mm.BlockScaledMMLinearKernel": dict(
-            Fp8BlockScaledMMLinearKernel=base,
-        ),
-        "vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel": dict(
-            FP8ScaledMMLinearKernel=base,
-            FP8ScaledMMLinearLayerConfig=object,
-            Int8ScaledMMLinearKernel=base,
-            Int8ScaledMMLinearLayerConfig=object,
-        ),
         "vllm.model_executor.layers.quantization.input_quant_fp8": dict(
             QuantFP8=object
         ),
@@ -75,6 +66,36 @@ def kernel(monkeypatch):
             )
         },
     }
+    linear = "vllm.model_executor.kernels.linear"
+    if request.param == "split":
+        module(f"{linear}.fp8.base", Fp8LinearKernel=base, Fp8LinearLayerConfig=object)
+        module(f"{linear}.fp8.block_base", Fp8BlockLinearKernel=base)
+        module(
+            f"{linear}.int8.base", Int8LinearKernel=base, Int8LinearLayerConfig=object
+        )
+    else:
+        for parent in (
+            "vllm",
+            "vllm.model_executor",
+            "vllm.model_executor.kernels",
+            linear,
+        ):
+            if parent not in sys.modules:
+                module(parent)
+            monkeypatch.setattr(sys.modules[parent], "__path__", [], raising=False)
+        monkeypatch.delitem(sys.modules, f"{linear}.fp8", raising=False)
+        monkeypatch.delitem(sys.modules, f"{linear}.fp8.base", raising=False)
+        module(
+            f"{linear}.scaled_mm.BlockScaledMMLinearKernel",
+            Fp8BlockScaledMMLinearKernel=base,
+        )
+        module(
+            f"{linear}.scaled_mm.ScaledMMLinearKernel",
+            FP8ScaledMMLinearKernel=base,
+            FP8ScaledMMLinearLayerConfig=object,
+            Int8ScaledMMLinearKernel=base,
+            Int8ScaledMMLinearLayerConfig=object,
+        )
     for name, attributes in dependencies.items():
         module(name, **attributes)
     triton = module(
@@ -284,6 +305,7 @@ def test_int8_initialization_uses_only_int8_registry(
         "init_int8_linear_kernel",
         {
             "Int8ScaledMMLinearLayerConfig": SimpleNamespace,
+            "Int8LinearLayerConfig": SimpleNamespace,
             "LinearKernelOracle": SimpleNamespace(
                 maybe_skip_for_requantization_source=lambda: False
             ),

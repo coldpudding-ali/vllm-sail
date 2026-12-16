@@ -1,6 +1,6 @@
 schema_version: ppu-test-policy/v1
 model_id: zai-org/GLM-5.3-Flash
-recipe: tests/ppu/recipes/zai-org/GLM-5.3-Flash.yaml
+recipe: recipes/models/zai-org/GLM-5.3-Flash.yaml
 hardware: zhenwu_m890
 tiers:
   fast_sanity:

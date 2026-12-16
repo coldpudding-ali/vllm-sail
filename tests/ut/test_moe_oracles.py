@@ -78,6 +78,8 @@ def moe_source_boundary(modules, upstream_source_root):
             activation="silu",
             has_hash_routing=False,
             require_decomposed_backend=False,
+            require_partial_expert_execution=False,
+            require_routing_replay_capture=False,
             routing_method="topk",
             router_logits_dtype=None,
             hidden_dim=128,
@@ -552,6 +554,7 @@ def test_wna16_bound_maker_uses_shared_format_guard_before_expert_construction(
         ("int4_emulation_moe", "Int4EmulationTritonExperts"),
         ("rdna3_moe", "Rdna3WNA16Experts"),
         ("rdna3_int4_int8_moe", "Rdna3Int4Int8Experts"),
+        ("rocm_aiter_moe", "AiterInt4Experts"),
         ("xpu_moe", "XPUExpertsWNA16"),
         ("zentorch_moe", "ZentorchExpertsWNA16"),
     ):
@@ -649,6 +652,7 @@ def nvfp4_factory_boundary(moe_source_boundary):
     )
     allowed = frozenset(backend[element.attr] for element in elements)
     assert {item.name for item in allowed} == {
+        "EMULATION",
         "FLASHINFER_CUTEDSL",
         "FLASHINFER_TRTLLM",
     }
@@ -2173,6 +2177,14 @@ def test_deep_gemm_experts_is_supported_config_end_to_end(
         activation_key,
         fmt,
     )
+    if not class_name.endswith("MXFP4") and deep_gemm.is_ppu_17():
+        # PPU 1.7 device probe: no DeepGEMM package line serves the INT8
+        # grouped entries here (the unified line narrows them to legacy archs,
+        # and the 2.6-line build exposes no m_grouped_gemm_int8* names), so
+        # the oracle must fail closed and route the scheme to the portable
+        # backend. Older generations keep the pre-patch acceptance verbatim.
+        assert supported is False
+        return
     assert supported is True, reason
 
     # Wrong activation format for the kernel must be rejected with a reason.

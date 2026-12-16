@@ -168,7 +168,7 @@ def test_loader_materialises_the_cross_layer_context_projection() -> None:
 
     It is a ``MergedColumnParallelLinear`` filled from every draft layer's
     ``attn.wkv`` shard, so the loader must (a) wrap the weight stream in
-    ``_duplicate_context_wkv_weights`` with the draft depth and (b) hand each
+    ``duplicate_context_wkv_weights`` with the draft depth and (b) hand each
     duplicate to the merger's loader together with its ``shard_id``. Without
     (a) the projection keeps its ``torch.empty`` contents. Without (b) the
     default loader overwrites every shard with the last one seen.
@@ -179,7 +179,7 @@ def test_loader_materialises_the_cross_layer_context_projection() -> None:
         for node in ast.walk(body)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
-        and node.func.id == "_duplicate_context_wkv_weights"
+        and node.func.id == "duplicate_context_wkv_weights"
     ]
     assert len(duplicate) == 1, "load_weights must wrap the weight stream once"
     args = duplicate[0].args
@@ -362,7 +362,8 @@ def test_duplicate_context_wkv_weights_emits_one_shard_per_layer(
     ``context_wkv_proj.<suffix>`` duplicate tagged with ``shard_id=n``.
     Out-of-range layers and every other ``mtp.<n>.*`` weight yield nothing.
     """
-    upstream = ast.parse((upstream_source_root / UPSTREAM_DSPARK).read_text())
+    helper = upstream_source_root / "vllm/models/deepseek_v4/common/spec_decode.py"
+    upstream = ast.parse(helper.read_text())
     pattern = next(
         node.value.args[0].value
         for node in upstream.body
@@ -374,8 +375,8 @@ def test_duplicate_context_wkv_weights_emits_one_shard_per_layer(
         and isinstance(node.value.args[0], ast.Constant)
     )
     duplicate = function(
-        upstream_source_root / UPSTREAM_DSPARK,
-        "_duplicate_context_wkv_weights",
+        helper,
+        "duplicate_context_wkv_weights",
         {"_CONTEXT_WKV_RE": re.compile(pattern)},
     )
 

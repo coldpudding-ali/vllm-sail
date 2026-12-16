@@ -50,6 +50,8 @@ def register() -> None:
         moe_backends,
         quant_config,
         renderers,
+        simulated_router,
+        step5_gate,
         tuned_configs,
     )
 
@@ -60,6 +62,8 @@ def register() -> None:
         linear_kernels.register()
         quant_config.register()
         renderers.register()
+        step5_gate.register()
+        simulated_router.register()
 
         # Imported last because the oracles resolve expert classes that the
         # kernel registrations above make selectable.

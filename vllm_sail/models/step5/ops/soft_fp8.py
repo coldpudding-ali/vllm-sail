@@ -38,7 +38,7 @@ from vllm.models.step5.common.ops.summary_update import (
     _update_decode_values,
 )
 from vllm.platforms import current_platform
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tl, tldevice, triton
 
 from vllm_sail import envs
 
@@ -47,7 +47,10 @@ try:
 except ImportError:  # Triton-less test environments never compile kernels.
     cuda_capability_geq = None
 
-libdevice = tl.extra.cuda.libdevice
+try:
+    libdevice = tl.extra.cuda.libdevice
+except AttributeError:  # Triton-less / placeholder environments never compile kernels.
+    libdevice = tldevice
 
 
 def indexer_fp16() -> bool:
@@ -179,10 +182,16 @@ def _indexer_norm_rope(
     EPS: tl.constexpr,
     WEIGHT_BIAS: tl.constexpr,
     NATIVE_ROPE: tl.constexpr,
+    # PPU MODIFICATION: begin — slot-first launch for the independent indexer.
+    SLOT_FIRST: tl.constexpr = False,
+    # PPU MODIFICATION: end
 ):
-    token = tl.program_id(0)
-    group = tl.program_id(1) // PAD_HEADS
-    head = tl.program_id(1) % PAD_HEADS
+    # PPU MODIFICATION: begin — slot-first launch for the independent indexer.
+    token = tl.program_id(1) if SLOT_FIRST else tl.program_id(0)
+    program_slot = tl.program_id(0) if SLOT_FIRST else tl.program_id(1)
+    # PPU MODIFICATION: end
+    group = program_slot // PAD_HEADS
+    head = program_slot % PAD_HEADS
     dim = tl.arange(0, 256)
     if (group < GROUPS) & (head < HEADS):
         x = tl.load(Q + token * Q_STRIDE + (group * HEADS + head) * 256 + dim).to(
@@ -211,14 +220,25 @@ def _indexer_norm_rope(
 
     if (head < HEADS) | (group == GROUPS):
         position = tl.load(Positions + token)
-        half = ROTARY // 2
-        partner_dim = tl.where(
-            dim < half, dim + half, tl.where(dim < ROTARY, dim - half, dim)
-        )
-        partner = tl.gather(x, partner_dim, 0)
-        phase = dim % half
-        cos = tl.load(Rope + position * ROPE_STRIDE + phase)
-        sin = tl.load(Rope + position * ROPE_STRIDE + half + phase)
+        half: tl.constexpr = ROTARY // 2
+        # PPU MODIFICATION: begin — NeoX pairs use a register flip.
+        if SLOT_FIRST:
+            groups: tl.constexpr = 256 // ROTARY
+            partner = tl.flip(x.reshape((groups, 2, half)), 1).reshape((256,))
+            phase = tl.arange(0, half)
+            cos = tl.load(Rope + position * ROPE_STRIDE + phase)
+            sin = tl.load(Rope + position * ROPE_STRIDE + half + phase)
+            cos = tl.broadcast_to(cos[None, None, :], (groups, 2, half)).reshape((256,))
+            sin = tl.broadcast_to(sin[None, None, :], (groups, 2, half)).reshape((256,))
+        else:
+            partner_dim = tl.where(
+                dim < half, dim + half, tl.where(dim < ROTARY, dim - half, dim)
+            )
+            partner = tl.gather(x, partner_dim, 0)
+            phase = dim % half
+            cos = tl.load(Rope + position * ROPE_STRIDE + phase)
+            sin = tl.load(Rope + position * ROPE_STRIDE + half + phase)
+        # PPU MODIFICATION: end
         first = x * cos.to(tl.float32)
         second = tl.where(dim < half, -partner, partner) * sin.to(tl.float32)
         if NATIVE_ROPE:
@@ -643,39 +663,220 @@ class ByteFP8Launch:
     cache the kernel stores into by value) are left alone.
     """
 
-    def __init__(self, upstream, ppu, byte_args: tuple[int, ...]):
+    def __init__(
+        self, upstream, ppu, byte_args: tuple[int, ...], *, optimize_indexer=False
+    ):
         self.upstream = upstream
         self.ppu = ppu
         self.byte_args = byte_args
+        self.optimize_indexer = optimize_indexer
         self.__name__ = getattr(upstream, "__name__", type(self).__name__)
         self.__doc__ = getattr(upstream, "__doc__", None)
+
+    @staticmethod
+    def _sm80_indexer_eligible(args, kwargs):
+        """Accept verified standalone BF16 indexer contracts; fall back for CSA/layouts."""
+        if (
+            len(args) != 35
+            or args[16]
+            or not 1024 <= args[29] <= 11264
+            or args[26] not in (4, 8)
+            or tuple(args[27:29]) != (8, 1)
+            or args[30] not in (32, 64)
+            or args[33] != 1.0
+            or kwargs.get("enable_fp_fusion", False) is not False
+        ):
+            return False
+        q, k, w = args[:3]
+        if not all(isinstance(t, torch.Tensor) for t in args[:11]):
+            return False
+        if any(t.device != q.device or not t.is_cuda for t in args[:11]):
+            return False
+        tokens, heads = args[29], args[26]
+        if (
+            q.shape != (tokens, heads * 256)
+            or k.shape != (tokens, 256)
+            or w.shape != (tokens, heads)
+            or any(t.stride(-1) != 1 for t in (q, k, w))
+            or tuple(t.stride(0) for t in (q, k, w)) != tuple(args[23:26])
+            or any(t.stride(0) < t.shape[1] for t in (q, k, w))
+            or any(args[i].dtype != torch.bfloat16 for i in (0, 1, 3, 4, 5, 6, 9))
+            or any(
+                not args[i].is_contiguous() or args[i].numel() != 256 for i in (3, 4, 5)
+            )
+            or w.dtype != torch.float32
+            or args[10].dtype != torch.float32
+            or args[8].dtype not in (torch.float16, torch.uint8)
+            or (heads == 8 and args[8].dtype == torch.uint8 and tokens < 2048)
+            or args[7].dtype not in (torch.int32, torch.int64)
+            or not args[7].is_contiguous()
+            or args[7].numel() < tokens
+            or args[6].ndim != 2
+            or args[6].stride(1) != 1
+            or args[6].stride(0) != args[31]
+            or args[6].shape[1] < args[30]
+        ):
+            return False
+        return all(
+            t.is_contiguous() and t.numel() == size
+            for t, size in zip(
+                args[8:11], (tokens * 8 * 256, tokens * 256, tokens * 8), strict=False
+            )
+        )
 
     def __getitem__(self, grid):
         byte_args = self.byte_args
 
         def run(*args, **kwargs):
+            source = args
             args = list(args)
             half = any(
                 isinstance(args[index], torch.Tensor)
                 and args[index].dtype == torch.float16
                 for index in byte_args
             )
-            if not (half or current_platform.is_ppu()):
-                return self.upstream[grid](*args, **kwargs)
+            is_ppu = current_platform.is_ppu()
+            launch_grid = grid
+            if not (half or is_ppu):
+                return self._submit_paged(
+                    self.upstream[grid], args, kwargs, source, "upstream_paged"
+                )
             for index in byte_args:
                 arg = args[index]
                 if isinstance(arg, torch.Tensor) and arg.dtype == torch.float8_e4m3fn:
                     args[index] = arg.view(torch.uint8)
-            return self.ppu[grid](*args, **kwargs)
+            # Standalone indexer launch signature at the verified vLLM pin:
+            # UPDATE_CSA, HEADS, GROUPS and ROTARY are slots 16, 26, 28 and 30.
+            # Slot-first keeps the CSA update; only per-token lacks it.
+            if (
+                self.optimize_indexer
+                and is_ppu
+                and args[26] in (4, 8)
+                and args[28] == 1
+                and args[30] in (32, 64)
+            ):
+                if (
+                    current_platform.is_device_capability(80)
+                    and envs.VLLM_SAIL_STEP5_INDEXER_PER_TOKEN
+                    and self._sm80_indexer_eligible(args, kwargs)
+                ):
+                    from vllm_sail.models.step5.ops.indexer_per_token_sm80 import (
+                        _indexer_per_token_sm80,
+                    )
+
+                    return _indexer_per_token_sm80[(args[29],)](
+                        *args[:11],
+                        args[29],
+                        *args[23:26],
+                        args[26],
+                        args[30],
+                        args[31],
+                        args[32],
+                        args[34],
+                        1,
+                        num_warps=1,
+                        enable_fp_fusion=False,
+                    )
+                # The opt-in port keeps v0.23 norm and RoPE rounding.
+                if (
+                    not args[16]
+                    and envs.VLLM_SAIL_STEP5_INDEXER_PER_TOKEN
+                    and args[29] >= 1024
+                    and args[33] == 1.0
+                    and current_platform.is_device_capability(89)
+                ):
+                    from vllm_sail.models.step5.ops.indexer_per_token import (
+                        _dsa_indexer_qknorm_rope_kernel_per_token,
+                    )
+
+                    _dsa_indexer_qknorm_rope_kernel_per_token[(args[29],)](
+                        args[0],
+                        args[1],
+                        args[7],
+                        args[3],
+                        args[4],
+                        args[5],
+                        args[6],
+                        args[8],
+                        args[9],
+                        args[2],
+                        args[10],
+                        args[25],
+                        args[23],
+                        args[24],
+                        args[31],
+                        0,
+                        0,
+                        args[29],
+                        Q_HEADS=args[26],
+                        PAD_HEADS=args[27],
+                        PROXY_DIM=256,
+                        BLOCK_D=256,
+                        ROT_DIM=args[30],
+                        HALF_ROT=args[30] // 2,
+                        EPS=args[32],
+                        Q_WEIGHT_OFFSET=args[33],
+                        BLOCK_T=1,
+                        num_warps=1,
+                    )
+                    return None
+                kwargs["num_warps"] = 1
+                kwargs["SLOT_FIRST"] = grid[0] <= 65535
+                launch_grid = (grid[1], grid[0]) if kwargs["SLOT_FIRST"] else grid
+            return self._submit_paged(
+                self.ppu[launch_grid],
+                args,
+                kwargs,
+                source,
+                "software_paged" if not half else "fp16_paged",
+            )
 
         return run
+
+    def _submit_paged(self, call, args, kwargs, source, backend):
+        if (
+            not getattr(envs, "VLLM_SAIL_NVTX_PROFILE", False)
+            or self.__name__ != "_paged_scores_sm90"
+            or len(source) != 20
+        ):
+            return call(*args, **kwargs)
+        from vllm_sail.profiling.step5_sparse import trace_call
+
+        values = dict(
+            zip(
+                ("query", "packed", "weights", "lengths", "block_table", "output"),
+                source[:6],
+                strict=False,
+            )
+        )
+        values.update(
+            max_seq_len=source[15],
+            next_n=source[16],
+            heads=source[17],
+            page_size=source[18],
+            tile=source[19],
+            num_warps=kwargs.get("num_warps", 4),
+        )
+        return trace_call(
+            "score",
+            self.__name__,
+            backend,
+            values,
+            lambda: call(*args, **kwargs),
+            scope="kernel",
+        )
 
     def __getattr__(self, name):
         return getattr(self.upstream, name)
 
 
 class DirectScoresLaunch(ByteFP8Launch):
-    """Opt-in SM89 direct scoring for supported decode geometries."""
+    """Keep the original direct path by default; enable experimental candidates only for contract-compatible calls."""
+
+    def __init__(self, upstream, ppu, byte_args, *, guarded_mtp=None):
+        super().__init__(upstream, ppu, byte_args)
+        # None follows the lazy decode mode; offline comparisons can pin a candidate.
+        self.guarded_mtp = guarded_mtp
 
     @staticmethod
     def _mtp_eligible(args):
@@ -686,8 +887,9 @@ class DirectScoresLaunch(ByteFP8Launch):
             and args[0].dtype in (torch.float8_e4m3fn, torch.uint8)
             and args[2].dtype == torch.uint8
             and args[28] == 1
-            and args[0].shape[0] // 4 in (8, 16)
-            and args[23] >= 8192
+            and args[0].shape[0] > 0
+            and args[0].shape[0] % 4 == 0
+            and args[23] > 0
         )
 
     @staticmethod
@@ -729,7 +931,7 @@ class DirectScoresLaunch(ByteFP8Launch):
         return tuple(torch.cuda.get_device_capability(q.device)) == (8, 9)
 
     @staticmethod
-    def _tuned_eligible(args):
+    def _nvtx_tuned_eligible(args):
         """Restrict the experimental launch tuning to the measured decode layout."""
         q, w, mean = args[:3]
         return (
@@ -753,26 +955,114 @@ class DirectScoresLaunch(ByteFP8Launch):
 
         return _direct_scores_resident
 
+    @staticmethod
+    def _submit(call, args, kwargs, backend, source_args=None):
+        if not getattr(envs, "VLLM_SAIL_NVTX_PROFILE", False):
+            return call(*args, **kwargs)
+        from vllm_sail.profiling.step5_sparse import trace_call
+
+        source = args if source_args is None else source_args
+        if len(source) != 30:
+            return call(*args, **kwargs)
+        names = (
+            "query",
+            "weights",
+            "mean",
+            "block_table",
+            "slots",
+            "lengths",
+            "scores",
+            "active",
+            "positions",
+            "current",
+            "context_lengths",
+            "topk_lengths",
+        )
+        values = dict(zip(names, source[:12], strict=False))
+        values.update(
+            max_seq_len=source[23],
+            heads=source[25],
+            tile=source[26],
+            workers=source[27],
+            row_groups=source[28],
+            query_len=source[29],
+            num_warps=kwargs.get("num_warps", 4),
+        )
+        impl = (
+            "_direct_scores"
+            if backend == "direct_baseline"
+            else "_direct_scores_resident"
+        )
+        return trace_call(
+            "score",
+            impl,
+            backend,
+            values,
+            lambda: call(*args, **kwargs),
+            scope="kernel",
+            pd_type="decode",
+        )
+
     def __getitem__(self, grid):
         baseline = super().__getitem__(grid)
 
         def run(*args, **kwargs):
             if not self._eligible(grid, args):
-                return baseline(*args, **kwargs)
-            guarded_mtp = envs.VLLM_SAIL_STEP5_DSA_SCORE_DECODE == "v2"
+                return self._submit(baseline, args, kwargs, "direct_baseline")
+            guarded_mtp = (
+                envs.VLLM_SAIL_STEP5_DSA_SCORE_DECODE == "v2"
+                if self.guarded_mtp is None
+                else self.guarded_mtp
+            )
             if guarded_mtp and not self._mtp_eligible(args):
-                return baseline(*args, **kwargs)
+                return self._submit(baseline, args, kwargs, "direct_baseline")
             converted = (args[0].view(torch.uint8), *args[1:])
             if guarded_mtp:
-                return self._resident_kernel()[grid](
-                    *converted, **dict(kwargs, GUARD_MTP=True)
+                tuned_workers = 0
+                if (
+                    args[21] == 8
+                    and args[23] >= 8192
+                    and kwargs.get("num_warps", 4) == 4
+                ):
+                    if grid == (2, 64) and args[22] in (2048, 1179648):
+                        tuned_workers = 4
+                    elif grid == (1, 96) and args[22] == 1179648:
+                        tuned_workers = 2
+                if tuned_workers:
+                    # Keep the 128-region write boundary while using smaller
+                    # MMA tiles for M890's interleaved decode histories.
+                    source = (*args[:26], 64, tuned_workers, *args[28:])
+                    return self._submit(
+                        self._resident_kernel()[(tuned_workers, grid[1])],
+                        (converted[0], *source[1:]),
+                        dict(kwargs, num_warps=2, GUARD_MTP=True, HEAD_MAJOR=True),
+                        "direct_mtp",
+                        source,
+                    )
+                if grid[1] == 128 and args[23] > args[26]:
+                    # This M890 row count benefits from head-major MMA when
+                    # the score buffer can span more than one region tile.
+                    kwargs = dict(kwargs, HEAD_MAJOR=True)
+                return self._submit(
+                    self._resident_kernel()[grid],
+                    converted,
+                    dict(kwargs, GUARD_MTP=True),
+                    "direct_mtp",
+                    args,
                 )
-
+            source = args
             workers = grid[0]
-            if self._tuned_eligible(args):
+            if self._nvtx_tuned_eligible(args):
                 workers = 3
                 converted = (*converted[:27], workers, *converted[28:])
+                source = (*args[:27], workers, *args[28:])
                 kwargs = dict(kwargs, num_warps=4, num_stages=1, HOIST=True, SPLIT=True)
-            return self._resident_kernel()[(workers * grid[1],)](*converted, **kwargs)
+            return self._submit(
+                self._resident_kernel()[(workers * grid[1],)],
+                converted,
+                kwargs,
+                "direct_resident",
+                source,
+            )
 
         return run

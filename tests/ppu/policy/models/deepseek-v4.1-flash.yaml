@@ -1,6 +1,6 @@
 schema_version: ppu-test-policy/v1
 model_id: deepseek-ai/DeepSeek-V4.1-Flash
-recipe: tests/ppu/recipes/deepseek-ai/DeepSeek-V4.1-Flash.yaml
+recipe: recipes/models/deepseek-ai/DeepSeek-V4.1-Flash.yaml
 hardware: zhenwu_m890
 accuracy_gate:
   method: golden_band
@@ -9,16 +9,7 @@ accuracy_gate:
   save_per_question: true
 tiers:
   light_perf:
-    groups:
-      prefill:
-        max_model_len: 102528
-        max_num_batched_tokens: 102528
-        max_num_seqs: 1
-        cases:
-          - prefill_4k=4096
-          - prefill_16k=16384
-          - prefill_64k=65536
-          - prefill_100k=102400
+    preset: prefill_light_perf
   fast_sanity:
     dummy_weights: true
     # Segmented 40-layer stack (20 encoder + 20 decoder): `auto` infers full layers via `deepseek_v41`.

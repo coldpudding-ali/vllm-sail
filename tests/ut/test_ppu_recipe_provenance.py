@@ -14,7 +14,7 @@ from tests.ut.test_ppu_wheel_manifest import make_wheels, manifest
 
 ROOT = Path(__file__).resolve().parents[2]
 ENTRYPOINT = "scripts/ci/ppu_e2e_recipe_sanity.sh"
-RECIPES = "tests/ppu/recipes"
+RECIPES = "recipes/models"
 RECIPE = f"{RECIPES}/zai-org/GLM-5.3.yaml"
 POLICY = "tests/ppu/policy/models/glm-5.3.yaml"
 CHECKOUT_SHA = "a" * 40
@@ -30,6 +30,7 @@ def run_recipe(tmp_path):
     verified_wheels = manifest.wheel_records(wheels)
     source = tmp_path / "source checkout"
     shutil.copytree(ROOT / "tests/ppu", source / "tests/ppu")
+    shutil.copytree(ROOT / "recipes", source / "recipes")
     scripts = source / "scripts/ci"
     scripts.mkdir(parents=True)
     for name in (
@@ -274,10 +275,16 @@ def test_prebuilt_image_mode_skips_wheel_install_and_records_digest(run_recipe):
     assert not any("--force-reinstall" in call for call in calls)
 
 
+@pytest.mark.parametrize("recipe_root", [RECIPES, "tests/ppu/recipes"])
 def test_trusted_entrypoint_runs_prebuilt_mode_against_older_source_tree(
-    tmp_path, run_recipe
+    tmp_path, run_recipe, recipe_root
 ):
     _, source, _, results = run_recipe
+    recipe = RECIPE.replace(RECIPES, recipe_root)
+    if recipe_root != RECIPES:
+        (source / RECIPES).rename(source / recipe_root)
+        policy = source / POLICY
+        policy.write_text(policy.read_text().replace(RECIPE, recipe))
     # Simulate an older target_ref checkout whose own scripts/ci entrypoint
     # cannot handle prebuilt-image mode; the trusted /trusted-ci entrypoint
     # runs with PPU_CI_SOURCE_ROOT pointing at the target checkout.
@@ -308,7 +315,7 @@ def test_trusted_entrypoint_runs_prebuilt_mode_against_older_source_tree(
             "WHEELS_DIR": "",
             "RESULTS_DIR": str(results),
             "MODEL_ID": "zai-org/GLM-5.3",
-            "RECIPE_PATH": RECIPE,
+            "RECIPE_PATH": recipe,
             "POLICY_PATH": POLICY,
             "PPU_RECIPE_SOURCE_SHA": CHECKOUT_SHA,
             "PPU_CI_SKIP_WHEEL_INSTALL": "true",
@@ -325,6 +332,7 @@ def test_trusted_entrypoint_runs_prebuilt_mode_against_older_source_tree(
     evidence = json.loads((results / "provenance.json").read_text())
     assert evidence["install_mode"] == "prebuilt_image"
     assert evidence["runtime_image_digest"] == image_digest
+    assert evidence["recipe"]["path"] == recipe
     recorded = {entry["path"]: entry["sha256"] for entry in evidence["runner_sources"]}
     trusted_sha = hashlib.sha256(
         (trusted_ci / "ppu_e2e_recipe_sanity.sh").read_bytes()

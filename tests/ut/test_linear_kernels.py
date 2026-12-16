@@ -10,6 +10,7 @@ predicates behave as specified on and off PPU.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import textwrap
@@ -130,6 +131,53 @@ def test_registry_package_is_importable_without_vllm() -> None:
 
     package = importlib.import_module("vllm_sail.registry.linear_kernels")
     assert callable(package.register)
+
+
+@pytest.mark.requires_runtime
+def test_general_plugin_registers_linear_kernels_in_fresh_process(tmp_path):
+    pytest.importorskip("torch")
+    pytest.importorskip("vllm")
+    try:
+        distribution("vllm-sail")
+    except PackageNotFoundError:
+        pytest.skip("requires an installed vllm-sail distribution")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            textwrap.dedent("""
+                import sys
+                from ast import literal_eval
+                from vllm.plugins import load_general_plugins
+
+                load_general_plugins()
+
+                from vllm.model_executor.kernels import linear
+                from vllm.platforms.interface import PlatformEnum
+                from vllm_sail import register_out_of_tree
+
+                registries = {}
+                for name, expected in literal_eval(sys.argv[1]).items():
+                    candidates = getattr(linear, name)[PlatformEnum.CUDA]
+                    actual = [cls.__name__ for cls in candidates]
+                    assert actual[:len(expected)] == expected, actual
+                    assert all(actual.count(cls) == 1 for cls in expected), actual
+                    registries[name] = tuple(candidates)
+
+                register_out_of_tree()
+                register_out_of_tree()
+                for name, expected in registries.items():
+                    assert tuple(getattr(linear, name)[PlatformEnum.CUDA]) == expected
+            """),
+            repr(_EXPECTED_FIRST),
+        ],
+        cwd=tmp_path,
+        env={**os.environ, "VLLM_PLUGINS": "ppu"},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("loader_error", ["OSError", "ImportError"])
@@ -323,15 +371,13 @@ def test_int8_and_cutlass_can_implement_accept_every_config(kernels) -> None:
     ],
 )
 @pytest.mark.requires_runtime
+@pytest.mark.parametrize("deep_gemm", [False, True])
 def test_fp8_registry_selects_kernel_for_scale_granularity(
-    monkeypatch, kernels, activation_key, weight_key, expected
+    monkeypatch, kernels, activation_key, weight_key, expected, deep_gemm
 ) -> None:
-    """Tensor and channel scales use the PPU DeepGEMM adapter."""
+    """Check both ordinary FP8 candidates with the real upstream selector."""
     import torch
     from vllm.config import VllmConfig, set_current_vllm_config
-    from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
-        FP8ScaledMMLinearLayerConfig,
-    )
     from vllm.model_executor.layers.quantization.utils import quant_utils
     from vllm.platforms import current_platform
 
@@ -342,12 +388,12 @@ def test_fp8_registry_selects_kernel_for_scale_granularity(
     monkeypatch.setattr(
         type(current_platform), "is_device_capability", lambda self, cap: False
     )
-    monkeypatch.setattr(ppu_kernels, "is_deep_gemm_supported", lambda: True)
+    monkeypatch.setattr(ppu_kernels, "is_deep_gemm_supported", lambda: deep_gemm)
     # Keyword-only params (e.g. block_quant) must not break the stub.
     monkeypatch.setattr(
         ppu_kernels, "should_use_deepgemm_for_fp8_linear", lambda *args, **kwargs: True
     )
-    config = FP8ScaledMMLinearLayerConfig(
+    config = ppu_kernels.Fp8LinearLayerConfig(
         activation_quant_key=getattr(quant_utils, activation_key),
         weight_quant_key=getattr(quant_utils, weight_key),
         input_dtype=torch.bfloat16,
@@ -361,7 +407,49 @@ def test_fp8_registry_selects_kernel_for_scale_granularity(
             compute_capability=89,
             quantization="fp8_w8a8",
         )
-    assert selected.__name__ == expected
+    assert selected.__name__ == (
+        expected if deep_gemm else "PPUCutlassFP8ScaledMMLinearKernel"
+    )
+
+
+@pytest.mark.requires_runtime
+@pytest.mark.parametrize("scale_attr", ["weight_scale", "weight_scale_inv"])
+def test_fp8_block_loading_keeps_the_checkpoint_scale_owner(kernels, scale_attr):
+    """Exercise the actual base constructor and block post-load lifecycle."""
+    import torch
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kFp8Dynamic128Sym,
+        kFp8Static128BlockSym,
+    )
+
+    from vllm_sail.model_executor.kernels.linear.scaled_mm import ppu
+
+    linear, _ = kernels
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(
+        torch.empty((128, 256), dtype=torch.float8_e4m3fn), requires_grad=False
+    )
+    layer.register_parameter(
+        scale_attr, torch.nn.Parameter(torch.ones((1, 2)), requires_grad=False)
+    )
+
+    with set_current_vllm_config(VllmConfig()):
+        kernel = linear.init_fp8_linear_kernel(
+            kFp8Dynamic128Sym,
+            kFp8Static128BlockSym,
+            torch.bfloat16,
+            torch.bfloat16,
+            (128, 256),
+            force_kernel=ppu.PPUCutlassFp8BlockScaledMMKernel,
+        )
+        assert type(kernel) is ppu.PPUCutlassFp8BlockScaledMMKernel
+        kernel.process_weights_after_loading(layer)
+
+    assert layer.weight.shape == (128, 256)
+    torch.testing.assert_close(getattr(layer, scale_attr), torch.ones((1, 2)))
+    other = "weight_scale" if scale_attr == "weight_scale_inv" else "weight_scale_inv"
+    assert not hasattr(layer, other)
 
 
 @pytest.mark.parametrize(

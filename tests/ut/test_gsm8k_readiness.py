@@ -58,6 +58,50 @@ def evaluator() -> Any:
     return _load_evaluator()
 
 
+@pytest.mark.parametrize(
+    ("stage", "expected"),
+    [
+        ("start_vllm_server", "server_startup_failed"),
+        ("wait_server_ready", "server_startup_failed"),
+        ("run_evalscope", "gsm8k_eval_failed"),
+        ("extract_score", "gsm8k_eval_failed"),
+        ("build_serve_argv", None),
+    ],
+)
+def test_evaluator_records_failure_at_the_point_of_failure(
+    tmp_path, monkeypatch, evaluator, stage, expected
+):
+    def fail(*args, **kwargs):
+        raise RuntimeError("private model output")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "torch",
+        types.SimpleNamespace(cuda=types.SimpleNamespace(device_count=lambda: 8)),
+    )
+    monkeypatch.setattr(evaluator, "resolve_gsm8k_dataset", lambda: "/unused/dataset")
+    monkeypatch.setattr(
+        evaluator, "start_vllm_server", lambda *args, **kwargs: (object(), None)
+    )
+    monkeypatch.setattr(evaluator, "wait_server_ready", lambda *args, **kwargs: None)
+    monkeypatch.setattr(evaluator, "SERVER_POST_READY_SLEEP", 0)
+    monkeypatch.setattr(
+        evaluator, "_ensure_launched_server_alive", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(evaluator, "run_evalscope", lambda *args, **kwargs: None)
+    monkeypatch.setattr(evaluator, "stop_server", lambda *args: None)
+    monkeypatch.setattr(evaluator, stage, fail)
+    result = tmp_path / "result.json"
+    with pytest.raises(RuntimeError, match="private model output"):
+        evaluator.run_accuracy_eval(
+            "deepseek_v4_mxfp4", chip="890p", work_dir=tmp_path, ci_result_file=result
+        )
+    if expected is None:
+        assert not result.exists()
+    else:
+        assert json.loads(result.read_text()) == {"status": expected}
+
+
 # ---------------------------------------------------------------------------
 # Fake urlopen responses + fake subprocess
 # ---------------------------------------------------------------------------

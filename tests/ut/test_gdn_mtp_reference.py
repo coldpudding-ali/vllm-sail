@@ -64,6 +64,14 @@ def test_rewind_reads_selected_slot_and_saves_every_candidate():
     assert torch.count_nonzero(output) == 0
 
 
+def test_non_unit_beta_scale_changes_candidate_state():
+    inp = _inputs()
+    inp["mixed_qkv"][0] = torch.tensor([1, 0, 1, 0, 2, 4])
+    gdn_mtp_reference(**inp, beta_scale=2.0)
+    expected_state = torch.tensor([[2.0, 0.0], [4.0, 0.0]]) / math.sqrt(1 + 1e-6)
+    torch.testing.assert_close(inp["state"][1, 0], expected_state)
+
+
 @pytest.mark.parametrize("null_slot", [0, -1])
 def test_null_source_produces_zero_output_without_any_state_write(null_slot):
     inp = _inputs(lengths=(2,), indices=((null_slot, 2),))

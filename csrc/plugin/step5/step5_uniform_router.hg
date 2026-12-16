@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <ATen/ATen.h>
+#include <ATen/cuda/CUDAGeneratorImpl.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
+#include <ATen/cuda/PhiloxUtils.cuh>
+#include <torch/library.h>
+#include <acrand_kernel.h>
+#include <hggc_runtime.h>
+#include <mutex>
+#include <optional>
+
+#include "step5_runtime.h"
+#include "step5_uniform_bounded.h"
+
+namespace step5_uniform_router {
+__host__ __device__ __forceinline__
+uint4 random4(uint64_t seed, uint64_t sequence, uint64_t offset) {
+  acrandStatePhilox4_32_10_t state;
+  acrand_init(seed, sequence, offset, &state);
+  return acrand4(&state);
+}
+
+struct RetryRandom {
+  uint64_t seed, offset;
+  __host__ __device__ __forceinline__ uint32_t operator()(uint64_t sequence) const {
+    return random4(seed, sequence, offset).x;
+  }
+};
+
+template <typename Id>
+__global__ void thread_shuffle(Id* ids, float* weights, const bool* padding,
+                              uint32_t rows, at::PhiloxCudaState philox) {
+  const uint32_t token = blockIdx.x * blockDim.x + threadIdx.x;
+  if (token >= rows) return;
+  const auto rng = at::cuda::philox::unpack(philox);
+  const uint64_t seed = std::get<0>(rng), offset = std::get<1>(rng);
+  const auto a = random4(seed, token * 2ull, offset);
+  const auto b = random4(seed, token * 2ull + 1, offset);
+  uint32_t raw[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+  const bool masked = padding && padding[token];
+#pragma unroll
+  for (uint32_t i = 0; i < 8; ++i)
+    raw[i] = bounded(raw[i], 352 - i, token, i, RetryRandom{seed, offset});
+#pragma unroll
+  for (uint32_t i = 0; i < 8; ++i) {
+    uint32_t id = raw[i];
+#pragma unroll
+    for (int j = static_cast<int>(i) - 1; j >= 0; --j)
+      id += id >= raw[j];
+    ids[token * 8 + i] = masked ? static_cast<Id>(-1) : static_cast<Id>(id);
+    weights[token * 8 + i] = masked ? 0.0f : 1.0f;
+  }
+}
+
+void uniform_random(const at::Tensor& ids, const at::Tensor& weights,
+                    const std::optional<at::Generator>& generator,
+                    const std::optional<at::Tensor>& padding) {
+  TORCH_CHECK(ids.is_cuda() && ids.is_contiguous() &&
+              (ids.scalar_type() == at::kInt || ids.scalar_type() == at::kLong),
+              "ids must be contiguous CUDA int32 or int64");
+  // Keeps token*8, retry token/slot fields and launch rounding within uint32.
+  TORCH_CHECK(ids.dim() == 2 && ids.size(1) == 8 && ids.size(0) < (1ll << 28),
+              "ids must have shape [T,8] with T < 2^28");
+  TORCH_CHECK(weights.device() == ids.device() && weights.is_contiguous() &&
+              weights.scalar_type() == at::kFloat && weights.sizes() == ids.sizes(),
+              "weights must be contiguous CUDA float32 with ids' shape/device");
+  TORCH_CHECK(generator && generator->defined(),
+              "an independent, defined generator is required");
+  TORCH_CHECK(generator->device() == ids.device(),
+              "generator must match ids' CUDA device index");
+  if (padding) {
+    TORCH_CHECK(padding->device() == ids.device() && padding->is_contiguous() &&
+                padding->scalar_type() == at::kBool && padding->dim() == 1 &&
+                padding->size(0) == ids.size(0),
+                "padding must be contiguous bool [T] on ids' device");
+  }
+  if (ids.size(0) == 0) return;
+  const c10::cuda::CUDAGuard guard(ids.device());
+  auto* gen = at::check_generator<at::CUDAGeneratorImpl>(generator);
+  at::PhiloxCudaState philox;
+  {
+    std::lock_guard<std::mutex> lock(gen->mutex_);
+    philox = gen->philox_cuda_state(4);
+  }
+  const uint32_t rows = static_cast<uint32_t>(ids.size(0));
+  const auto stream = get_current_cuda_stream(ids.get_device());
+  const bool* mask = padding ? padding->data_ptr<bool>() : nullptr;
+  constexpr uint32_t threads = 256;
+  const uint32_t blocks = (rows + threads - 1) / threads;
+  if (ids.scalar_type() == at::kInt)
+    thread_shuffle<<<blocks, threads, 0, stream>>>(
+        ids.data_ptr<int32_t>(), weights.data_ptr<float>(), mask, rows, philox);
+  else
+    thread_shuffle<<<blocks, threads, 0, stream>>>(
+        ids.data_ptr<int64_t>(), weights.data_ptr<float>(), mask, rows, philox);
+  step5_runtime::check(hggcGetLastError());
+}
+}  // namespace step5_uniform_router
+
+TORCH_LIBRARY_FRAGMENT(_ppu_C, m) {
+  m.def("step5_uniform_random(Tensor(a!) ids, Tensor(b!) weights, "
+        "Generator? generator, Tensor? padding=None) -> ()");
+}
+TORCH_LIBRARY_IMPL(_ppu_C, CUDA, m) {
+  m.impl("step5_uniform_random", &step5_uniform_router::uniform_random);
+}

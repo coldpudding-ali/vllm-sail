@@ -59,7 +59,7 @@ Key behaviors of `collect_release_context.py`:
   - `.github/vllm-main-verified.commit` and `.github/vllm-release-tag.commit`
   - `vllm_sail/envs.py` (added, removed, and default-changed runtime variables)
   - `requirements/ppu.txt`
-  - `tests/ppu/README.md`, `scripts/ci/ppu_sanity_810e.json`, `scripts/ci/ppu_sanity_890.json`, `scripts/ci/ppu_e2e_models.json`
+  - `recipes/models/`, `tests/ppu/policy/`, `tests/e2e/models/_golden/`, and legacy sanity/Nightly JSON inputs
   - `docs/user_guide/supported_features.md` and `docs/user_guide/configuration.md`
 - Accepts `--offline` to run git-only extraction without GitHub API access.
 

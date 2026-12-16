@@ -143,7 +143,7 @@ def initial_states(inp, *, eager=False):
     )
 
 
-def _run_triton(runtime, kw, state):
+def _run_triton(runtime, kw, state, beta_scale):
     heads, key_dim, value_dim = state.shape[1], state.shape[3], state.shape[2]
     key_heads = (kw["mixed_qkv"].shape[1] - heads * value_dim) // (2 * key_dim)
     tokens = kw["mixed_qkv"].shape[0]
@@ -165,6 +165,7 @@ def _run_triton(runtime, kw, state):
         num_accepted_tokens=kw["num_accepted_tokens"],
         scale=kw["scale"],
         use_qk_l2norm_in_kernel=True,
+        beta_scale=beta_scale,
     )
     return runtime.rmsnorm(
         raw.squeeze(0),
@@ -191,7 +192,7 @@ def _token_and_write_masks(inp):
 
 
 def _assert_numerical(actual, expected, label, record_property, *, relative_limit=None):
-    assert torch.isfinite(actual).all(), f"{label}: native contains NaN/Inf"
+    assert torch.isfinite(actual).all(), f"{label}: output contains NaN/Inf"
     assert torch.isfinite(expected).all(), f"{label}: reference contains NaN/Inf"
     if actual.numel() == 0:
         return
@@ -216,10 +217,12 @@ def assert_unchanged(actual, expected, label):
     ), label
 
 
-def check_round(inp, states, runtime, record_property, *, step=0, layer_entry=False):
+def check_round(
+    inp, states, runtime, record_property, *, step=0, run=None, beta_scale=1.0
+):
     kw = inp.kwargs
     before, backing_before = states.actual.clone(), states.backing.clone()
-    expected = _run_triton(runtime, kw, states.triton)
+    expected = _run_triton(runtime, kw, states.triton, beta_scale)
     guarded = torch.full(
         (kw["output_gate"].shape[0] + 2, *kw["output_gate"].shape[1:]),
         42,
@@ -228,32 +231,8 @@ def check_round(inp, states, runtime, record_property, *, step=0, layer_entry=Fa
     )
     out = guarded[1:-1]
     out.fill_(float("nan"))
-    if layer_entry:
-        layer = SimpleNamespace(
-            A_log=kw["A_log"],
-            dt_bias=kw["dt_bias"],
-            kv_cache=(None, states.actual),
-            norm=SimpleNamespace(
-                weight=kw["norm_weight"], activation=kw["output_gate_activation"]
-            ),
-            head_k_dim=DIM,
-            layer_norm_epsilon=kw["norm_eps"],
-        )
-        metadata = SimpleNamespace(
-            spec_state_indices_tensor=kw["state_indices"],
-            spec_query_start_loc=kw["cu_seqlens"],
-            num_accepted_tokens=kw["num_accepted_tokens"],
-            num_spec_decodes=len(inp.lengths),
-        )
-        runtime.layer._forward_core_decode_spec_post_conv_fused_norm(
-            layer,
-            mixed_qkv=kw["mixed_qkv"],
-            b=kw["b"],
-            a=kw["a"],
-            output_gate=kw["output_gate"],
-            core_attn_out=out,
-            attn_metadata=metadata,
-        )
+    if run is not None:
+        run(kw, states.actual, out)
         actual = out
     else:
         actual = runtime.ops.fused_gdn_decode_post_conv_mtp(
@@ -261,7 +240,9 @@ def check_round(inp, states, runtime, record_property, *, step=0, layer_entry=Fa
         )
         assert actual.data_ptr() == out.data_ptr()
     torch.cuda.synchronize()
-    assert torch.isfinite(actual).all(), "native did not write every output token"
+    assert torch.isfinite(actual).all(), (
+        "selected path did not write every output token"
+    )
     assert_unchanged(
         guarded[[0, -1]], torch.full_like(guarded[[0, -1]], 42), "output guard changed"
     )
@@ -301,7 +282,9 @@ def check_round(inp, states, runtime, record_property, *, step=0, layer_entry=Fa
             name: value.cpu() if isinstance(value, torch.Tensor) else value
             for name, value in kw.items()
         }
-        eager_output = gdn_mtp_reference(**cpu_kw, state=states.eager)
+        eager_output = gdn_mtp_reference(
+            **cpu_kw, state=states.eager, beta_scale=beta_scale
+        )
         _assert_numerical(
             actual.cpu(), eager_output, f"step{step}_eager_output", record_property
         )
@@ -313,7 +296,7 @@ def check_round(inp, states, runtime, record_property, *, step=0, layer_entry=Fa
         )
 
 
-def check_case(inp, runtime, record_property, *, eager=False, layer_entry=False):
+def check_case(inp, runtime, record_property, *, eager=False, run=None, beta_scale=1.0):
     states = initial_states(inp, eager=eager)
     counts = (
         [1] * len(inp.lengths),
@@ -326,5 +309,11 @@ def check_case(inp, runtime, record_property, *, eager=False, layer_entry=False)
     for step, accepted in enumerate(counts):
         inp.kwargs["num_accepted_tokens"].copy_(torch.tensor(accepted, device="cuda"))
         check_round(
-            inp, states, runtime, record_property, step=step, layer_entry=layer_entry
+            inp,
+            states,
+            runtime,
+            record_property,
+            step=step,
+            run=run,
+            beta_scale=beta_scale,
         )

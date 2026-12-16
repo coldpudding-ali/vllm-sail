@@ -100,11 +100,8 @@ class Fp8ConversionLinearMethod(LinearMethodBase):
             else layer.weight.data
         )
         if self.target_dtype == "int8":
-            from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
-                Int8ScaledMMLinearLayerConfig,
-            )
-
             from vllm_sail.model_executor.kernels.linear.scaled_mm.ppu import (
+                Int8LinearLayerConfig,
                 PPUInt8ScaledMMLinearKernel,
             )
 
@@ -121,7 +118,7 @@ class Fp8ConversionLinearMethod(LinearMethodBase):
                 "weight_scale", Parameter(scales, requires_grad=False)
             )
             self.kernel = PPUInt8ScaledMMLinearKernel(
-                Int8ScaledMMLinearLayerConfig(
+                Int8LinearLayerConfig(
                     is_channelwise=True,
                     is_static_input_scheme=False,
                     input_symmetric=True,

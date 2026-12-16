@@ -10,6 +10,8 @@ from collections import Counter
 
 import torch
 
+from vllm_sail.step5_sparse_cases import profiled
+
 _REJECTS = Counter()
 _SUBMISSIONS = Counter()
 _ROUTE_LOGGED = set()
@@ -18,11 +20,76 @@ _INT_MAX = 2147483647
 
 
 def compiled_op(kind):
+    if kind in ("prefill_sm80", "decode_sm80"):
+        # Zhenwu 810E runs the SM80 launchers linked into _C, not a torch op.
+        from .dsa_sm80 import compiled_op as sm80_op
+
+        return sm80_op(kind)
     # torch.ops._ppu_C is reached only through _custom_ops (its extension import
     # registers the namespace).
     from vllm_sail import _custom_ops
 
     return _custom_ops.step5_dsa_native_op(kind)
+
+
+def _submit_attention(op, kind, *args):
+    from vllm_sail import envs
+
+    if not envs.VLLM_SAIL_NVTX_PROFILE:
+        return op(*args)
+    from vllm_sail.profiling.step5_sparse import trace_call
+
+    decode = kind.startswith("decode")
+    names = (
+        (
+            "query",
+            "kv_cache",
+            "indices",
+            "block_table",
+            "positions",
+            "active",
+            "output",
+            "scale",
+            "query_len",
+            "clear_inactive",
+            "gate",
+        )
+        if decode
+        else (
+            "query",
+            "kv_cache",
+            "indices",
+            "block_table",
+            "owners",
+            "positions",
+            "tiles",
+            "output",
+            "max_seq_len",
+            "scale",
+            "query_tile",
+        )
+    )
+    values = dict(zip(names, args, strict=False))
+    impl = "step5_dsa_native_" + kind
+    sm80 = kind.endswith("_sm80")
+    branch = "native_sm80" if sm80 else "native_20261110"
+    phase = "prefill" if kind.startswith("prefill") else "decode"
+    return trace_call(
+        "attention",
+        impl,
+        branch,
+        values,
+        lambda: trace_call(
+            "attention",
+            impl,
+            branch,
+            values,
+            lambda: op(*args),
+            scope="kernel",
+            pd_type=phase,
+        ),
+        pd_type=phase,
+    )
 
 
 def reject(reason):
@@ -90,22 +157,39 @@ def record_route(kind, branch, reason, stage, context=None):
         extension=getattr(extension, "__file__", None),
         counter_scope="host routing only, not device hits",
     )
-    emit = logger.warning if branch != "native_20261110" else logger.info
+    emit = (
+        logger.info if branch in ("native_20261110", "native_sm80") else logger.warning
+    )
     emit("Step5 DSA native route (not a device hit): %s", route)
 
 
-def device_reason(device):
+def prefill_op_kind(device):
+    return (
+        "prefill_sm80"
+        if tuple(torch.cuda.get_device_capability(device)) == (8, 0)
+        else "prefill"
+    )
+
+
+def decode_op_kind(device):
+    return (
+        "decode_sm80"
+        if tuple(torch.cuda.get_device_capability(device)) == (8, 0)
+        else "decode"
+    )
+
+
+def device_reason(device, *, prefill=False):
+    """Admit both phases on cap (8, 0) and (8, 9); ``prefill`` only names the caller."""
     if torch.device(device).type != "cuda":
         return "device"
     try:
-        if tuple(torch.cuda.get_device_capability(device)) != (
-            8,
-            9,
-        ) or "890P" not in torch.cuda.get_device_name(device):
-            return "non_890p"
+        capability = tuple(torch.cuda.get_device_capability(device))
+        if capability in ((8, 0), (8, 9)):
+            return None
+        return "unsupported_capability"
     except (RuntimeError, AssertionError):
         return "device_properties"
-    return None
 
 
 def valid_scale(scale):
@@ -136,10 +220,16 @@ def candidate_reason(shape, dtype, device, block, width, scale):
         return "bf16"
     if not valid_scale(scale):
         return "scale"
-    reason = device_reason(device)
+    reason = device_reason(device, prefill=True)
     if reason is not None:
         return reason
-    return "missing_op" if compiled_op("prefill") is None else None
+    kind = prefill_op_kind(device)
+    if kind == "prefill_sm80":
+        from vllm_sail import envs
+
+        if envs.VLLM_SAIL_STEP5_DSA_PREFILL_FP8:
+            return "sm80_fp8_prefill"
+    return "missing_op" if compiled_op(kind) is None else None
 
 
 def plan_reason(metadata, n, lengths, layout, positions, slots, scale):
@@ -198,7 +288,7 @@ def _tensor_capacity_reason(t, name):
     return name + "_address_capacity" if span > (2**63 - 1) // 8 else None
 
 
-def reference_reason(q, cache, regions, table, out, *, width=None):
+def reference_reason(q, cache, regions, table, out, *, width=None, prefill=False):
     """Mirror _supports_inputs/supports_paged_attention of 20261110/ppu_sparse.py.
 
     positions is not in the reference public input table; regions=None is only for
@@ -246,14 +336,18 @@ def reference_reason(q, cache, regions, table, out, *, width=None):
     for t in (q, out):
         if t.stride(2) != 1 or t.stride(0) % 2 or t.stride(1) % 2 or t.data_ptr() % 4:
             return "query_output_alignment"
-    return device_reason(q.device)
+    return device_reason(q.device, prefill=prefill)
 
 
-def common_reason(q, cache, regions, table, pos, out, scale, *, width=None):
+def common_reason(
+    q, cache, regions, table, pos, out, scale, *, width=None, prefill=False
+):
     """Rejection model: reference admission contract + normalized positions +
     current kernel safety checks.
     """
-    reason = reference_reason(q, cache, regions, table, out, width=width)
+    reason = reference_reason(
+        q, cache, regions, table, out, width=width, prefill=prefill
+    )
     if reason:
         return reason
     # The reference prefill converts to int64/contiguous before launch; this
@@ -323,7 +417,9 @@ def prefill_reason(
     *,
     width=None,
 ):
-    reason = common_reason(q, cache, regions, table, pos, out, scale, width=width)
+    reason = common_reason(
+        q, cache, regions, table, pos, out, scale, width=width, prefill=True
+    )
     if reason:
         return reason
     if (
@@ -410,6 +506,15 @@ def request_tiles(starts, begin, end, group_rows=16):
     return [lefts, rights]
 
 
+def _upload_tiles(rows, device):
+    # Pinned async upload mirrors the per-step metadata path; a pageable
+    # torch.tensor(..., device=cuda) would copy synchronously and stall the
+    # stream every layer.
+    return (
+        torch.tensor(rows, dtype=torch.int32).pin_memory().to(device, non_blocking=True)
+    )
+
+
 class NativePrefill:
     """Prebuilt consumer keeping upstream's nine-field runtime adapter protocol."""
 
@@ -430,6 +535,7 @@ class NativePrefill:
             raise ValueError("query_tile must be one of 0/1/2/4/8")
         self.query_tile = query_tile
         self.query_shape = tuple(query_shape)
+        self.device = device
         self.region_count = region_count
         self.scale = float(scale)
         self.host_positions = tuple(int(x) for x in host_positions)
@@ -439,6 +545,7 @@ class NativePrefill:
         self._bound = None
         self._batch = None
         self._finished = False
+        self._tile_cache = None
 
     def page_metadata(self, *args, **kwargs):
         return None
@@ -448,6 +555,35 @@ class NativePrefill:
         self._batch = None
         self._next_start = 0
         self._finished = False
+
+    def _tile_tables(self, starts, n, group_rows, chunks, device):
+        """Layer-invariant tile bounds, built and uploaded once per step.
+
+        ``starts``/``n``/``group_rows``/``chunks`` are identical across the DSA
+        layers of a step (this instance is the per-step plan's consumer), so the
+        host build and the pinned H2D run once and the device tables are reused
+        by every later layer's bind.
+        """
+        key = (tuple(starts), n, group_rows, tuple(chunks))
+        if self._tile_cache is not None and self._tile_cache[0] == key:
+            return self._tile_cache[1]
+        all_tiles = _upload_tiles(request_tiles(starts, 0, n, group_rows), device)
+        chunk_tiles = []
+        begin = 0
+        for size in chunks:
+            end = begin + size
+            tiles = (
+                None
+                if self.batch_attention
+                else _upload_tiles(
+                    request_tiles(starts, begin, end, group_rows), device
+                )
+            )
+            chunk_tiles.append((begin, end, tiles))
+            begin = end
+        tables = (all_tiles, chunk_tiles)
+        self._tile_cache = (key, tables)
+        return tables
 
     def fixup_positions(self, positions):
         """Same pre-launch conversion as the reference prefill.
@@ -459,7 +595,10 @@ class NativePrefill:
     def bind(self, query, cache, table, starts, output, k_scale, v_scale):
         if self._bound is not None:
             raise RuntimeError("native prefill cannot be bound twice")
-        if compiled_op("prefill") is None:
+        reason = device_reason(query.device, prefill=True)
+        if reason is not None:
+            return reason
+        if compiled_op(prefill_op_kind(query.device)) is None:
             return "missing_op"
         n = self.query_shape[0]
         if (
@@ -494,6 +633,7 @@ class NativePrefill:
             output[:n],
             self.scale,
             width=self.region_count,
+            prefill=True,
         )
         if reason:
             return reason
@@ -502,13 +642,18 @@ class NativePrefill:
             return "context_capacity"
         if max(self.host_positions, default=-1) >= table.shape[1] * cache.shape[2]:
             return "table_capacity"
-        group_rows = 8 if n >= 8192 and query.shape[1] == 16 else 16
+        # The SM80 launcher pairs its own 8-row tiles, so 810E keeps 16-row groups.
+        group_rows = (
+            8
+            if prefill_op_kind(query.device) != "prefill_sm80"
+            and n >= 8192
+            and query.shape[1] == 16
+            else 16
+        )
         # Check the whole group before summary/selector; only a few host tiles are
         # uploaded and query/KV are never moved.
-        all_tiles = torch.tensor(
-            request_tiles(starts, 0, n, group_rows),
-            dtype=torch.int32,
-            device=query.device,
+        all_tiles, chunk_tiles = self._tile_tables(
+            starts, n, group_rows, chunks, query.device
         )
         reason = prefill_reason(
             query,
@@ -526,20 +671,7 @@ class NativePrefill:
         )
         if reason:
             return reason
-        tiled, begin = {}, 0
-        for size in chunks:
-            end = begin + size
-            tiles = (
-                None
-                if self.batch_attention
-                else torch.tensor(
-                    request_tiles(starts, begin, end, group_rows),
-                    dtype=torch.int32,
-                    device=query.device,
-                )
-            )
-            tiled[begin] = (end, tiles)
-            begin = end
+        tiled = {begin: (end, tiles) for begin, end, tiles in chunk_tiles}
         # Cache only the selections, not query/KV; separate storage keeps the reused
         # selector buffer from overwriting the previous chunk.
         batch = None
@@ -602,6 +734,7 @@ class NativePrefill:
                 self.positions[start:end],
                 output[start:end],
                 self.scale,
+                prefill=True,
             )
             if reason:
                 raise ValueError("native selection contract failed: " + reason)
@@ -623,10 +756,12 @@ class NativePrefill:
         )
         if reason:
             raise ValueError("native launch contract failed: " + reason)
-        op = compiled_op("prefill")
+        op = compiled_op(prefill_op_kind(query.device))
         if op is None:
             raise RuntimeError("native op became unavailable after binding")
-        op(
+        _submit_attention(
+            op,
+            prefill_op_kind(query.device),
             query,
             cache,
             regions,
@@ -680,29 +815,105 @@ class NativePrefill:
             )
             if reason:
                 raise ValueError("native batched launch contract failed: " + reason)
-            op = compiled_op("prefill")
+            op = compiled_op(prefill_op_kind(query.device))
             if op is None:
                 raise RuntimeError("native op became unavailable after binding")
             # Never resubmit, even after a failed launch; the outer finally releases.
             self._finished = True
-            op(
-                query,
-                cache,
-                regions,
-                table,
-                owners,
-                self.positions,
-                tiles,
-                out,
-                logical,
-                self.scale,
-                self.query_tile,
+            self._submit_batched(
+                op, query, cache, regions, table, owners, tiles, out, logical
             )
             record_submission("prefill")
         self._finished = True
 
+    def _submit_batched(
+        self, op, query, cache, regions, table, owners, tiles, out, logical
+    ):
+        return _submit_attention(
+            op,
+            prefill_op_kind(query.device),
+            query,
+            cache,
+            regions,
+            table,
+            owners,
+            self.positions,
+            tiles,
+            out,
+            logical,
+            self.scale,
+            self.query_tile,
+        )
+
+
+def fp8_prefill_request(query, cache, regions, pages, positions, kv_len, scale, out):
+    """Materialize logical K/V from one request's interleaved SAIL pages."""
+    from vllm_sail import _custom_ops
+
+    from .fp8_prefill_inputs import prepare_fp8_prefill_inputs
+
+    op = _custom_ops.step5_dsa_fp8_prefill_op()
+    if op is None:
+        raise RuntimeError("Step5 FP8 prefill requires rebuilt SAIL kernels")
+    key, value, slots = prepare_fp8_prefill_inputs(cache, pages, regions, kv_len)
+    return op(
+        query,
+        key,
+        value,
+        slots,
+        positions,
+        8,
+        kv_len,
+        scale,
+        1.0,
+        1.0,
+        1.0,
+        out,
+    )
+
+
+class NativeFP8Prefill(NativePrefill):
+    """Opt-in native FP8 consumer for BF16 D192 input and paged KV."""
+
+    def bind(self, query, cache, table, starts, output, k_scale, v_scale):
+        from vllm_sail import _custom_ops
+
+        if _custom_ops.step5_dsa_fp8_prefill_op() is None:
+            raise RuntimeError("Step5 FP8 prefill requires rebuilt SAIL kernels")
+        if not output.is_contiguous():
+            return "fp8_prefill_output"
+        reason = super().bind(query, cache, table, starts, output, k_scale, v_scale)
+        if reason is None:
+            self._request_starts = tuple(starts)
+        return reason
+
+    def _submit_batched(
+        self, op, query, cache, regions, table, owners, tiles, out, logical
+    ):
+        starts = self._request_starts
+        for request, (start, end) in enumerate(
+            zip(starts[:-1], starts[1:], strict=True)
+        ):
+            if start == end:
+                continue
+            kv_len = max(self.host_positions[start:end]) + 1
+            fp8_prefill_request(
+                query[start:end],
+                cache,
+                regions[start:end],
+                table[request],
+                self.positions[start:end],
+                kv_len,
+                self.scale,
+                out[start:end],
+            )
+
 
 def wrap_decode(original, backend, platform):
+    reference = profiled("attention", backend="upstream_triton", pd_type="decode")(
+        original
+    )
+
     def sparse_decode_attention(
         query,
         cache,
@@ -737,12 +948,20 @@ def wrap_decode(original, backend, platform):
                 if platform.is_ppu()
                 else "non_ppu"
             )
-            op = compiled_op("decode") if reason is None else None
+            kind = decode_op_kind(query.device)
+            op = compiled_op(kind) if reason is None else None
             if reason is None and op is None:
                 reason = "missing_op"
             if reason is None:
-                record_route("decode", "native_20261110", None, "dispatch")
-                op(
+                record_route(
+                    "decode",
+                    "native_sm80" if kind == "decode_sm80" else "native_20261110",
+                    None,
+                    "dispatch",
+                )
+                _submit_attention(
+                    op,
+                    kind,
                     query,
                     cache,
                     regions,
@@ -759,7 +978,7 @@ def wrap_decode(original, backend, platform):
                 return None
             reject("decode:" + reason)
             record_route("decode", "upstream", reason, "dispatch", cache_context(cache))
-        return original(
+        return reference(
             query,
             cache,
             regions,
@@ -776,4 +995,4 @@ def wrap_decode(original, backend, platform):
             gate=gate,
         )
 
-    return sparse_decode_attention
+    return profiled("attention", pd_type="decode")(sparse_decode_attention)

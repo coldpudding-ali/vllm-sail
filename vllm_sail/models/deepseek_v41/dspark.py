@@ -91,7 +91,7 @@ def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
     params_dict = dict(self.named_parameters())
     loaded_params: set[str] = set()
 
-    weights = _duplicate_context_wkv_weights(weights, len(self.model.layers))
+    weights = duplicate_context_wkv_weights(weights, len(self.model.layers))
     for name, loaded_weight in weights:
         mapped = self._remap_dspark_name(name)
         if mapped is None:

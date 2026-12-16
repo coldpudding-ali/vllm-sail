@@ -1,0 +1,38 @@
+{
+  "schema_version": 2,
+  "model": "qwen3_5_397b_a17b_w8a8_int8",
+  "chip": "810e",
+  "checkpoint": "T-HEAD/Qwen3.5-397B-A17B-W8A8-INT8",
+  "checkpoint_tail": "T-HEAD/Qwen3.5-397B-A17B-W8A8-INT8",
+  "benchmark": "gsm8k",
+  "evalscope_version": "1.14.1",
+  "dataset": {
+    "subset_list": [
+      "main"
+    ],
+    "few_shot_num": 4,
+    "few_shot_random": false,
+    "filters": {
+      "remove_until": "</think>"
+    },
+    "num_expected": 1319
+  },
+  "serving": {
+    "ppu_count": 16,
+    "config_digest": "b7f6fa12f708aa4f60f07d5cfea90e0dbe07782ac845d976a03d394eda24a4c6",
+    "preset": "prefill",
+    "variant": "w8a8_int8"
+  },
+  "generation": {
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "max_tokens": 10240
+  },
+  "score": 0.9689,
+  "score_num": 1278,
+  "tolerance": {
+    "mode": "band",
+    "abs": 0.02
+  },
+  "measured_at": "2026-12-06T16:00:17+00:00"
+}

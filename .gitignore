@@ -14,6 +14,8 @@ vllm_sail/_version.py
 # Local environments and tool caches
 .venv*/
 venv/
+/docs/user_guide/environment_variables.generated.md
+/tests/ppu/recipe-matrix.generated.md
 .cache/
 .pytest_cache/
 .ruff_cache/

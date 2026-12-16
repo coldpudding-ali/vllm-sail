@@ -20,6 +20,7 @@ Modules, and why each is import-on-install like the rest of the framework:
 * ``deepseek_v41_mega_mhc`` — routes the V4.1 Mega mHC kernel to the PPU
   DeepGEMM build, which supports Zhenwu 810E and Zhenwu M890 instead of the
   upstream SM 10.x family.
+* ``glm_moe_dsa`` — channelwise PPU MegaMoE for GLM MoE DSA and its MTP draft.
 * ``glm5_next_mtp`` — quantization support for the GLM-5.3-Flash MTP draft:
   ``SupportsQuant`` in ``Glm5NextMTP``'s bases, a ``hf_to_vllm_mapper`` that
   strips the checkpoint's tower prefix (``model.language_model.layers.N.`` ->
@@ -71,9 +72,11 @@ from vllm_sail.patch.enhancement.models import (
     deepseek_v41_engram,  # noqa: F401
     deepseek_v41_indexer,  # noqa: F401
     deepseek_v41_mega_mhc,  # noqa: F401
+    glm_moe_dsa,  # noqa: F401
     glm5_next,  # noqa: F401
     glm5_next_indexer,  # noqa: F401
     glm5_next_mtp,  # noqa: F401
+    hy_v4_flash,  # noqa: F401
     kimi_k25_processor,  # noqa: F401
     kimi_k3,  # noqa: F401
     kimi_k3_dsa_indexer,  # noqa: F401
@@ -83,6 +86,7 @@ from vllm_sail.patch.enhancement.models import (
     moe_marlin_gate,  # noqa: F401
     qwen3_moe,  # noqa: F401
     qwen3_next,  # noqa: F401
+    qwen4_exp_cutedsl,  # noqa: F401
     qwen4_exp_mega_moe,  # noqa: F401
     qwen4_exp_qsa,  # noqa: F401
     qwen4_exp_qsa_fp4,  # noqa: F401

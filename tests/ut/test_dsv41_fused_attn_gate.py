@@ -4,10 +4,8 @@
 CPU-only tier: no torch, no vLLM, no device. Covers the three pieces of
 PR#229 that are decidable without a kernel:
 
-* ``vllm_sail.envs`` parsing of the three new switches
-  (``VLLM_SAIL_FUSED_NORM_ROPE_ATTN`` / ``VLLM_SAIL_PPU_KV_MXFP8`` /
-  ``VLLM_SAIL_PPU_KV_NVFP4``) including their auto-derived ``VLLM_PPU_*``
-  aliases and SAIL precedence;
+* Lazy parsing and legacy aliases for the main, NVFP4 and output-scale switches; INT8 weights always use integer KV,
+  while non-INT8 weights retain floating-point selection; DIRECT_INT_KV environment overrides are no longer recognized;
 * ``fused_gate`` in ``vllm_sail/models/deepseek_v41/flash_mla_mega_attn.py``:
   every gate branch (env, kv-record, platform, capability, the opt-in NVFP4
   capability/top-k checks, the PR#59 per-token-scale capability check, wheel
@@ -39,6 +37,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -95,11 +94,11 @@ def test_new_switches_default_off() -> None:
     """Opt-in contract: unconfigured processes keep the baseline path."""
     assert envs.VLLM_SAIL_FUSED_NORM_ROPE_ATTN is False
     assert envs.VLLM_SAIL_PPU_KV_MXFP8 is False
-    assert envs.VLLM_SAIL_PPU_KV_NVFP4 is False
     snapshot = envs.snapshot()
     assert snapshot["VLLM_SAIL_FUSED_NORM_ROPE_ATTN"] is False
     assert snapshot["VLLM_SAIL_PPU_KV_MXFP8"] is False
     assert snapshot["VLLM_SAIL_PPU_KV_NVFP4"] is False
+    assert "VLLM_SAIL_MEGA_ATTN_DIRECT_INT_KV" not in snapshot
 
 
 @pytest.mark.parametrize(
@@ -161,7 +160,38 @@ def gate(modules, monkeypatch):
         info_once=lambda msg, *a: logs.append((msg, a)),
         warning_once=lambda msg, *a: warnings.append((msg, a)),
     )
-    modules("torch")
+    probe_calls = []
+    allocations = []
+    synchronizations = []
+
+    class Tensor:
+        def __init__(self, shape, dtype, device):
+            self.shape, self.dtype, self.device = shape, dtype, device
+
+        def __setitem__(self, key, value):
+            pass
+
+    def allocate(shape, *, dtype, device):
+        shape = (shape,) if isinstance(shape, int) else shape
+        allocations.append((shape, dtype, device))
+        return Tensor(shape, dtype, device)
+
+    modules(
+        "torch",
+        int8="int8",
+        int32="int32",
+        float32="float32",
+        bfloat16="bfloat16",
+        device=lambda name, index: (name, index),
+        no_grad=nullcontext,
+        ones=allocate,
+        zeros=allocate,
+        cuda=SimpleNamespace(
+            current_device=lambda: 0,
+            device=lambda index: nullcontext(),
+            synchronize=lambda index: synchronizations.append(index),
+        ),
+    )
     modules("vllm.logger", init_logger=lambda name: logger)
     modules(
         "vllm.model_executor.layers.fusion.quant_activation",
@@ -174,6 +204,7 @@ def gate(modules, monkeypatch):
     modules(
         "vllm.model_executor.layers.quantization.utils.quant_utils",
         kFp8DynamicTokenSym="kFp8DynamicTokenSym",
+        kInt8DynamicTokenSym="kInt8DynamicTokenSym",
     )
     modules(
         "vllm.models.deepseek_v41.common.ops",
@@ -191,6 +222,7 @@ def gate(modules, monkeypatch):
             num_tokens=num_tokens, n_wv_group=n_wv_group, device=device
         ),
         DeepseekV4MegaAttnAttention=type("DeepseekV4MegaAttnAttention", (), {}),
+        permute_on_load=lambda *args: None,
     )
     modules(
         "vllm.models.deepseek_v41.sparse_mla",
@@ -208,6 +240,27 @@ def gate(modules, monkeypatch):
     # default-off behaviour is asserted separately below.
     monkeypatch.setenv("VLLM_SAIL_FUSED_NORM_ROPE_ATTN", "1")
     monkeypatch.setenv("VLLM_SAIL_PPU_KV_MXFP8", "1")
+    from vllm_sail.models.deepseek_v41 import kv_mode
+
+    def set_weights(int8):
+        # Stub only the quantization predicate; test_v41_kv_mode covers the actual W8A8 export contract.
+        monkeypatch.setattr(kv_mode, "uses_int8_w8a8", lambda cfg: int8)
+
+    set_weights(False)
+
+    def init_parent(self, *args, **kwargs):
+        # Simulate the real parent reading the packed dtype during construction before allocating its cache.
+        self.kv_cache_dtype = self.packed_kv_cache_dtype
+        self.kv_mxfp8 = True
+        self.compress_ratio = 2
+        self.compressed_bytes_per_token = 288 if self._nvfp4_kv else 528
+        self.swa_cache_layer = SimpleNamespace()
+
+    monkeypatch.setattr(
+        module.PPUDeepseekV4MegaAttnAttention.__bases__[0],
+        "__init__",
+        init_parent,
+    )
 
     def set_capability(value):
         monkeypatch.setattr(
@@ -234,11 +287,51 @@ def gate(modules, monkeypatch):
                 else _REAL_FIND_SPEC(name, *a, **k)
             ),
         )
-        if state == "api":
+        if state in (
+            "api",
+            "no-int8-prefill",
+            "no-int8-decode",
+            "no-packed-int8",
+            "wrong-int8-output",
+            "wrong-int8-shape",
+            "wrong-scale-shape",
+            "wrong-scale-dtype",
+            "wrong-output-device",
+        ):
+
+            def entry(name, **kwargs):
+                granularity = kwargs["num_per_channels"]
+                probe_calls.append((name, granularity, kwargs))
+                if (
+                    state == f"no-int8-{name}"
+                    or state == "no-packed-int8"
+                    and granularity == -32
+                ):
+                    raise RuntimeError("unsupported num_per_channels")
+                data = Tensor((1, 8, 4096), "int8", kwargs["q"].device)
+                if state == "wrong-int8-output":
+                    data.dtype = "bfloat16"
+                elif state == "wrong-int8-shape":
+                    data.shape = (1, 8, 512)
+                elif state == "wrong-output-device":
+                    data.device = ("cuda", 99)
+                packed = granularity == -32
+                scale = Tensor(
+                    (1, 8, 32 if packed else 1),
+                    "int32" if packed else "float32",
+                    kwargs["q"].device,
+                )
+                if state == "wrong-scale-shape":
+                    scale.shape = (1, 8, 2)
+                elif state == "wrong-scale-dtype":
+                    scale.dtype = "bfloat16"
+                return data, scale, None
+
             modules(
                 "flash_mla",
                 fused_norm_rope_attn_rope_cast=SimpleNamespace(
-                    prefill=object(), decode=object()
+                    prefill=lambda **kwargs: entry("prefill", **kwargs),
+                    decode=lambda **kwargs: entry("decode", **kwargs),
                 ),
             )
         elif state == "no-api":
@@ -262,6 +355,10 @@ def gate(modules, monkeypatch):
         warnings=warnings,
         set_capability=set_capability,
         set_wheel=set_wheel,
+        set_weights=set_weights,
+        probe_calls=probe_calls,
+        allocations=allocations,
+        synchronizations=synchronizations,
         monkeypatch=monkeypatch,
     )
 
@@ -277,6 +374,202 @@ def test_gate_closed_by_default_without_env_opt_in(gate) -> None:
     assert (
         gate.module.PPUDeepseekV4MegaAttnAttention.is_available_for(_config()) is False
     )
+
+
+def test_integer_weights_reject_per_token_without_switching_kv(gate):
+    gate.set_weights(True)
+    gate.monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE", "1")
+    config = _config(tp=1)
+    assert gate.module._direct_int_kv(config) is True
+    ok, report = gate.module.fused_gate(config)
+    assert not ok and report.startswith("gate-direct-int-conflict:")
+
+
+@pytest.mark.parametrize(
+    "dimension",
+    [
+        "tensor_parallel_size",
+        "pipeline_parallel_size",
+        "prefill_context_parallel_size",
+        "decode_context_parallel_size",
+    ],
+)
+def test_direct_integer_gate_allows_parallelism(gate, dimension):
+    """This gate allows TP/PP/PCP/DCP; admission does not establish device verification of those topologies."""
+    gate.set_weights(True)
+    gate.set_capability(SimpleNamespace(major=8, minor=0))
+    gate.set_wheel("api")
+    config = _config(tp=1)
+    setattr(config.parallel_config, dimension, 2)
+    ok, report = gate.module.fused_gate(config)
+    assert ok, report
+    assert report.startswith("all gates open:")
+    assert "direct_int_kv=" in report
+
+
+@pytest.mark.parametrize("unsupported", ["capability", "connector", "lora"])
+def test_direct_integer_gate_rejects_unsupported_configuration(gate, unsupported):
+    gate.set_weights(True)
+    gate.set_wheel("api")
+    gate.set_capability(SimpleNamespace(major=8, minor=0))
+    config = _config(tp=1)
+    if unsupported == "capability":
+        gate.set_capability(SimpleNamespace(major=8, minor=9))
+    else:
+        setattr(
+            config,
+            "kv_transfer_config" if unsupported == "connector" else "lora_config",
+            object(),
+        )
+    ok, report = gate.module.fused_gate(config)
+    assert not ok and "gate-" in report
+
+
+@pytest.mark.parametrize("ratio", [1, 2])
+@pytest.mark.parametrize("direct", [False, True])
+def test_direct_integer_cache_spec_and_binding(
+    gate, modules, monkeypatch, ratio, direct
+):
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class Spec:
+        state_content_bytes: int = 528
+        page_size_padded: int | None = 65536
+        block_size: int = 128
+        tokens_per_state: int = ratio
+        alignment: int = 512
+
+    cls = gate.module.PPUDeepseekV4MegaAttnAttention
+    parent = cls.__bases__[0]
+    source = object()
+    typed = object()
+    calls = []
+    monkeypatch.setattr(
+        parent, "get_compressed_kv_cache_spec", lambda *a: Spec(), raising=False
+    )
+    monkeypatch.setattr(
+        parent,
+        "bind_kv_cache",
+        lambda obj, cache: setattr(obj, "kv_cache", cache),
+        raising=False,
+    )
+    modules(
+        "vllm_sail.models.deepseek_v41.ops.latent_store",
+        int_kv_cache_view=lambda cache, width: calls.append((cache, width)) or typed,
+    )
+    layer = cls.__new__(cls)
+    layer._direct_int_kv = direct
+    layer.compressed_bytes_per_token = 288 if ratio == 2 else 528
+    spec = layer.get_compressed_kv_cache_spec(object())
+    assert spec.state_content_bytes == (
+        layer.compressed_bytes_per_token if direct else 528
+    )
+    assert spec.page_size_padded == (None if direct else 65536)
+    assert (spec.block_size, spec.tokens_per_state, spec.alignment) == (128, ratio, 512)
+    layer.bind_kv_cache(source)
+    assert layer.kv_cache is (typed if direct else source)
+    assert calls == ([(source, layer.compressed_bytes_per_token)] if direct else [])
+
+
+def test_int8_weight_bf16_mirror_and_cache_are_removed(gate):
+    """Remove the INT8 BF16 comparison path; non-INT8 projections retain independent dequantization."""
+    cls = gate.module.PPUDeepseekV4MegaAttnAttention
+    assert not hasattr(cls, "_dequant_int8_wo_a")
+    for method in ("__init__", "_o_proj"):
+        body = _method_source(method)
+        assert "_dequant_int8_wo_a" not in body
+        assert "_wo_a_bf16_cache" not in body and "_wo_a_bf16_key" not in body
+
+
+def test_direct_integer_decode_never_uses_staging_or_fp_view():
+    body = _method_source("_forward_decode_direct_int")
+    assert "stage_int_kv_packed" not in body and "_mxfp8_kv_view" not in body
+    assert "mask_int_kv_indices" in body and "mask_int_kv_packed_indices" in body
+    assert "k_cache=main.unsqueeze(-2)" in body and "extra_k_cache=extra" in body
+    assert "int_kv_packed=packed_output" in body
+    decode = _method_source("_forward_decode_mega")
+    assert "_try_forward_decode_int_packed" not in decode
+    assert decode.index("_forward_decode_direct_int(") < decode.index("_mxfp8_kv_view(")
+
+
+def test_direct_integer_gate_open(gate):
+    gate.set_weights(True)
+    gate.set_capability(SimpleNamespace(major=8, minor=0))
+    gate.set_wheel("api")
+    ok, report = gate.module.fused_gate(_config(tp=1))
+    assert ok and "direct_int_kv=int8_swa_int4_ratio2" in report
+
+
+@pytest.mark.parametrize(
+    "state,stage",
+    [
+        ("no-int8-prefill", "prefill"),
+        ("no-int8-decode", "decode"),
+        ("no-packed-int8", "packed decode"),
+        ("wrong-int8-output", "prefill"),
+        ("wrong-int8-shape", "prefill"),
+        ("wrong-scale-shape", "prefill"),
+        ("wrong-scale-dtype", "prefill"),
+        ("wrong-output-device", "prefill"),
+    ],
+)
+def test_integer_startup_rejects_wheels_with_api_but_no_int8(gate, state, stage):
+    gate.set_weights(True)
+    gate.set_capability(SimpleNamespace(major=8, minor=0))
+    gate.set_wheel(state)
+    config = _config(tp=1)
+    ok, report = gate.module.fused_gate(config)
+    assert not ok and report.startswith("gate-wheel-int8:")
+    assert f"INT8 {stage} probe failed" in report
+    with pytest.raises(
+        ValueError, match="DIRECT_INT_KV startup rejected: gate-wheel-int8"
+    ):
+        gate.module.PPUDeepseekV4MegaAttnAttention(config)
+
+
+def test_integer_startup_probe_cached_by_entry_device_and_process(gate, monkeypatch):
+    gate.set_weights(True)
+    gate.set_capability(SimpleNamespace(major=8, minor=0))
+    gate.set_wheel("api")
+    config = _config(tp=1)
+    for _ in range(2):
+        assert gate.module.fused_gate(config)[0]
+    assert [(name, granularity) for name, granularity, _ in gate.probe_calls] == [
+        ("prefill", -4096),
+        ("decode", -4096),
+        ("decode", -32),
+    ]
+    assert gate.synchronizations == [0, 0, 0]
+    monkeypatch.setattr(gate.module.torch.cuda, "current_device", lambda: 1)
+    assert gate.module.fused_gate(config)[0]
+    assert gate.synchronizations[-3:] == [1, 1, 1]
+    pid = gate.module.os.getpid()
+    monkeypatch.setattr(gate.module.os, "getpid", lambda: pid + 1)
+    assert gate.module.fused_gate(config)[0]
+    gate.set_wheel("api")
+    assert gate.module.fused_gate(config)[0]
+    assert len(gate.probe_calls) == 12
+
+
+@pytest.mark.parametrize("cap", [(8, 0), (8, 9)])
+def test_float_default_keeps_mxfp8_without_device_probe(gate, cap):
+    gate.set_capability(SimpleNamespace(major=cap[0], minor=cap[1]))
+    gate.set_wheel("no-int8-prefill")
+    config = _config(tp=1, sliding_window=130)
+    ok, report = gate.module.fused_gate(config)
+    assert ok and "compressed_kv=mxfp8_528B" in report
+    layer = gate.module.PPUDeepseekV4MegaAttnAttention(config)
+    assert layer._nvfp4_kv is False and layer.compressed_bytes_per_token == 528
+    assert not gate.probe_calls and not gate.allocations
+
+
+def test_invalid_integer_topology_does_not_launch_probe(gate):
+    gate.set_weights(True)
+    gate.set_capability(SimpleNamespace(major=8, minor=0))
+    gate.set_wheel("api")
+    assert not gate.module.fused_gate(_config(heads=60))[0]
+    assert not gate.probe_calls and not gate.allocations
 
 
 def test_gate_env_switch_closes_first(gate) -> None:
@@ -310,7 +603,8 @@ def test_gate_capability_outside_ppu_sm80_sm89_closes(gate, cap) -> None:
 
 
 @pytest.mark.parametrize("cap", [(8, 0), (8, 9)])
-def test_gate_accepts_both_ppu_capabilities(gate, cap) -> None:
+def test_gate_accepts_weight_mode_on_each_supported_capability(gate, cap) -> None:
+    gate.set_weights(cap == (8, 0))
     gate.set_capability(SimpleNamespace(major=cap[0], minor=cap[1]))
     gate.set_wheel("api")
     ok, report = gate.module.fused_gate(_config())
@@ -387,16 +681,61 @@ def test_gate_reads_nested_text_config(gate) -> None:
 
 
 # ---------------------------------------------------------------------------
-# opt-in NVFP4 compressed record (VLLM_SAIL_PPU_KV_NVFP4)
+# Non-INT8 W8A8 weights retain the NVFP4/MXFP8 compressed-record choice
 # ---------------------------------------------------------------------------
 
 
-def test_gate_nvfp4_off_by_default_keeps_mxfp8_record(gate) -> None:
+@pytest.mark.parametrize("int8", [False, True])
+@pytest.mark.parametrize("raw", ["0", "1"])
+def test_gate_preserves_nvfp4_switch_but_integer_weights_take_priority(
+    gate, int8, raw
+) -> None:
+    for switch in (
+        "VLLM_SAIL_MEGA_ATTN_DIRECT_INT_KV",
+        "VLLM_PPU_MEGA_ATTN_DIRECT_INT_KV",
+        "VLLM_SAIL_PPU_KV_NVFP4",
+        "VLLM_PPU_PPU_KV_NVFP4",
+    ):
+        gate.monkeypatch.setenv(switch, raw)
+    gate.set_weights(int8)
+    gate.set_capability(SimpleNamespace(major=8, minor=0 if int8 else 9))
     gate.set_wheel("api")
     ok, report = gate.module.fused_gate(_config(sliding_window=128))
-    assert ok
-    assert "compressed_kv=mxfp8_528B" in report
-    assert gate.warnings == []
+    assert ok, report
+    expected = (
+        "int8_528B_or_int4_288B"
+        if int8
+        else ("nvfp4_288B" if raw == "1" else "mxfp8_528B")
+    )
+    assert f"compressed_kv={expected}" in report
+    layer = gate.module.PPUDeepseekV4MegaAttnAttention(_config(tp=1))
+    assert layer._direct_int_kv is int8
+    assert layer._nvfp4_kv is (not int8 and raw == "1")
+    assert layer.packed_kv_cache_dtype == (
+        "nvfp4_ds_mla" if not int8 and raw == "1" else "fp8_ds_mla"
+    )
+    assert layer.compressed_bytes_per_token == (288 if int8 or raw == "1" else 528)
+
+
+@pytest.mark.parametrize("cap", [(8, 0), (8, 9)])
+@pytest.mark.parametrize("switch", ["VLLM_SAIL_PPU_KV_NVFP4", "VLLM_PPU_PPU_KV_NVFP4"])
+@pytest.mark.parametrize("per_token", [False, True])
+def test_float_mxfp8_override_preserves_capability_and_output_scale_gates(
+    gate, cap, switch, per_token
+):
+    gate.monkeypatch.setenv(switch, "0")
+    gate.monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE", str(int(per_token)))
+    gate.set_capability(SimpleNamespace(major=cap[0], minor=cap[1]))
+    gate.set_wheel("api")
+    ok, report = gate.module.fused_gate(_config(sliding_window=130))
+    if per_token and cap == (8, 0):
+        assert not ok and report.startswith("gate-per-token-cap:")
+    else:
+        assert ok, report
+        assert "compressed_kv=mxfp8_528B" in report
+        assert (
+            "output_scale=per_token_fp32" if per_token else "output_scale=auto"
+        ) in report
 
 
 @pytest.mark.parametrize("cap", [(8, 0), (8, 9)])
@@ -417,7 +756,6 @@ def test_gate_nvfp4_requires_capability_89(gate, cap) -> None:
 
 def test_gate_nvfp4_still_requires_the_mxfp8_swa_record(gate) -> None:
     """gate-kvrecord closes first: the main cache must stay 528B."""
-    gate.monkeypatch.setenv("VLLM_SAIL_PPU_KV_NVFP4", "1")
     gate.monkeypatch.setenv("VLLM_SAIL_PPU_KV_MXFP8", "0")
     gate.set_wheel("api")
     ok, report = gate.module.fused_gate(_config(sliding_window=128))
@@ -460,33 +798,93 @@ def test_gate_nvfp4_absent_window_does_not_close(gate) -> None:
     assert ok
 
 
-def test_gate_nvfp4_topk_check_is_opt_in(gate) -> None:
-    """Without the switch an odd window must not close the fused path."""
+def test_integer_weights_do_not_use_nvfp4_topk_alignment(gate) -> None:
+    """Integer KV does not inherit floating-point FP4 topk alignment requirements."""
+    gate.set_weights(True)
+    gate.set_capability(SimpleNamespace(major=8, minor=0))
     gate.set_wheel("api")
     ok, report = gate.module.fused_gate(_config(sliding_window=130))
     assert ok
-    assert "compressed_kv=mxfp8_528B" in report
+    assert "compressed_kv=int8_528B_or_int4_288B" in report
 
 
-def test_packed_kv_cache_dtype_follows_nvfp4_switch(gate) -> None:
+def test_packed_kv_cache_dtype_is_fixed_at_construction(gate) -> None:
     cls = gate.module.PPUDeepseekV4MegaAttnAttention
-    instance = cls()
-    assert instance.packed_kv_cache_dtype == "fp8_ds_mla"
+    gate.set_wheel("api")
+    gate.set_weights(True)
+    gate.set_capability(SimpleNamespace(major=8, minor=0))
+    integer = cls(_config(tp=1))
+    assert integer.packed_kv_cache_dtype == integer.kv_cache_dtype == "fp8_ds_mla"
+    gate.set_weights(False)
+    gate.set_capability(SimpleNamespace(major=8, minor=9))
     gate.monkeypatch.setenv("VLLM_SAIL_PPU_KV_NVFP4", "1")
-    assert instance.packed_kv_cache_dtype == "nvfp4_ds_mla"
-    gate.monkeypatch.delenv("VLLM_SAIL_PPU_KV_NVFP4")
-    gate.monkeypatch.setenv("VLLM_PPU_PPU_KV_NVFP4", "1")
-    assert instance.packed_kv_cache_dtype == "nvfp4_ds_mla"
+    fp4 = cls(vllm_config=_config())
+    assert fp4.packed_kv_cache_dtype == fp4.kv_cache_dtype == "nvfp4_ds_mla"
+    # The switch affects only newly constructed non-INT8 layers; existing caches must not be reinterpreted.
+    gate.monkeypatch.setenv("VLLM_SAIL_MEGA_ATTN_DIRECT_INT_KV", "1")
     gate.monkeypatch.setenv("VLLM_SAIL_PPU_KV_NVFP4", "0")
-    assert instance.packed_kv_cache_dtype == "fp8_ds_mla"
-
-
-def test_nvfp4_opt_in_warns_about_accuracy_and_block_stride(gate) -> None:
-    cls = gate.module.PPUDeepseekV4MegaAttnAttention
-    cls()
-    assert gate.warnings == []
+    fp8 = cls(_config())
+    assert fp8.packed_kv_cache_dtype == fp8.kv_cache_dtype == "fp8_ds_mla"
+    assert fp8.compressed_bytes_per_token == 528
+    assert integer.packed_kv_cache_dtype == "fp8_ds_mla"
+    assert fp4.packed_kv_cache_dtype == "nvfp4_ds_mla"
     gate.monkeypatch.setenv("VLLM_SAIL_PPU_KV_NVFP4", "1")
-    cls()
+    assert fp8.packed_kv_cache_dtype == "fp8_ds_mla"
+
+
+@pytest.mark.parametrize("int8", [False, True])
+@pytest.mark.parametrize("cap", [(8, 0), (8, 9)])
+def test_weight_default_drives_gate_and_parent_cache_allocation(gate, int8, cap):
+    from vllm_sail.models.deepseek_v41 import kv_mode
+
+    config = _config(tp=1, sliding_window=128)
+    # test_v41_kv_mode verifies the actual quantization contract; check that every entry receives the same config here.
+    gate.monkeypatch.setattr(
+        kv_mode, "uses_int8_w8a8", lambda cfg: cfg is config and int8
+    )
+    gate.set_capability(SimpleNamespace(major=cap[0], minor=cap[1]))
+    gate.set_wheel("api")
+    ok, report = gate.module.fused_gate(config)
+    cls = gate.module.PPUDeepseekV4MegaAttnAttention
+    supported = not int8 or cap == (8, 0)
+    if not supported:
+        assert not ok
+        reason = "gate-direct-int-cap:" if int8 else "gate-nvfp4-cap:"
+        assert report.startswith(reason)
+        with pytest.raises(ValueError, match=reason):
+            cls(vllm_config=config)
+        return
+    assert ok, report
+    layer = cls(vllm_config=config)
+    assert layer._direct_int_kv is int8
+    assert layer._nvfp4_kv is False
+    assert layer.compressed_bytes_per_token == (288 if int8 else 528)
+    assert layer.packed_kv_cache_dtype == "fp8_ds_mla"
+    assert getattr(layer.swa_cache_layer, "_direct_int_kv", False) is int8
+    assert (
+        "direct_int_kv=int8_swa_int4_ratio2" if int8 else "compressed_kv=mxfp8_528B"
+    ) in report
+
+
+def test_nvfp4_constructor_rejects_inconsistent_allocator(gate, monkeypatch):
+    monkeypatch.setenv("VLLM_SAIL_PPU_KV_NVFP4", "1")
+    cls = gate.module.PPUDeepseekV4MegaAttnAttention
+    gate.set_wheel("api")
+
+    def wrong_allocator(layer, *args, **kwargs):
+        layer.kv_cache_dtype = "fp8_ds_mla"
+        layer.kv_mxfp8 = True
+
+    monkeypatch.setattr(cls.__bases__[0], "__init__", wrong_allocator)
+    with pytest.raises(ValueError, match="NVFP4 KV requires nvfp4_ds_mla"):
+        cls(_config())
+
+
+def test_weight_selected_nvfp4_warns_about_accuracy_and_block_stride(gate) -> None:
+    gate.monkeypatch.setenv("VLLM_SAIL_PPU_KV_NVFP4", "1")
+    cls = gate.module.PPUDeepseekV4MegaAttnAttention
+    gate.set_wheel("api")
+    cls(_config())
     assert len(gate.warnings) == 1
     msg = gate.warnings[0][0]
     assert "288B" in msg and "528B" in msg
@@ -494,12 +892,15 @@ def test_nvfp4_opt_in_warns_about_accuracy_and_block_stride(gate) -> None:
     assert "accuracy" in msg
 
 
-def test_backend_cls_unchanged_by_nvfp4_switch(gate) -> None:
-    """The record switch must not swap the backend (metadata/KV geometry)."""
+@pytest.mark.parametrize("int8", [False, True])
+def test_weight_routing_keeps_backend_metadata_geometry(gate, int8) -> None:
+    """Both KV encodings retain the same backend metadata contract."""
+    gate.set_weights(int8)
+    gate.set_capability(SimpleNamespace(major=8, minor=0 if int8 else 9))
+    gate.set_wheel("api")
     cls = gate.module.PPUDeepseekV4MegaAttnAttention
-    assert cls.backend_cls is gate.module.DeepseekV4FlashMLABackend
-    gate.monkeypatch.setenv("VLLM_SAIL_PPU_KV_NVFP4", "1")
-    assert cls.backend_cls is gate.module.DeepseekV4FlashMLABackend
+    layer = cls(_config(tp=1))
+    assert layer.backend_cls is gate.module.DeepseekV4FlashMLABackend
 
 
 def test_decode_forensics_and_record_guard_are_wired() -> None:
@@ -530,9 +931,10 @@ def test_decode_forensics_and_record_guard_are_wired() -> None:
         "decode lost the extra_kv_bytes forensic field; the run ledger can no "
         "longer prove whether the 288B NVFP4 or the 528B MXFP8 record was live"
     )
-    assert "VLLM_SAIL_PPU_KV_NVFP4" in body, (
-        "decode lost the compressed-record consistency guard"
+    assert "self.compressed_bytes_per_token" in body, (
+        "decode must check the compressed-record width pinned during construction"
     )
+    assert "VLLM_SAIL_PPU_KV_NVFP4" not in body
     prop = next(
         node
         for node in cls.body
@@ -540,14 +942,16 @@ def test_decode_forensics_and_record_guard_are_wired() -> None:
     )
     prop_body = ast.get_source_segment(source, prop) or ""
     assert '"nvfp4_ds_mla"' in prop_body and '"fp8_ds_mla"' in prop_body
-    assert "VLLM_SAIL_PPU_KV_NVFP4" in prop_body
+    assert "self._nvfp4_kv" in prop_body
+    assert "VLLM_SAIL_PPU_KV_NVFP4" not in prop_body
 
 
 def test_ppu_class_contract(gate) -> None:
     cls = gate.module.PPUDeepseekV4MegaAttnAttention
-    # backend stays FLASHMLA_SPARSE_DSV41, KV record stays fp8_ds_mla.
+    # Non-INT8 weights default to MXFP8; backend metadata stays unchanged.
     assert cls.backend_cls is gate.module.DeepseekV4FlashMLABackend
-    instance = cls()
+    gate.set_wheel("api")
+    instance = cls(_config())
     assert instance.packed_kv_cache_dtype == "fp8_ds_mla"
     # v1.1 pins: per-32 packed UE8M0 recipe, no TMA-aligned scales.
     assert instance._einsum_recipe == (1, 1, 32)
@@ -576,9 +980,14 @@ def kv_record(modules, patch_utils_module, monkeypatch):
         upstream_calls.append(1)
         return "upstream-record"
 
+    class SWACache:
+        def bind_kv_cache(self, cache):
+            self.kv_cache = cache
+
     attention_stub = modules(
         "vllm.models.deepseek_v41.attention",
         _use_v41_mxfp8_kv_record=upstream,
+        DeepseekV4SWACache=SWACache,
     )
     platform = SimpleNamespace(is_ppu=lambda: True)
     modules("vllm.platforms", current_platform=platform)
@@ -594,6 +1003,26 @@ def kv_record(modules, patch_utils_module, monkeypatch):
         marker=patch_utils_module.PATCH_MARKER,
         monkeypatch=monkeypatch,
     )
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_swa_direct_binding_is_explicit_and_keeps_source(kv_record, modules, direct):
+    source = object()
+    int_view = object()
+    calls = []
+
+    def view(cache, width):
+        calls.append((cache, width))
+        return int_view
+
+    modules("vllm_sail.models.deepseek_v41.ops.latent_store", int_kv_cache_view=view)
+    cache = kv_record.attention_stub.DeepseekV4SWACache()
+    cache._direct_int_kv = direct
+    cache.bind_kv_cache(source)
+    assert cache.kv_cache is (int_view if direct else source)
+    assert calls == ([(source, 528)] if direct else [])
+    if direct:
+        assert cache._kv_encoding == "int8_ue8m0_per32"
 
 
 def test_kv_record_non_ppu_delegates_upstream(kv_record) -> None:
@@ -733,6 +1162,91 @@ def test_selector_ppu_gate_open_returns_fused_class(selector) -> None:
     assert any("PPUDeepseekV4MegaAttnAttention" in msg for msg, _ in selector.logs)
 
 
+@pytest.mark.parametrize("int8", [False, True])
+@pytest.mark.parametrize("failure", ["gate", "foreign", "lora"])
+def test_selector_weight_routing_never_silently_falls_back(
+    selector, monkeypatch, int8, failure
+):
+    from vllm_sail.models.deepseek_v41 import kv_mode
+
+    config = _config()
+    monkeypatch.setattr(kv_mode, "uses_int8_w8a8", lambda cfg: cfg is config and int8)
+    monkeypatch.setenv("VLLM_SAIL_FUSED_NORM_ROPE_ATTN", "1")
+    monkeypatch.setenv("VLLM_SAIL_PPU_KV_MXFP8", "1")
+    if not int8:
+        monkeypatch.setenv("VLLM_SAIL_PPU_KV_NVFP4", "1")
+    assert selector.select(config) is selector.classes.ppu_fused
+    if failure == "gate":
+        selector.gate_state["result"] = (False, "gate-cap: unsupported")
+    elif failure == "foreign":
+        selector.state["selected"] = type("ForeignAttention", (), {})
+    else:
+        config.lora_config = object()
+    mode = "DIRECT_INT_KV" if int8 else "NVFP4_KV"
+    with pytest.raises(ValueError, match=f"{mode} startup rejected"):
+        selector.select(config)
+
+
+@pytest.mark.parametrize("int8", [False, True])
+def test_selector_weight_routing_does_not_affect_non_ppu(selector, monkeypatch, int8):
+    from vllm_sail.models.deepseek_v41 import kv_mode
+
+    monkeypatch.setattr(kv_mode, "uses_int8_w8a8", lambda cfg: int8)
+    selector.platform.is_ppu = lambda: False
+    monkeypatch.setenv("VLLM_SAIL_FUSED_NORM_ROPE_ATTN", "1")
+    monkeypatch.setenv("VLLM_SAIL_PPU_KV_MXFP8", "1")
+    monkeypatch.setenv("VLLM_SAIL_MEGA_ATTN_DIRECT_INT_KV", "1")
+    assert selector.select(_config()) is selector.classes.upstream_flashmla
+    assert selector.gate_state["calls"] == []
+
+
+@pytest.mark.parametrize("int8", [False, True])
+@pytest.mark.parametrize("disabled", ["FUSED_NORM_ROPE_ATTN", "PPU_KV_MXFP8"])
+def test_selector_master_switches_keep_baseline_with_old_overrides(
+    selector, monkeypatch, int8, disabled
+):
+    from vllm_sail.models.deepseek_v41 import kv_mode
+
+    monkeypatch.setattr(kv_mode, "uses_int8_w8a8", lambda cfg: int8)
+    for suffix in ("FUSED_NORM_ROPE_ATTN", "PPU_KV_MXFP8"):
+        monkeypatch.setenv("VLLM_SAIL_" + suffix, "0" if suffix == disabled else "1")
+    monkeypatch.setenv("VLLM_SAIL_MEGA_ATTN_DIRECT_INT_KV", "1")
+    monkeypatch.setenv("VLLM_SAIL_PPU_KV_NVFP4", "1")
+    selector.gate_state["result"] = (False, "gate-env: disabled")
+    assert selector.select(_config()) is selector.classes.baseline
+
+
+@pytest.mark.parametrize("int8", [False, True])
+@pytest.mark.parametrize("failure", ["gate", "foreign", "lora"])
+@pytest.mark.parametrize("prefix", ["VLLM_SAIL", "VLLM_PPU"])
+@pytest.mark.parametrize("raw", [None, "0"])
+def test_selector_nvfp4_off_keeps_float_fallback_but_not_integer_fallback(
+    selector, monkeypatch, int8, failure, prefix, raw
+):
+    from vllm_sail.models.deepseek_v41 import kv_mode
+
+    monkeypatch.setattr(kv_mode, "uses_int8_w8a8", lambda cfg: int8)
+    monkeypatch.setenv("VLLM_SAIL_FUSED_NORM_ROPE_ATTN", "1")
+    monkeypatch.setenv("VLLM_SAIL_PPU_KV_MXFP8", "1")
+    if raw is not None:
+        monkeypatch.setenv(prefix + "_PPU_KV_NVFP4", raw)
+    config = _config()
+    assert selector.select(config) is selector.classes.ppu_fused
+    expected = selector.classes.baseline
+    if failure == "gate":
+        selector.gate_state["result"] = (False, "gate-wheel: unavailable")
+    elif failure == "foreign":
+        expected = type("ForeignAttention", (), {})
+        selector.state["selected"] = expected
+    else:
+        config.lora_config = object()
+    if int8:
+        with pytest.raises(ValueError, match="DIRECT_INT_KV startup rejected"):
+            selector.select(config)
+    else:
+        assert selector.select(config) is expected
+
+
 def test_selector_ppu_gate_closed_falls_back_to_baseline(selector) -> None:
     selector.gate_state["result"] = (False, "gate-cap: capability (9,0)")
     assert selector.select(object()) is selector.classes.baseline
@@ -762,11 +1276,12 @@ def test_selector_foreign_class_never_gated(selector) -> None:
 
 @pytest.mark.upstream_source
 @pytest.mark.parametrize("lora", [False, True])
+@pytest.mark.parametrize("nvfp4", [False, True])
 @pytest.mark.parametrize(
     "backend", [None, "FLASHMLA_MEGA_ATTN_DSV41", "FLASHMLA_SPARSE"]
 )
 def test_actual_selector_lora_fallback_is_not_promoted_back_to_fused(
-    gate, selector, monkeypatch, upstream_source_root, lora, backend
+    gate, selector, monkeypatch, upstream_source_root, lora, nvfp4, backend
 ):
     from tests.support.source import function
 
@@ -803,6 +1318,7 @@ def test_actual_selector_lora_fallback_is_not_promoted_back_to_fused(
     monkeypatch.setitem(getattr(selector.select, selector.marker), target, original)
     provider = sys.modules["vllm_sail.models.deepseek_v41.flash_mla_mega_attn"]
     monkeypatch.setattr(provider, "fused_gate", gate.module.fused_gate)
+    monkeypatch.setenv("VLLM_SAIL_PPU_KV_NVFP4", str(int(nvfp4)))
     gate.set_wheel("api")
     config = _config()
     config.lora_config = object() if lora else None
@@ -812,6 +1328,13 @@ def test_actual_selector_lora_fallback_is_not_promoted_back_to_fused(
     config.parallel_config.prefill_context_parallel_size = 1
     if lora:
         assert original(config) is selector.classes.upstream_flashmla
+        if nvfp4:
+            # A fused-only encoding cannot silently switch to the baseline layout.
+            with pytest.raises(
+                ValueError, match="NVFP4_KV startup rejected: gate-lora:"
+            ):
+                selector.select(config)
+            return
     assert selector.select(config) is (
         selector.classes.baseline if lora else selector.classes.ppu_fused
     )
@@ -933,12 +1456,13 @@ def test_output_scale_args_are_read_live_not_cached(gate) -> None:
     assert gate.module._output_scale_args()["num_per_channels"] == 32
 
 
-def test_gate_closes_per_token_arm_on_sm80(gate) -> None:
+def test_gate_closes_floating_per_token_mode_on_sm80(gate) -> None:
     gate.set_wheel("api")
     gate.set_capability(SimpleNamespace(major=8, minor=0))
     gate.monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE", "1")
     ok, report = gate.module.fused_gate(_config())
     assert ok is False
+    # Default MXFP8 supports SM80; explicit float per-token output still needs SM89.
     assert report.startswith("gate-per-token-cap:")
     assert "8.9" in report
 
@@ -1109,9 +1633,11 @@ def test_both_call_sites_share_the_output_scale_args() -> None:
     """No call site may hardcode one arm's flags independently."""
     for name in ("_forward_decode_mega", "_forward_prefill_mega"):
         body = _method_source(name)
-        assert "**_output_scale_args(self._uses_channelwise_o_proj)" in body, (
-            f"{name} no longer takes the shared PR#59 output-format arguments"
+        entry = "decode" if name == "_forward_decode_mega" else "prefill"
+        assert f'**self._fused_output_args("{entry}")' in body, (
+            f"{name} no longer takes the dtype-aware output-format arguments"
         )
+        assert "self._store_attn_output(" in body
         assert "num_per_channels=" not in body, (
             f"{name} hardcodes num_per_channels; the two arms must stay "
             "selectable from one place"
@@ -1367,6 +1893,7 @@ def numerics(modules, monkeypatch):
     modules(
         "vllm.model_executor.layers.quantization.utils.quant_utils",
         kFp8DynamicTokenSym="kFp8DynamicTokenSym",
+        kInt8DynamicTokenSym="kInt8DynamicTokenSym",
     )
     modules(
         "vllm.models.deepseek_v41.common.ops",
@@ -1384,6 +1911,7 @@ def numerics(modules, monkeypatch):
             num_tokens=num_tokens, n_wv_group=n_wv_group, device=device
         ),
         DeepseekV4MegaAttnAttention=type("DeepseekV4MegaAttnAttention", (), {}),
+        permute_on_load=lambda *args: None,
     )
     modules(
         "vllm.models.deepseek_v41.sparse_mla",
@@ -1400,6 +1928,123 @@ def numerics(modules, monkeypatch):
     )
     module = load_patch("vllm_sail/models/deepseek_v41/flash_mla_mega_attn.py")
     return SimpleNamespace(module=module, torch=torch, logs=logs)
+
+
+def _fused_output_reference(torch, data, scale):
+    """Retain the original elementwise scale expansion as an independent numerical reference."""
+    if scale.dtype == torch.float32:
+        expanded = scale
+    else:
+        sf = (
+            scale.contiguous()
+            .view(torch.uint8)
+            .view(torch.float8_e8m0fnu)
+            .to(torch.float32)
+        )
+        expanded = sf.repeat_interleave(32, dim=-1)
+    return (data.to(torch.float32) * expanded).to(torch.bfloat16)
+
+
+def _fused_output_inputs(torch, tokens, groups, dim, device):
+    values = torch.arange(2 * tokens * groups * dim, device=device).reshape(
+        2 * tokens, groups, dim
+    )
+    data = ((values % 449 - 224) / 8).to(torch.float8_e4m3fn)[::2]
+    exponents = torch.arange(2 * tokens * groups * (dim // 32), device=device)
+    scale_bytes = (
+        (exponents % 40 + 100).to(torch.uint8).reshape(2 * tokens, groups, dim // 32)
+    )
+    return data, scale_bytes.view(torch.int32)[::2]
+
+
+@pytest.mark.requires_runtime
+@pytest.mark.parametrize(
+    "tokens,groups,dim", [(0, 1, 128), (1, 8, 4096), (17, 8, 4096), (128, 1, 128)]
+)
+@pytest.mark.parametrize("scale_format", ["packed", "per_token"])
+def test_fused_output_dequant_broadcast_matches_expansion(
+    numerics, monkeypatch, tokens, groups, dim, scale_format
+):
+    torch = numerics.torch
+    data, scale = _fused_output_inputs(torch, tokens, groups, dim, "cpu")
+    if scale_format == "per_token":
+        scale = (torch.arange(tokens * groups, dtype=torch.float32) % 11 + 1).reshape(
+            tokens, groups, 1
+        ) / 7
+    expected = _fused_output_reference(torch, data, scale)
+
+    def reject_expansion(*args, **kwargs):
+        raise AssertionError("Elementwise scale tensors must not be materialized")
+
+    monkeypatch.setattr(torch.Tensor, "repeat_interleave", reject_expansion)
+    actual = numerics.module._dequant_fused_output(data, scale)
+    assert actual.shape == data.shape and actual.dtype == torch.bfloat16
+    assert torch.equal(actual, expected)
+
+
+@pytest.mark.requires_runtime
+@pytest.mark.ppu
+def test_fused_output_dequant_broadcast_device_and_graph(numerics):
+    torch = numerics.torch
+    if not torch.cuda.is_available():
+        pytest.skip(
+            "Device verification is required; CPU tests do not establish Graph behavior"
+        )
+    data, scale = _fused_output_inputs(torch, 17, 8, 4096, "cuda")
+    function = numerics.module._dequant_fused_output
+    expected = _fused_output_reference(torch, data, scale)
+    assert torch.equal(function(data, scale), expected)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            function(data, scale)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = function(data, scale)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(output, expected)
+    data.copy_(torch.full(data.shape, -3.5, device="cuda").to(data.dtype))
+    scale.copy_(
+        torch.full(scale.shape + (4,), 130, dtype=torch.uint8, device="cuda")
+        .reshape(17, 8, 128)
+        .view(torch.int32)
+    )
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(output, _fused_output_reference(torch, data, scale))
+
+
+@pytest.mark.requires_runtime
+def test_mxfp8_kv_view_preserves_all_bytes_and_page_strides(numerics):
+    torch = numerics.torch
+    storage = (torch.arange(4 * 64 * 528) % 256).to(torch.uint8).reshape(4, 64, 528)
+    cache = storage[::2]
+    out = numerics.module._mxfp8_kv_view(cache)
+    assert out.dtype == torch.float8_e4m3fn
+    assert out.data_ptr() == cache.data_ptr()
+    assert out.stride() == cache.stride()
+    assert torch.equal(out.view(torch.uint8), cache)
+    assert numerics.module._mxfp8_kv_view(out) is out
+
+
+@pytest.mark.requires_runtime
+@pytest.mark.parametrize("width,dtype", [(288, "uint8"), (584, "uint8"), (528, "int8")])
+def test_mxfp8_main_view_rejects_other_encodings(numerics, width, dtype):
+    cache = numerics.torch.empty((1, 64, width), dtype=getattr(numerics.torch, dtype))
+    with pytest.raises(ValueError, match="528B MXFP8"):
+        numerics.module._mxfp8_kv_view(cache)
+
+
+def test_fused_decode_declares_main_encoding_and_retains_lengths():
+    body = _method_source("_forward_decode_mega")
+    assert "_mxfp8_kv_view(swa_kv_cache)" in body
+    assert "k_cache=float_kv_cache.unsqueeze(-2)" in body
+    assert "extra_k_cache=extra_cache" in body
+    assert "topk_length=swa_metadata.decode_swa_lens" in body
+    assert "extra_topk_length=extra_len" in body
 
 
 def _fp8_weight(torch, rows: int, cols: int):
@@ -1577,3 +2222,622 @@ def test_classifier_and_recipe_compose_on_a_per_channel_shard(numerics) -> None:
     out = module._dequant_fp8_per_channel(weight, scale)
     expected = torch.tensor([[0.5, 1.0], [6.0, 8.0]], dtype=torch.bfloat16)
     assert torch.equal(out, expected)
+
+
+# INT8 output and projection contracts; offline checks do not require torch/vLLM.
+@pytest.mark.parametrize("prefix", ["VLLM_SAIL", "VLLM_PPU"])
+@pytest.mark.parametrize("dtype", ["int8", "float8_e4m3fn", "bfloat16"])
+def test_projection_selection_ignores_removed_switch(gate, prefix, dtype):
+    """Verify offline that legacy switches cannot disable INT8 projection or change non-INT8 weight paths."""
+    gate.monkeypatch.setenv(f"{prefix}_MEGA_ATTN_INT8_WO_A", "0")
+    gate.monkeypatch.setattr(gate.module.torch, "int8", "int8", raising=False)
+    cls = gate.module.PPUDeepseekV4MegaAttnAttention
+    layer = cls.__new__(cls)
+    layer.wo_a = SimpleNamespace(weight=SimpleNamespace(dtype=dtype))
+    assert layer._use_int8_wo_a() is (dtype == "int8")
+
+
+@pytest.mark.parametrize("cap", [(8, 0), (8, 9)])
+@pytest.mark.parametrize("dtype", ["int8", "float8_e4m3fn", "bfloat16"])
+@pytest.mark.parametrize("entry", ["prefill", "decode"])
+def test_direct_int8_args_are_used_for_sm80_prefill_and_decode(gate, cap, dtype, entry):
+    gate.set_capability(SimpleNamespace(major=cap[0], minor=cap[1]))
+    gate.monkeypatch.setattr(gate.module.torch, "int8", "int8", raising=False)
+    cls = gate.module.PPUDeepseekV4MegaAttnAttention
+    layer = cls.__new__(cls)
+    layer._uses_channelwise_o_proj = False
+    layer.wo_a = SimpleNamespace(weight=SimpleNamespace(dtype=dtype))
+    result = layer._fused_output_args(entry)
+    direct = dtype == "int8" and cap == (8, 0)
+    assert result["num_per_channels"] == (-4096 if direct else 32)
+    for flag in ("use_tma_aligned_col_major_sf", "round_sf", "use_packed_ue8m0"):
+        assert result[flag] is (not direct)
+
+
+@pytest.mark.parametrize(
+    "entry,requirement", [("decode", "PR#90"), ("prefill", "PR#108/#112")]
+)
+def test_old_wheel_direct_int8_rejection_names_required_entry(gate, entry, requirement):
+    def reject(**kwargs):
+        raise RuntimeError("num_per_channels == 32")
+
+    gate.monkeypatch.setattr(gate.module, "_API", SimpleNamespace(**{entry: reject}))
+    with pytest.raises(RuntimeError, match=requirement):
+        gate.module._call_fused(entry, num_per_channels=-4096)
+
+
+def test_fused_output_rejects_unknown_entry(gate):
+    cls = gate.module.PPUDeepseekV4MegaAttnAttention
+    with pytest.raises(ValueError, match="Unknown fused attention entry"):
+        cls.__new__(cls)._fused_output_args("invalid")
+
+
+@pytest.mark.requires_runtime
+@pytest.mark.parametrize("dtype", ["int8", "float8_e4m3fn", "bfloat16"])
+def test_projection_selection_uses_actual_weight_dtype(numerics, dtype):
+    cls = numerics.module.PPUDeepseekV4MegaAttnAttention
+    layer = cls.__new__(cls)
+    layer.wo_a = SimpleNamespace(
+        weight=numerics.torch.empty((2, 128), dtype=getattr(numerics.torch, dtype))
+    )
+    assert layer._use_int8_wo_a() is (dtype == "int8")
+
+
+@pytest.mark.requires_runtime
+@pytest.mark.parametrize("prefix", ["VLLM_SAIL", "VLLM_PPU"])
+def test_int8_projection_does_not_dequantize_or_requantize(
+    numerics, modules, monkeypatch, prefix
+):
+    torch, module = numerics.torch, numerics.module
+    monkeypatch.setenv(f"{prefix}_MEGA_ATTN_INT8_WO_A", "0")
+    modules("vllm_sail.models.deepseek_v4.ops.o_proj", deepseek_v4_int8_einsum=None)
+    calls = []
+
+    def einsum(a, sa, b, sb, out, equation, recipe):
+        calls.append((a, sa, b, sb, equation, recipe))
+        out.copy_(
+            torch.einsum("tgd,grd->tgr", a.float(), b.float()) * sa * sb.transpose(1, 2)
+        )
+
+    monkeypatch.setattr(
+        torch.ops.vllm, "deepseek_v4_int8_einsum", einsum, raising=False
+    )
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("INT8 projection must not dequantize or requantize")
+
+    monkeypatch.setattr(module, "_dequant_fused_output", forbidden)
+    cls = module.PPUDeepseekV4MegaAttnAttention
+    layer = cls.__new__(cls)
+    layer.n_local_groups, layer.n_wv_group, layer.o_lora_rank = 1, 2, 2
+    layer._einsum_recipe, layer._o_proj_block_size = (1, 1, 32), 32
+    layer._uses_channelwise_o_proj = False
+    layer._wo_b_proj = lambda z: z
+    assert not hasattr(cls, "_dequant_int8_wo_a")
+    monkeypatch.setattr(torch, "bmm", forbidden)
+    layer.wo_a = SimpleNamespace(
+        weight=torch.arange(256).reshape(2, 128).to(torch.int8),
+        weight_scale=torch.tensor([[0.01], [0.02]]),
+    )
+    attn_out = module.QuantizedActivation()
+    attn_out.data = torch.ones((3, 2, 128), dtype=torch.int8)
+    attn_out.data[:, 1] = 127  # padding groups must not participate in GEMM
+    attn_out.scale = torch.full((3, 2, 1), 0.03)
+    result = layer._o_proj(attn_out, torch.zeros(3, dtype=torch.int64))
+    assert result.shape == (3, 2) and result.dtype == torch.bfloat16
+    assert len(calls) == 1
+    a, sa, b, sb, equation, recipe = calls[0]
+    assert a.shape == (3, 1, 128) and torch.equal(a, torch.ones_like(a))
+    assert a.dtype == b.dtype == torch.int8
+    assert sa.dtype == sb.dtype == torch.float32
+    assert equation == "bhr,hdr->bhd" and recipe == [1, 1, 128]
+    expected = (
+        torch.einsum("tgd,grd->tgr", a.float(), b.float()) * sa * sb.transpose(1, 2)
+    ).to(torch.bfloat16)
+    assert torch.equal(result, expected.flatten(1))
+    assert not hasattr(layer, "_wo_a_bf16_cache")
+    # Even with the legacy switch set to 0, FP8 buffers must not enter a BF16 comparison path.
+    attn_out.data = torch.ones((3, 2, 128)).to(torch.float8_e4m3fn)
+    attn_out.scale = torch.full((3, 2, 1), 0x7F7F7F7F, dtype=torch.int32)
+    with pytest.raises(AssertionError, match="fused attn_out.data dtype"):
+        layer._o_proj(attn_out, torch.zeros(3, dtype=torch.int64))
+    assert len(calls) == 1
+
+
+@pytest.mark.requires_runtime
+@pytest.mark.parametrize("checkpoint", ["bf16", "fp8_per_channel", "mxfp8"])
+@pytest.mark.parametrize("per_token", [False, True])
+def test_non_int8_projection_preserves_weight_and_output_scale_paths(
+    numerics, monkeypatch, checkpoint, per_token
+):
+    """Non-INT8 BF16 projection, FP8 scale dispatch and both output formats are unchanged."""
+    torch, module = numerics.torch, numerics.module
+    monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE", str(int(per_token)))
+
+    def forbidden(*args):
+        pytest.fail("Non-INT8 weights must not execute INT8 GEMM")
+
+    monkeypatch.setattr(module, "_int8_grouped_wo_a", forbidden)
+    cls = module.PPUDeepseekV4MegaAttnAttention
+    layer = cls.__new__(cls)
+    layer.n_local_groups, layer.n_wv_group, layer.o_lora_rank = 1, 2, 2
+    layer._einsum_recipe, layer._o_proj_block_size = (1, 1, 32), 32
+    layer._uses_channelwise_o_proj = False
+    layer._wo_b_proj = lambda z: z
+    weight = _fp8_weight(torch, 2, 128)
+    weight_scale = None
+    if checkpoint == "bf16":
+        weight = weight.to(torch.bfloat16)
+        reference_weight = weight
+    elif checkpoint == "fp8_per_channel":
+        weight_scale = torch.tensor([[0.5], [2.0]], dtype=torch.float32)
+        reference_weight = (weight.float() * weight_scale).to(torch.bfloat16)
+    else:
+        weight_scale = torch.tensor([[127, 128, 126, 129]] * 2, dtype=torch.uint8)
+        expanded = (2.0 ** (weight_scale.float() - 127)).repeat_interleave(32, dim=1)
+        reference_weight = (weight.float() * expanded).to(torch.bfloat16)
+    layer.wo_a = SimpleNamespace(weight=weight, weight_scale=weight_scale)
+    block_calls = []
+
+    def dequant_block(source, scales):
+        block_calls.append((source, scales))
+        assert source is weight and scales is weight_scale
+        return reference_weight
+
+    monkeypatch.setattr(module, "dequant_mxfp8_to_bf16", dequant_block)
+    attn_out = module.QuantizedActivation()
+    attn_out.data, attn_out.scale = _fused_output_inputs(torch, 3, 2, 128, "cpu")
+    if per_token:
+        attn_out.scale = torch.full((3, 2, 1), 0.5, dtype=torch.float32)
+    reference_output = _fused_output_reference(torch, attn_out.data, attn_out.scale)
+    expected = reference_output[:, 0] @ reference_weight.T
+    actual = layer._o_proj(attn_out, torch.zeros(3, dtype=torch.int64))
+    assert actual.dtype == torch.bfloat16 and torch.equal(actual, expected)
+    assert len(block_calls) == int(checkpoint == "mxfp8")
+    assert not hasattr(layer, "_wo_a_bf16_cache")
+
+
+@pytest.mark.requires_runtime
+def test_direct_int8_store_preserves_mixed_step_token_slices(numerics, monkeypatch):
+    torch, module = numerics.torch, numerics.module
+    cls = module.PPUDeepseekV4MegaAttnAttention
+    layer = cls.__new__(cls)
+
+    def forbidden(*args):
+        pytest.fail("Direct INT8 output must not be dequantized")
+
+    monkeypatch.setattr(module, "_dequant_fused_output", forbidden)
+    out = SimpleNamespace(
+        data=torch.zeros((5, 2, 128), dtype=torch.int8), scale=torch.zeros((5, 2, 1))
+    )
+    for start, end, value in [(2, 5, 7), (0, 2, -8)]:
+        view = SimpleNamespace(data=out.data[start:end], scale=out.scale[start:end])
+        layer._store_attn_output(
+            view,
+            torch.full_like(view.data, value),
+            torch.full_like(view.scale, abs(value) * 0.01),
+        )
+    assert torch.equal(out.data[:2], torch.full_like(out.data[:2], -8))
+    assert torch.equal(out.data[2:], torch.full_like(out.data[2:], 7))
+
+
+@pytest.mark.requires_runtime
+def test_int8_gemm_rejects_packed_per32_scales(numerics):
+    torch = numerics.torch
+    with pytest.raises(AssertionError, match="INT8 wo_a requires"):
+        numerics.module._int8_grouped_wo_a(
+            torch.ones((1, 1, 128), dtype=torch.int8),
+            torch.ones((1, 1, 1), dtype=torch.int32),
+            torch.ones((2, 128), dtype=torch.int8),
+            torch.ones((2, 1)),
+        )
+
+
+@pytest.mark.requires_runtime
+def test_empty_int8_projection_never_launches_gemm(numerics):
+    torch = numerics.torch
+    out = numerics.module._int8_grouped_wo_a(
+        torch.empty((0, 1, 128), dtype=torch.int8),
+        torch.empty((0, 1, 1)),
+        torch.ones((2, 128), dtype=torch.int8),
+        torch.ones((2, 1)),
+    )
+    assert out.shape == (0, 1, 2) and out.dtype == torch.bfloat16
+
+
+# FloatKV=false wiring contract; the tensors below simulate metadata without device computation.
+class _PackedTensor:
+    def __init__(self, shape, dtype="uint8", *, strides=None, device="cuda:0", ptr=16):
+        from math import prod
+
+        self.shape, self.dtype, self.device = tuple(shape), dtype, device
+        self.ndim, self.is_cuda, self.ptr = len(shape), device.startswith("cuda"), ptr
+        self.strides = (
+            tuple(strides)
+            if strides is not None
+            else tuple(prod(shape[i + 1 :]) for i in range(len(shape)))
+        )
+        self.copies = []
+
+    def stride(self, axis=None):
+        return self.strides if axis is None else self.strides[axis]
+
+    def data_ptr(self):
+        return self.ptr
+
+    def is_contiguous(self):
+        from math import prod
+
+        return all(s == prod(self.shape[i + 1 :]) for i, s in enumerate(self.strides))
+
+    def view(self, *args):
+        from math import prod
+
+        if len(args) == 1 and isinstance(args[0], str):
+            return _PackedTensor(
+                self.shape,
+                args[0],
+                strides=self.strides,
+                device=self.device,
+                ptr=self.ptr,
+            )
+        shape = tuple(prod(self.shape) // args[0] if n == -1 else n for n in args)
+        assert prod(shape) == prod(self.shape)
+        return _PackedTensor(shape, self.dtype, device=self.device, ptr=self.ptr)
+
+    def to(self, dtype):
+        return self.view(dtype)
+
+    def unsqueeze(self, axis):
+        axis %= self.ndim + 1
+        return _PackedTensor(
+            self.shape[:axis] + (1,) + self.shape[axis:],
+            self.dtype,
+            device=self.device,
+            ptr=self.ptr,
+        )
+
+    def squeeze(self, axis):
+        assert self.shape[axis] == 1
+        return _PackedTensor(
+            self.shape[:axis] + self.shape[axis + 1 :],
+            self.dtype,
+            strides=self.strides[:axis] + self.strides[axis + 1 :],
+            device=self.device,
+            ptr=self.ptr,
+        )
+
+    def copy_(self, other):
+        self.copies.append(other)
+
+
+class _PackedLaunch:
+    def __init__(self):
+        self.calls = []
+
+    def __getitem__(self, grid):
+        def launch(*args, **kwargs):
+            self.calls.append((grid, args, kwargs))
+
+        return launch
+
+
+@pytest.fixture
+def packed_case(gate):
+    """Simulate direct packed output and floating-point Decode metadata without KV staging."""
+    fake_torch = SimpleNamespace(
+        uint8="uint8",
+        int8="int8",
+        int32="int32",
+        float32="float32",
+        bfloat16="bfloat16",
+        float8_e4m3fn="float8_e4m3fn",
+        empty=lambda shape, dtype, device: _PackedTensor(shape, dtype, device=device),
+    )
+    gate.monkeypatch.setattr(gate.module, "torch", fake_torch)
+    gate.set_capability(SimpleNamespace(major=8, minor=0))
+    cls = gate.module.PPUDeepseekV4MegaAttnAttention
+    layer = cls.__new__(cls)
+    layer._uses_channelwise_o_proj = False
+    layer._direct_int_kv = False
+    layer._nvfp4_kv = False
+    layer.compressed_bytes_per_token = 528
+    layer.n_wv_group, layer.scale, layer.attn_sink = 8, 0.1, None
+    layer.rotary_emb = SimpleNamespace(cos_sin_cache=object())
+    layer._use_int8_wo_a = lambda: True
+    return SimpleNamespace(
+        gate=gate,
+        module=gate.module,
+        torch=fake_torch,
+        layer=layer,
+        inputs=(
+            _PackedTensor((20, 64, 512), "bfloat16"),
+            _PackedTensor((4, 64, 528), strides=(40000, 528, 1)),
+            _PackedTensor((20, 128), "int32"),
+            _PackedTensor((20,), "int32"),
+            _PackedTensor((8, 64, 1, 528)),
+            _PackedTensor((20, 512), "int32"),
+            _PackedTensor((20,), "int32"),
+        ),
+        path="vllm_sail/models/deepseek_v41/ops/latent_store.py",
+    )
+
+
+@pytest.mark.parametrize(
+    "expected,actual", [(288, 288), (528, 528), (288, 528), (528, 288)]
+)
+def test_float_decode_uses_fixed_record_width_not_env(packed_case, expected, actual):
+    case = packed_case
+    q, main, ids, lens, _, extra_ids, extra_lens = case.inputs
+    extra = _PackedTensor((8, 64, 1, actual))
+    case.layer._nvfp4_kv = expected == 288
+    case.layer.compressed_bytes_per_token = expected
+    case.layer._use_int8_wo_a = lambda: False
+    case.layer.swa_cache_layer = SimpleNamespace(kv_cache=main)
+    case.layer._decode_compressed_kv_and_topk = lambda *a: (
+        extra,
+        extra_ids,
+        extra_lens,
+    )
+    case.layer._store_attn_output = lambda *a: None
+    # The raw environment deliberately differs from the bound cache; read using the construction-time mode.
+    case.gate.monkeypatch.setenv("VLLM_SAIL_PPU_KV_NVFP4", str(int(expected != 288)))
+    calls = []
+
+    def fused(entry, **kwargs):
+        calls.append((entry, kwargs))
+        return "data", "scale", "lse"
+
+    case.gate.monkeypatch.setattr(case.module, "_call_fused", fused)
+    metadata = SimpleNamespace(decode_swa_indices=ids, decode_swa_lens=lens)
+    positions = _PackedTensor((20,), "int32")
+    if actual != expected:
+        with pytest.raises(ValueError, match="compressed KV encoding mismatch"):
+            case.layer._forward_decode_mega(q, positions, None, metadata, object())
+        assert calls == []
+    else:
+        case.layer._forward_decode_mega(q, positions, None, metadata, object())
+        assert len(calls) == 1
+        assert calls[0][1]["extra_k_cache"] is extra
+        assert calls[0][1]["k_cache"].dtype == "float8_e4m3fn"
+
+
+@pytest.mark.parametrize("heads", [32, 64])
+def test_direct_integer_decode_preserves_packed_and_generic_outputs(
+    packed_case, modules, heads
+):
+    case = packed_case
+    q = _PackedTensor((20, heads, 512), "bfloat16")
+    main = _PackedTensor((4, 128, 528), "int8")
+    extra = _PackedTensor((8, 64, 288), "int8")
+    _, _, ids, lens, _, extra_ids, extra_lens = case.inputs
+    case.layer._direct_int_kv = True
+    case.layer.swa_cache_layer = SimpleNamespace(kv_cache=main)
+    case.layer._decode_compressed_kv_and_topk = lambda *a: (
+        extra,
+        extra_ids,
+        extra_lens,
+    )
+    masks, calls, stores = [], [], []
+    modules(
+        "vllm_sail.models.deepseek_v41.ops.latent_store",
+        mask_int_kv_packed_indices=lambda *a, **kw: masks.append((a, kw)),
+        mask_int_kv_indices=lambda *a: pytest.fail(
+            "This case must use packed metadata"
+        ),
+    )
+
+    def fused(entry, **kwargs):
+        calls.append((entry, kwargs))
+        return "data", "scale", "lse"
+
+    case.gate.monkeypatch.setattr(case.module, "_call_fused", fused)
+    case.gate.monkeypatch.setattr(
+        case.module,
+        "_mxfp8_kv_view",
+        lambda *a: pytest.fail("Floating-point KV must not be read"),
+    )
+    case.layer._store_attn_output = lambda *a: stores.append(a)
+    out = object()
+    metadata = SimpleNamespace(decode_swa_indices=ids, decode_swa_lens=lens)
+    case.layer._forward_decode_mega(
+        q, _PackedTensor((20,), "int32"), None, metadata, out
+    )
+    assert len(masks) == len(calls) == len(stores) == 1
+    assert stores[0] == (out, "data", "scale")
+    masked_ids, main_lens, masked_extra_ids, masked_extra_lens = masks[0][0]
+    assert masked_ids.shape == ids.shape and masked_ids.dtype == ids.dtype
+    assert masked_ids.data_ptr() == ids.data_ptr()
+    assert main_lens is lens and masked_extra_ids is extra_ids
+    assert masked_extra_lens is extra_lens
+    entry, kwargs = calls[0]
+    assert entry == "decode" and kwargs["k_cache"].dtype == "int8"
+    assert kwargs["extra_k_cache"] is extra
+    assert kwargs["topk_length"] is kwargs["extra_topk_length"] is None
+    assert kwargs["num_per_channels"] == (-32 if heads == 64 else -4096)
+    assert kwargs["use_packed_ue8m0"] is (heads == 64)
+
+
+def test_direct_integer_packed_old_wheel_error_names_actual_selector(gate):
+    def reject(**kwargs):
+        raise RuntimeError("num_per_channels == 32")
+
+    gate.monkeypatch.setattr(gate.module, "_API", SimpleNamespace(decode=reject))
+    with pytest.raises(RuntimeError, match="num_per_channels=-32"):
+        gate.module._call_fused("decode", num_per_channels=-32)
+
+
+def test_direct_integer_packed_output_is_decode_only(packed_case):
+    with pytest.raises(ValueError, match="supports SM80 Decode only"):
+        packed_case.layer._fused_output_args("prefill", int_kv_packed=True)
+    assert packed_case.layer._fused_output_args("prefill")["num_per_channels"] == -4096
+
+
+def test_packed_int8_store_uses_stride_aware_requantizer(packed_case, modules):
+    case = packed_case
+    calls = []
+    modules(
+        "vllm_sail.models.deepseek_v41.ops.latent_store",
+        store_packed_int8_output=lambda *a: calls.append(a),
+    )
+    data, scale = (
+        _PackedTensor((20, 8, 4096), "int8"),
+        _PackedTensor((20, 8, 32), "int32"),
+    )
+    out = SimpleNamespace(
+        data=_PackedTensor(data.shape, "int8"),
+        scale=_PackedTensor((20, 8, 1), "float32"),
+    )
+    case.layer._store_attn_output(out, data, scale)
+    assert calls == [(data, scale, out.data, out.scale)]
+    assert not out.data.copies and not out.scale.copies
+
+
+@pytest.mark.parametrize("tokens", [0, 20])
+def test_packed_output_wrapper_passes_noncontiguous_scale_strides(packed_case, tokens):
+    from tests.support.source import function
+
+    case, launches = packed_case, _PackedLaunch()
+    store = function(
+        case.path,
+        "store_packed_int8_output",
+        {"torch": case.torch, "_packed_int8_to_row_scale_kernel": launches},
+    )
+    data = _PackedTensor((tokens, 8, 4096), "int8")
+    scale = _PackedTensor((tokens, 8, 32), "int32", strides=(1, 768, 24))
+    out = _PackedTensor(data.shape, "int8", ptr=10000)
+    out_sf = _PackedTensor((tokens, 8, 1), "float32", strides=(8, 1, 1), ptr=20000)
+    store(data, scale, out, out_sf)
+    assert len(launches.calls) == (1 if tokens else 0)
+    if tokens:
+        grid, args, kwargs = launches.calls[0]
+        assert grid == (20, 8) and args == (data, scale, out, out_sf)
+        assert (kwargs["SF_T"], kwargs["SF_G"], kwargs["SF_W"]) == (1, 768, 24)
+        assert kwargs["OUT_SF_T"] == 8
+
+
+def test_direct_integer_packed_output_preserves_encoding_contract():
+    import ast
+
+    from tests.support.source import ROOT, definition
+
+    path = ROOT / "vllm_sail/models/deepseek_v41/ops/latent_store.py"
+    source = path.read_text()
+    output = ast.get_source_segment(
+        source, definition(path, "_packed_int8_to_row_scale_kernel")
+    )
+    # Static guards do not establish Triton compilation or numerical verification.
+    assert "_round_int_rne" in output
+    assert "(d // 128) * SF_W" in output and "((d // 32) % 4) * 8" in output
+    assert "x / scale" in output and "out_data" in output and "out_sf" in output
+    assert "cos_sin" not in output and "rotated" not in output
+    for removed in (
+        "stage_int_kv_packed",
+        "_stage_int_kv_packed_kernel",
+        "int_kv_packed_shapes",
+    ):
+        assert f"def {removed}(" not in source
+
+
+@pytest.mark.parametrize("int4", [False, True])
+@pytest.mark.parametrize("tokens", [0, 20])
+def test_direct_integer_writer_explicit_encoding_and_empty_input(
+    packed_case, int4, tokens
+):
+    from math import prod
+
+    from tests.support.source import function
+
+    class Tensor(_PackedTensor):
+        def numel(self):
+            return prod(self.shape)
+
+    case, launch = packed_case, _PackedLaunch()
+    fake_torch = SimpleNamespace(**vars(case.torch), int64="int64")
+    writer = function(
+        case.path,
+        "rope_quant_insert_int",
+        {"torch": fake_torch, "_rope_quant_insert_int_kernel": launch},
+    )
+    width, block = (288, 64) if int4 else (528, 128)
+    latent = Tensor((tokens, 512), "bfloat16")
+    positions, slots = Tensor((tokens,), "int64"), Tensor((tokens,), "int64")
+    cos_sin, cache = Tensor((64, 64), "float32"), Tensor((4, block, width), "int8")
+    writer(latent, positions, cos_sin, cache, slots, 2, int4=int4)
+    assert len(launch.calls) == (1 if tokens else 0)
+    if tokens:
+        grid, args, kwargs = launch.calls[0]
+        assert grid == (tokens,) and args == (latent, positions, cos_sin, cache, slots)
+        assert kwargs["CACHE_BLOCK"] == block and kwargs["INT4"] is int4
+        assert kwargs["CACHE_STRIDE"] == block * width
+        assert kwargs["COMPRESS_RATIO"] == 2 and kwargs["enable_fp_fusion"] is False
+    with pytest.raises(ValueError, match="explicit INT8"):
+        writer(
+            latent,
+            positions,
+            cos_sin,
+            Tensor(cache.shape, "uint8"),
+            slots,
+            2,
+            int4=int4,
+        )
+    with pytest.raises(ValueError, match="compress_ratio"):
+        writer(latent, positions, cos_sin, cache, slots, 3, int4=int4)
+
+
+@pytest.mark.parametrize("queries", [0, 65536])
+def test_direct_integer_metadata_rejects_query_count_before_launch(
+    packed_case, queries
+):
+    from tests.support.source import function
+
+    case, launch = packed_case, _PackedLaunch()
+    mask = function(
+        case.path,
+        "mask_int_kv_packed_indices",
+        {"torch": case.torch, "_mask_int_kv_packed_indices_kernel": launch},
+    )
+    main = _PackedTensor((queries, 128), "int32")
+    extra = _PackedTensor((queries, 512), "int32")
+    with pytest.raises(ValueError, match="query"):
+        mask(main, None, extra, None, main_rows=128, extra_rows=512, out=(main, extra))
+    assert not launch.calls
+
+
+@pytest.mark.parametrize("main_topk,extra_topk", [(128, 512), (64, 256)])
+def test_direct_integer_metadata_has_no_kv_workspace(
+    packed_case, main_topk, extra_topk
+):
+    from tests.support.source import function
+
+    case, launch = packed_case, _PackedLaunch()
+    mask = function(
+        case.path,
+        "mask_int_kv_packed_indices",
+        {
+            "torch": case.torch,
+            "_mask_int_kv_packed_indices_kernel": launch,
+        },
+    )
+    main, extra = (
+        _PackedTensor((20, main_topk), "int32"),
+        _PackedTensor((20, extra_topk), "int32"),
+    )
+    out = (_PackedTensor((20, 128), "int32"), _PackedTensor((20, 512), "int32"))
+    mask(main, None, extra, None, main_rows=384, extra_rows=2048, out=out)
+    grid, args, kwargs = launch.calls[0]
+    assert grid == (20, 2) and args == (main, None, extra, None, *out)
+    assert kwargs["MAIN_TOPK"] == main_topk and kwargs["EXTRA_TOPK"] == extra_topk
+    with pytest.raises(ValueError, match="INT32 index range"):
+        mask(main, None, extra, None, main_rows=2**31, extra_rows=2048, out=out)
+    with pytest.raises(ValueError, match="truncation is forbidden"):
+        mask(
+            _PackedTensor((20, 129), "int32"),
+            None,
+            extra,
+            None,
+            main_rows=384,
+            extra_rows=2048,
+            out=out,
+        )
+    assert len(launch.calls) == 1

@@ -67,6 +67,10 @@ def load_model(modules, monkeypatch, source, ppu):
         eager_break_during_capture=lambda fn: fn,
     )
     modules(
+        "vllm.model_executor.layers.attention.kv_transfer_utils",
+        maybe_transfer_kv_layer=lambda fn: fn,
+    )
+    modules(
         "vllm.platforms", current_platform=NS(is_ppu=lambda: ppu, is_cuda=lambda: True)
     )
     name = "vllm.models.minimax_m3.nvidia.model"
@@ -630,7 +634,7 @@ def test_real_minimax_pp_transport_restores_residual_aux_and_token_extent(
 
     hidden = Tensor([[i, i + 1] for i in range(5)])
     residual = shifted(hidden, 100)
-    positions = object()
+    positions = NS(shape=(hidden.shape[0],))
     padding = Tensor([[i] for i in range(8)])
     context = NS(is_padding=padding)
     shard_mask = object()
@@ -655,7 +659,7 @@ def test_real_minimax_pp_transport_restores_residual_aux_and_token_extent(
         )
 
     def mask(actual, value):
-        assert actual.rows == padding.rows[: hidden.shape[0]] and value is hidden
+        assert actual.rows == padding.rows[: hidden.shape[0]] and value is positions
         events.append(("mask", actual))
         return shard_mask
 
@@ -713,30 +717,33 @@ def test_real_minimax_pp_transport_restores_residual_aux_and_token_extent(
         None
         if first_rank
         else Intermediate(
-            hidden_states=hidden,
-            residual=residual,
+            hidden_states=hidden[:3] if sequence_parallel else hidden,
+            residual=residual[:3] if sequence_parallel else residual,
         )
     )
     result = model.forward(None, positions, intermediate)
     assert context.is_padding is padding
-    assert [event[0] for event in events].count("shard") == (
-        (1 if first_rank else 2) if sequence_parallel else 0
+    assert [event[0] for event in events].count("shard") == int(
+        sequence_parallel and first_rank
     )
-    assert [event[0] for event in events].count("gather") == int(sequence_parallel)
+    gathers = sequence_parallel and (last_rank or with_aux)
+    assert [event[0] for event in events].count("gather") == int(gathers)
     norm_event = next(event for event in events if event[0] == "input-norm")
     if not first_rank:
         assert norm_event[2].rows == (
             residual.rows[:3] if sequence_parallel else residual.rows
         )
     rows = [0, 1, 2, 0, 1] if sequence_parallel else list(range(5))
+    output_rows = rows[:3] if sequence_parallel and not last_rank else rows
     expected_hidden = [
-        [i + (40 if last_rank else 10), i + (41 if last_rank else 11)] for i in rows
+        [i + (40 if last_rank else 10), i + (41 if last_rank else 11)]
+        for i in output_rows
     ]
     if not last_rank:
         assert result["hidden_states"].rows == expected_hidden
         residual_offset = 20 if first_rank else 120
         assert result["residual"].rows == [
-            [i + residual_offset, i + residual_offset + 1] for i in rows
+            [i + residual_offset, i + residual_offset + 1] for i in output_rows
         ]
         aux_count = (2 if first_rank else 1) if with_aux else 0
         assert set(result) == {
@@ -760,10 +767,10 @@ def test_real_minimax_pp_transport_restores_residual_aux_and_token_extent(
         else:
             output = result
         assert output.rows == expected_hidden
-    if sequence_parallel:
+    if gathers:
         gather_event = next(event for event in events if event[0] == "gather")
         assert gather_event[1].shape[1] == 2 * (
-            (1 if last_rank else 2) + ((2 if first_rank else 1) if with_aux else 0)
+            int(last_rank) + ((2 if first_rank else 1) if with_aux else 0)
         )
 
 

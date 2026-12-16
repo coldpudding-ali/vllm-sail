@@ -197,6 +197,9 @@ def make_wna16_moe_kernel(
     from vllm.model_executor.layers.fused_moe.experts.rdna3_moe import (
         Rdna3WNA16Experts,
     )
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        AiterInt4Experts,
+    )
     from vllm.model_executor.layers.fused_moe.experts.xpu_moe import (
         XPUExpertsWNA16,
     )
@@ -215,8 +218,8 @@ def make_wna16_moe_kernel(
 
     # Currently, we only support TrtLlmMxint4ExpertsMonolithic, MarlinExperts,
     # BatchedMarlinExperts, XPUExpertsWNA16, CPUExpertsInt4,
-    # ZentorchExpertsWNA16, the Humming grouped/indexed experts, and
-    # Int4EmulationTritonExperts
+    # ZentorchExpertsWNA16, the Humming grouped/indexed experts,
+    # Int4EmulationTritonExperts and AiterInt4Experts
     allowed_experts: tuple[type[mk.FusedMoEExperts], ...] = (
         MarlinExperts,
         BatchedMarlinExperts,
@@ -232,6 +235,7 @@ def make_wna16_moe_kernel(
         Int4EmulationTritonExperts,
         Rdna3WNA16Experts,
         Rdna3Int4Int8Experts,
+        AiterInt4Experts,
     )
     if backend == WNA16MoEBackend.HUMMING:
         allowed_experts += tuple(backend_to_kernel_cls(WNA16MoEBackend.HUMMING))
@@ -264,6 +268,29 @@ def _backend_incompatibility_reason(
             may_have_bias,
             allow_tile_padding,
         )
+    # PPU MODIFICATION: begin
+    # The unified-line rejection needs two V900 probes. The probe module has
+    # a module-level torch import, and the CPU test contract requires this
+    # gate to run without torch: an environment where the probes cannot load
+    # cannot host a V900 runtime, so skip the V900-only rejection and keep
+    # the existing layout guards (fail closed only against a real V900 +
+    # unified-line device, exactly as before).
+    try:
+        from vllm_sail.utils.deep_gemm import dg_has_renamed_entries, is_ppu_17
+
+        _unified_v900 = is_ppu_17() and dg_has_renamed_entries()
+    except ImportError:
+        _unified_v900 = False
+
+    if _unified_v900:
+        # Unified-line W4A16 grouped entries are arch8-only (arch9 hits
+        # DG_HOST_UNREACHABLE). Fail closed on PPU 1.7 + renamed package so
+        # the oracle falls back to a portable backend (Marlin/Triton).
+        return (
+            "PPU W4A16 DeepGEMM entries are arch8-only on the unified "
+            "DeepGEMM line; PPU 1.7 is not supported yet"
+        )
+    # PPU MODIFICATION: end
     from compressed_tensors.quantization import QuantizationArgs
     from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
 

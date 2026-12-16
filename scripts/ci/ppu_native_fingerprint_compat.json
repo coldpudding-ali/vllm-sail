@@ -1,14 +1,14 @@
 {
   ".github/workflows/_ppu-build.yaml": {
-    "current": "d793ed4a732d5eb6115a6e00a1294258bf42d832fba87e3eba8351a1e4d9ac88",
-    "previous": "16a4ea593099812171b87ea0ed2f3b4935433e093c4a1ea50e9e2266dead747f"
+    "current": "15b67f19da9899a196fb848e866d1df453d33cea393b24de44623629ed32235a",
+    "previous": "290814e10c6e17110d3c4dcf13b0b3cceee70cab9c8cca8b81cb952ed5e63fa0"
   },
   "scripts/ci/build_ppu_wheels.sh": {
-    "current": "c1999b5700fe5022a2aaabf61a7acd92736942f814fa9f9e8c6568be88bd743a",
-    "previous": "42b0c82f02f28c92b9e01efa51ecb07d49fe4be1e8d9d1c35d656a9dc90e901e"
+    "current": "c2354b81e700f52b0cc97253a548ec4e3769e74d64f4b76702ea4dade83e789d",
+    "previous": "cdb57f61c15a1be8d0496d7621fe83902ff0f913284d7d18bcca0253de1e535a"
   },
   "scripts/ci/ppu_wheel_manifest.py": {
-    "current": "6c9099fe7ebb52aca0636cc1cd518e39b0adadf87d481cf52458e92ac67ab2c3",
+    "current": "d1027476b356c82aa0f80e32a59bd27c28e7f978db83e30e6f2b15bbe8379640",
     "previous": "c32473f393d9270c96b60675666eef888bf3a6a74aa92f78d2eb32c44725d78b"
   }
 }

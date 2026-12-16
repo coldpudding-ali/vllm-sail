@@ -1,0 +1,148 @@
+schema_version: ppu-serving/v1
+meta:
+  title: Kimi-K3
+  provider: Kimi
+  architecture: moe
+  tasks:
+    - text
+ppu:
+  framework: vllm
+  visibility: public
+  upstream_schema: vllm-project/recipes@b08ad738
+  assets:
+    model: kimi-k3-mxfp4
+    tokenizer: kimi-k3-mxfp4
+  hf_model_id: moonshotai/Kimi-K3
+  golden_model_key: kimi_k3_mxfp4
+  served_name: kimi-k3-mxfp4
+  topology:
+    kind: multi_node
+    nodes: 2
+    devices_per_node: 8
+  default_features:
+    - tool_calling
+    - reasoning
+model:
+  model_id: moonshotai/Kimi-K3
+  base_args:
+    - --trust-remote-code
+    - --gpu-memory-utilization
+    - "0.9"
+    - --max-model-len
+    - auto
+    - --max-num-seqs
+    - "256"
+    - --tensor-parallel-size
+    - "8"
+    - --nnodes
+    - "2"
+    - --node-rank
+    - "{node_rank}"
+    - --master-addr
+    - "{master_addr}"
+    - --disable-custom-all-reduce
+    - --distributed-timeout-seconds
+    - "3600"
+    - --cpu-distributed-timeout-seconds
+    - "3600"
+  base_env:
+    VLLM_ENGINE_READY_TIMEOUT_S: "3600"
+features:
+  tool_calling:
+    args:
+      - --enable-auto-tool-choice
+      - --tool-call-parser
+      - kimi_k3
+  reasoning:
+    args:
+      - --reasoning-parser
+      - kimi_k3
+variants:
+  default:
+    label: MXFP4-FP8
+    sources:
+      modelscope: moonshotai/Kimi-K3
+    precision: mxfp4
+    hardware: zhenwu_m890
+    assets:
+      model: kimi-k3-mxfp4
+      tokenizer: kimi-k3-mxfp4
+    hf_model_id: moonshotai/Kimi-K3
+    golden_model_key: kimi_k3_mxfp4
+    served_name: kimi-k3-mxfp4
+    extra_args: []
+    extra_env: {}
+  w4a16:
+    sources:
+      huggingface: moonshotai/Kimi-K3
+    precision: w4a16
+    hardware: zhenwu_810e
+    topology:
+      kind: multi_node
+      nodes: 2
+      devices_per_node: 16
+    # Same official MXFP4 checkpoint, executed as W4A16 on Zhenwu 810E.
+    allow_shared_fields:
+      - assets
+      - hf_model_id
+    golden_model_key: kimi_k3_w4a16
+    served_name: kimi-k3-w4a16
+    extra_args:
+      - --pipeline-parallel-size
+      - "4"
+      - --moe-backend
+      - ppu_deep_gemm_w4a16
+    extra_env: {}
+hardware_overrides:
+  zhenwu_m890:
+    extra_args:
+      - --enable-expert-parallel
+      - --moe-backend
+      - deep_gemm_mega_moe
+      - --pipeline-parallel-size
+      - "2"
+    extra_env: {}
+presets:
+  # Same serving layout as the baseline (TP8-EP8-PP2 on M890, TP8-PP4 on 810E);
+  # kept as an explicit name for prefill-only selection.
+  prefill:
+    args: []
+  decode_ep:
+    remove_args:
+      - --pipeline-parallel-size
+    hardware_overrides:
+      zhenwu_m890:
+        # 4-node TP8-DP4-EP32 decode.
+        topology:
+          kind: multi_node_ep
+          nodes: 4
+          devices_per_node: 8
+        args:
+          - --data-parallel-size
+          - "4"
+          - --max-num-seqs
+          - "32"
+          - --nnodes
+          - "4"
+          - --node-rank
+          - "{node_rank}"
+          - --master-addr
+          - "{master_addr}"
+      zhenwu_810e:
+        # 2-node TP32-EP32 decode.
+        tp: 32
+        topology:
+          kind: multi_node_ep
+          nodes: 2
+          devices_per_node: 16
+        args:
+          - --enable-expert-parallel
+notes: >-
+  Static catalog recipe for moonshotai/Kimi-K3. It uses the same serving layout
+  as Kimi-K3.1-Pro and both variants load the same official MXFP4 checkpoint.
+  Zhenwu M890 (variant default, MXFP4) runs DeepGEMM MegaMoE
+  with expert parallelism, with the 2-node TP8-EP8-PP2 prefill layout as its
+  baseline and the 4-node TP8-DP4-EP32 layout as its decode_ep preset. Zhenwu
+  810E (variant w4a16, W4A16, 16 cards per node, ppu_deep_gemm_w4a16) uses the
+  2-node TP8-PP4 prefill layout as its baseline and the 2-node TP32-EP32 layout
+  as its decode_ep preset. Prefix caching is controlled by the test policy.

@@ -15,8 +15,12 @@ from vllm_sail.utils import deep_select as _sail
 
 _MODULE = "vllm.model_executor.layers.indexer_topk"
 _SPARSE_MODULE = "vllm.model_executor.kernels.attention.dsa.sparse_mqa_logits"
-_REASON = "PPU SM89 uses the SAIL BF16/FP32 DeepSelect wheel instead of vllm._deepselect_C."
-_REMOVE_WHEN = "vLLM exposes a platform-selectable DeepSelect provider and capability hook."
+_REASON = (
+    "PPU SM89 uses the SAIL BF16/FP32 DeepSelect wheel instead of vllm._deepselect_C."
+)
+_REMOVE_WHEN = (
+    "vLLM exposes a platform-selectable DeepSelect provider and capability hook."
+)
 
 _original_has = _sparse.has_deep_select
 _original_stride = _topk.get_deep_select_stride_requirement
@@ -25,6 +29,15 @@ _original_topk = _topk.deep_select_topk
 _original_resolve = _topk.SparseIndexerTopk.resolve_backend
 _original_prefill_bf16 = _topk.SparseIndexerTopk.prefill_takes_bf16_logits
 _original_takes_bf16 = _topk.SparseIndexerTopk.takes_bf16_logits
+# PPU MODIFICATION: begin
+# Captured defensively: upstream variants without the cooperative hook (and
+# CPU test doubles) must not make this whole patch module unimportable. When
+# the attribute is absent there is no upstream constraint list to extend, so
+# the patched method contributes only the PPU-specific entry (fail closed).
+_original_cooperative_constraints = getattr(
+    _topk.SparseIndexerTopk, "_cooperative_constraints", None
+)
+# PPU MODIFICATION: end
 
 
 @patch(
@@ -80,7 +93,9 @@ def deep_select_topk(
     mask_out_of_range: bool = False,
 ) -> torch.Tensor:
     if not current_platform.is_ppu():
-        return _original_topk(input, topk, end, output_idx, indices_dtype, mask_out_of_range)
+        return _original_topk(
+            input, topk, end, output_idx, indices_dtype, mask_out_of_range
+        )
     if output_idx is not None:
         if (
             output_idx.ndim != 2
@@ -218,6 +233,37 @@ def _rebind_consumers():
                     reason=_REASON,
                     remove_when=_REMOVE_WHEN,
                 )(replacement)
+
+
+@patch(
+    _MODULE,
+    "SparseIndexerTopk._cooperative_constraints",
+    reason=(
+        "cooperative_topk has no PPU implementation, but upstream treats PPU 1.7 "
+        "(capability 9.0) as SM90+ and auto-selects it; the persistent kernel is "
+        "the implemented PPU path."
+    ),
+    remove_when=_REMOVE_WHEN,
+    # No allow_missing: a rename of this upstream hook must fail the patch
+    # install loudly (vllm_sail/patch/README.md); the None-tolerant capture
+    # above only guards the import side on variants outside the pin.
+)
+def _cooperative_constraints(self, logits, topk_tokens, num_rows):
+    # PPU MODIFICATION: begin (None-guarded original, see capture above)
+    failures = (
+        _original_cooperative_constraints(self, logits, topk_tokens, num_rows)
+        if _original_cooperative_constraints is not None
+        else []
+    )
+    # PPU MODIFICATION: end
+    if current_platform.is_ppu() and current_platform.is_device_capability((9, 0)):
+        # PPU 1.7 reports capability (9, 0), so upstream's SM90+ probe enables a
+        # kernel the SAIL wheel does not implement. Mark it unmet so the auto
+        # chain falls through to persistent_topk, which PPU does implement.
+        failures = list(failures) + [
+            "cooperative_topk has no PPU implementation; use persistent_topk"
+        ]
+    return failures
 
 
 _rebind_consumers()

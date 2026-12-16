@@ -109,6 +109,7 @@ def installed(monkeypatch, patch_utils_module):
                 ppu_deepseek_v4_dequant_gather=operation("gather810"),
                 ppu_deepseek_v41_mxfp8_dequant_gather=operation("gather810_mxfp8"),
                 ppu_deepseek_v41_nvfp4_dequant_gather=operation("gather810_nvfp4"),
+                ppu_deepseek_v41_int_dequant_gather=operation("gather810_int"),
             )
         ),
     )
@@ -264,6 +265,8 @@ def installed(monkeypatch, patch_utils_module):
     )
     module(BASE + ".compressor", rope_quant_insert=store)
     module(BASE + ".nvidia.prefill", dequantize_and_gather_k_cache=gather)
+    # Simulate SAIL MegaAttention capturing the upstream gather before patching.
+    module(PLUGIN + ".flash_mla_mega_attn", dequantize_and_gather_k_cache=gather)
     backend = type(
         "Backend",
         (),
@@ -279,7 +282,11 @@ def installed(monkeypatch, patch_utils_module):
         fused_indexer_q_rope_quant_int8=operation("q810"),
         indexer_k_norm_rope_store_int8=operation("k810"),
     )
-    module(PLUGIN + ".ops.latent_store", rope_quant_insert=operation("store810"))
+    module(
+        PLUGIN + ".ops.latent_store",
+        rope_quant_insert=operation("store810"),
+        rope_quant_insert_int=operation("store810_int"),
+    )
     module(PLUGIN + ".ops.engram_lookup", lookup=operation("lookup810"))
     module(
         PLUGIN + ".ops.cache_gather",
@@ -407,7 +414,7 @@ def test_selector_cache_and_engram(installed, cap):
     )
     assert state.engram.lookup(embedding, 1, 2, True) == "lookup810"
     assert state.calls[-1][1] == (embedding, 1, 2, True)
-    cache = types.SimpleNamespace(dtype="uint8", shape=(2, 16, 584))
+    cache = types.SimpleNamespace(dtype="uint8", shape=(2, 16, 584), dim=lambda: 3)
     assert (
         state.modules[BASE + ".nvidia.prefill"].dequantize_and_gather_k_cache(
             0, cache, 2, 3, 4, 16, 0
@@ -449,21 +456,58 @@ def test_fp8_main_cache_decoding_does_not_enable_int8(
     assert state.patch.indexer_k_norm_rope_store(*range(8), False) == "k_upstream"
 
 
-@pytest.mark.parametrize("record_bytes", [528, 584])
-def test_int8_main_cache_keeps_584_byte_contract(installed, record_bytes):
-    cache = types.SimpleNamespace(dtype="uint8", shape=(2, 64, record_bytes))
-    if record_bytes == 528:
-        with pytest.raises(ValueError, match="584"):
-            installed.patch.dequantize_and_gather_k_cache(0, cache, 2, None, 4, 64, 0)
-    else:
-        assert (
-            installed.patch.dequantize_and_gather_k_cache(0, cache, 2, None, 4, 64, 0)
-            == "gather810"
-        )
+@pytest.mark.parametrize("w8a8", [False, True])
+@pytest.mark.parametrize("record_bytes", [528, 288])
+@pytest.mark.parametrize(
+    "consumer_name", [BASE + ".nvidia.prefill", PLUGIN + ".flash_mla_mega_attn"]
+)
+def test_direct_integer_writer_gather_aliases_take_priority(
+    installed, w8a8, record_bytes, consumer_name
+):
+    state = installed
+    if not w8a8:
+        state.config.quant_config = None
+        state.resolve()
+    cache = types.SimpleNamespace(dtype="int8", shape=(2, 64, record_bytes))
+    writer = state.modules[BASE + ".compressor"].rope_quant_insert
+    assert writer(0, 1, 2, cache, 4, 2) == "store810_int"
+    assert state.calls[-1][2] == {"int4": record_bytes == 288}
+    consumer = state.modules[consumer_name].dequantize_and_gather_k_cache
+    assert consumer is state.patch.dequantize_and_gather_k_cache
+    state.patch._rebind_aliases()
+    assert state.modules[consumer_name].dequantize_and_gather_k_cache is consumer
+    assert consumer(0, cache, 2, None, 4, 64, 3) == "gather810_int"
+    assert state.calls[-2][0] == "register_v41_gather"
+    with pytest.raises(ValueError, match="FNUZ"):
+        consumer(0, cache, 2, None, 4, 64, 3, use_fnuz=True)
+
+
+@pytest.mark.parametrize("record_bytes", [528, 584, 288])
+def test_int8_main_cache_routes_by_record_width(installed, record_bytes):
+    cache = types.SimpleNamespace(
+        dtype="uint8", shape=(2, 64, record_bytes), dim=lambda: 3
+    )
+    args = (0, cache, 2, None, 4, 64, 0)
+    expected = {584: "gather810", 528: "gather810_mxfp8", 288: "gather810_nvfp4"}
+    assert (
+        installed.patch.dequantize_and_gather_k_cache(*args) == expected[record_bytes]
+    )
+    assert installed.calls[-1][1] == args
+    assert installed.calls[-1][2] == {}
+    if record_bytes in (528, 288):
+        assert installed.calls[-2][0] == "register_v41_gather"
     with pytest.raises(ValueError, match="584"):
-        installed.patch.dequantize_and_gather_k_cache(
-            0, cache, 2, None, 4, 64, 0, use_fnuz=True
-        )
+        installed.patch.dequantize_and_gather_k_cache(*args, use_fnuz=True)
+
+
+@pytest.mark.parametrize(
+    "dtype,shape",
+    [("uint8", (2, 64, 132)), ("bf16", (2, 64, 584)), ("uint8", (64, 584))],
+)
+def test_int8_main_cache_rejects_invalid_records(installed, dtype, shape):
+    cache = types.SimpleNamespace(dtype=dtype, shape=shape, dim=lambda: len(shape))
+    with pytest.raises(ValueError, match="INT8 gather supports"):
+        installed.patch.dequantize_and_gather_k_cache(0, cache, 2, None, 4, 64, 0)
 
 
 def _planar_dispatch(calls):
@@ -819,12 +863,23 @@ def test_early_late_import_and_idempotent_rebinding(installed):
         late.__dict__,
     )
     assert late.fused_indexer_q_rope_quant is state.patch.fused_indexer_q_rope_quant
+    mega = state.module(PLUGIN + ".flash_mla_mega_attn")
+    exec(
+        "from vllm.models.deepseek_v41.common.ops import dequantize_and_gather_k_cache",
+        mega.__dict__,
+    )
+    assert (
+        mega.dequantize_and_gather_k_cache is state.patch.dequantize_and_gather_k_cache
+    )
     state.patch._rebind_aliases()
     state.patch._rebind_aliases()
     other = object()
     state.modules[BASE + ".attention"].fused_indexer_q_rope_quant = other
     state.patch._rebind_aliases()
     assert state.modules[BASE + ".attention"].fused_indexer_q_rope_quant is other
+    mega.dequantize_and_gather_k_cache = other
+    state.patch._rebind_aliases()
+    assert mega.dequantize_and_gather_k_cache is other
 
 
 def test_patch_marker_metadata_and_duplicate_rejection(installed):
@@ -914,6 +969,7 @@ def sparse_indexer(installed):
     )
     state.config.attention_config = attention
     state.platform.is_cuda = lambda: True
+    state.platform.is_rocm = lambda: False
     state.platform.fp8_dtype = lambda: "float8_e4m3fn"
     state.module("vllm_sail.utils.deep_gemm", is_deep_gemm_supported=lambda: True)
     warmups = []
@@ -1311,6 +1367,529 @@ def test_paged_logits_delegates_sdk_without_software_fallback(kind, missing):
             )
         )
         assert logits(**kwargs) is output
+
+
+def test_integer_gather_dynamic_output_jit_contract():
+    """Execute the stub declared by the actual decorator; this does not verify device compilation or address correctness."""
+    from tests.support.source import definition
+
+    node = definition(
+        ROOT / "vllm_sail/models/deepseek_v41/ops/cache_gather.py",
+        "_gather_int_sm80_kernel",
+    )
+    calls = []
+
+    def jit(**kwargs):
+        calls.append(kwargs)
+        return lambda fn: fn
+
+    namespace = {"triton": types.SimpleNamespace(jit=jit)}
+    module = ast.Module(
+        body=[
+            ast.ImportFrom(
+                module="__future__",
+                names=[ast.alias(name="annotations")],
+                level=0,
+            ),
+            node,
+        ],
+        type_ignores=[],
+    )
+    exec(
+        compile(ast.fix_missing_locations(module), "<integer-gather>", "exec"),
+        namespace,
+    )
+    dynamic = {"offset", "OUT_STRIDE0", "OUT_STRIDE1", "OUT_ROWS"}
+    assert len(calls) == 1
+    assert set(calls[0]["do_not_specialize"]) == dynamic
+    annotations = namespace[node.name].__annotations__
+    assert dynamic.isdisjoint(annotations)
+    assert annotations["PAGE_SIZE"] == annotations["INT4"] == "tl.constexpr"
+
+
+@pytest.mark.parametrize("width", [288, 528])
+@pytest.mark.parametrize("rows,step,offset", [(97, 1, 0), (31, 2, 1), (53, 3, 7)])
+def test_integer_gather_launch_preserves_runtime_layout(
+    monkeypatch, width, rows, step, offset
+):
+    from tests.support.source import function
+
+    class Tensor:
+        def __init__(self, shape, strides, dtype):
+            self.shape, self.strides, self.dtype = shape, strides, dtype
+            self.ndim, self.device, self.is_cuda = len(shape), "cuda:0", True
+
+        def stride(self, dim):
+            return self.strides[dim]
+
+        def is_contiguous(self):
+            return True
+
+        def numel(self):
+            return self.shape[0]
+
+    calls = []
+
+    class Kernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                calls.append((grid, args, kwargs))
+
+            return launch
+
+    latent = types.ModuleType(PLUGIN + ".ops.latent_store")
+    latent.int_kv_cache_view = lambda cache, record: cache
+    monkeypatch.setitem(sys.modules, latent.__name__, latent)
+    gather = function(
+        "vllm_sail/models/deepseek_v41/ops/cache_gather.py",
+        "_gather_int_sm80_op",
+        {
+            "torch": types.SimpleNamespace(int8="int8", int32="int32", bfloat16="bf16"),
+            "_gather_int_sm80_kernel": Kernel(),
+            "_NUM_WORKERS": 128,
+        },
+    )
+    out = Tensor((2, rows, 512), ((rows + 11) * step * 512, step * 512, 1), "bf16")
+    cache = Tensor((4, 32, width), (32 * width + 64, width, 1), "int8")
+    seq = Tensor((2,), (1,), "int32")
+    table = Tensor((2, 3), (5, 1), "int32")
+    gather(out, cache, seq, None, table, 32, offset)
+    grid, args, kwargs = calls[0]
+    assert grid == (2, 128)
+    assert args == (out, cache, seq, None, table, offset)
+    assert kwargs == dict(
+        OUT_STRIDE0=out.stride(0),
+        OUT_STRIDE1=out.stride(1),
+        OUT_ROWS=rows,
+        TABLE_STRIDE=5,
+        TABLE_COLS=3,
+        PAGE_STRIDE=32 * width + 64,
+        PAGE_SIZE=32,
+        NUM_PAGES=4,
+        INT4=width == 288,
+        num_warps=4,
+    )
+
+
+@pytest.fixture
+def swa_kv_ops(modules):
+    """Execute the actual ops helper; replace only tensor operations and the underlying device writer."""
+    from tests.support.source import function
+
+    events, tensor_events = [], []
+
+    class Tensor:
+        def __init__(self, values=(), *, dtype="bf16", width=None, contiguous=True):
+            self.values, self.dtype = tuple(values), dtype
+            self.width, self._contiguous = width, contiguous
+            self.shape = (
+                (len(self.values),) if width is None else (len(self.values), width)
+            )
+            self.device = "cuda"
+
+        def dim(self):
+            return len(self.shape)
+
+        def numel(self):
+            return len(self.values)
+
+        def is_contiguous(self):
+            return self._contiguous
+
+        def to(self, dtype):
+            tensor_events.append(("to", self, dtype))
+            return Tensor(
+                self.values, dtype=dtype, width=self.width, contiguous=self._contiguous
+            )
+
+        def contiguous(self):
+            tensor_events.append(("contiguous", self))
+            return (
+                self
+                if self._contiguous
+                else Tensor(self.values, dtype=self.dtype, width=self.width)
+            )
+
+        def __getitem__(self, index):
+            return Tensor(self.values[index], dtype=self.dtype, width=self.width)
+
+    torch = modules("torch", Tensor=Tensor, bfloat16="bf16", uint8="uint8", int8="int8")
+    ops = modules(
+        PLUGIN + ".ops.latent_store",
+        torch=torch,
+        rope_quant_insert_int=lambda *args: events.append(("int", args)),
+        rope_quant_insert_mxfp8=lambda *args: events.append(("fp", args)),
+    )
+    function(
+        "vllm_sail/models/deepseek_v41/ops/latent_store.py",
+        "write_swa_kv",
+        ops.__dict__,
+    )
+    return types.SimpleNamespace(
+        Tensor=Tensor, ops=ops, events=events, tensor_events=tensor_events
+    )
+
+
+@pytest.fixture
+def swa_writers(modules, patch_utils_module, swa_kv_ops):
+    """Use actual patch imports, installation and the ops helper with stub collectives and device writers."""
+    from tests.support.modules import load_patch
+
+    events, Tensor = swa_kv_ops.events, swa_kv_ops.Tensor
+
+    def native(*args):
+        events.append(("upstream", args))
+        return "upstream"
+
+    class Attention:
+        _fused_qnorm_rope_kv_insert = native
+        forward_kv = native
+
+    attention = modules(BASE + ".attention", DeepseekV4Attention=Attention)
+    dspark = modules(BASE + ".nvidia.dspark", _insert_context_kv=native)
+    modules(
+        "vllm_sail.patch.utils",
+        patch=patch_utils_module.patch,
+        PATCH_MARKER=patch_utils_module.PATCH_MARKER,
+    )
+    context = types.SimpleNamespace(attn_metadata=None)
+    modules("vllm.forward_context", get_forward_context=lambda: context)
+    logs = []
+    logger = types.SimpleNamespace(info=lambda *args: logs.append(args))
+    modules("vllm.logger", init_logger=lambda name: logger)
+    q_out = object()
+
+    def fused_q(*args):
+        events.append(("q", args))
+        return q_out
+
+    modules(
+        "torch",
+        Tensor=Tensor,
+        bfloat16="bf16",
+        uint8="uint8",
+        int8="int8",
+        remainder=lambda tensor, divisor: tensor,
+        ops=types.SimpleNamespace(
+            _C=types.SimpleNamespace(
+                fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert=fused_q
+            )
+        ),
+    )
+    local = Tensor([10, 11], width=512)
+    gathered = Tensor([10, 11, 20, 21], width=512)
+    local_positions = Tensor([6, 7], dtype="int64")
+    positions = Tensor([6, 7, 2, 3], dtype="int64")
+    slots = Tensor([31, -1, 64, -1], dtype="int64")
+    latent = Tensor([12, 13], width=512)
+    gathered_latent = Tensor([12, 13, 22, 23], width=512)
+
+    def gather(tensor, dim):
+        assert dim == 0
+        assert tensor is local or tensor is latent
+        events.append(("gather", tensor))
+        return gathered if tensor is local else gathered_latent
+
+    modules(
+        "vllm.distributed",
+        get_pcp_group=lambda: types.SimpleNamespace(all_gather=gather),
+    )
+    prefix = "vllm_sail/patch/enhancement/attention/"
+    target = load_patch(prefix + "dsv41_swa_mxfp8_insert.py")
+    producer = load_patch(prefix + "dsv41_kv_insert_mxfp8.py")
+    cache = types.SimpleNamespace(
+        dtype="int8", shape=(3, 32, 528), dim=lambda: 3, device="cuda"
+    )
+    metadata = types.SimpleNamespace(
+        block_size=32,
+        slot_mapping=Tensor([0, 1], dtype="int64"),
+        cache_positions=positions,
+        cache_slot_mapping=slots,
+    )
+    context.attn_metadata = {"swa": metadata}
+    rotary = types.SimpleNamespace(cos_sin_cache=object())
+    layer = types.SimpleNamespace(
+        kv_mxfp8=True,
+        use_pcp=True,
+        swa_cache_layer=types.SimpleNamespace(prefix="swa", kv_cache=cache),
+        rotary_emb=rotary,
+        accepts_unnormed_unroped_query=True,
+        n_local_heads=64,
+        padded_heads=64,
+        eps=1e-6,
+        compressor=None,
+        indexer=None,
+        _run_parallel_input_projections=lambda x: (x, "kv_score", None),
+        _split_qkv_and_norm=lambda x: (None, None, local),
+    )
+    target._scratch_page = lambda *a: types.SimpleNamespace(view=lambda *a: "scratch")
+    return types.SimpleNamespace(
+        attention=attention,
+        dspark=dspark,
+        layer=layer,
+        context=context,
+        metadata=metadata,
+        local=local,
+        gathered=gathered,
+        local_positions=local_positions,
+        positions=positions,
+        slots=slots,
+        latent=latent,
+        gathered_latent=gathered_latent,
+        q_out=q_out,
+        events=events,
+        logs=logs,
+        target=target,
+        producer=producer,
+    )
+
+
+@pytest.mark.parametrize("cache_dtype", ["int8", "uint8"])
+@pytest.mark.parametrize(
+    "kv_dtype,kv_contiguous,slots_contiguous",
+    [
+        ("bf16", True, True),
+        ("bf16", False, False),
+        ("fp32", True, False),
+        ("fp32", False, True),
+    ],
+)
+@pytest.mark.parametrize(
+    "kv_rows,slot_rows,position_rows",
+    [(4, 4, 4), (2, 4, 3), (4, 2, 3), (4, 3, 2), (0, 4, 3), (4, 0, 3), (4, 3, 0)],
+)
+def test_swa_kv_helper_prepares_routes_and_clips_rows(
+    swa_kv_ops,
+    cache_dtype,
+    kv_dtype,
+    kv_contiguous,
+    slots_contiguous,
+    kv_rows,
+    slot_rows,
+    position_rows,
+):
+    s = swa_kv_ops
+    kv = s.Tensor(range(kv_rows), dtype=kv_dtype, width=512, contiguous=kv_contiguous)
+    slots = s.Tensor(
+        (0, -1, 32, -1)[:slot_rows], dtype="int64", contiguous=slots_contiguous
+    )
+    positions = s.Tensor(range(position_rows), dtype="int64")
+    cache = types.SimpleNamespace(dtype=cache_dtype)
+    cs = object()
+    rows = s.ops.write_swa_kv(kv, cache, slots, positions, cs)
+    assert rows == min(kv_rows, slot_rows, position_rows)
+    assert len(s.events) == 1
+    kind, args = s.events[0]
+    assert kind == ("int" if cache_dtype == "int8" else "fp")
+    latent, written_positions, written_cs, written_cache, written_slots, ratio = args
+    assert latent.dtype == "bf16" and latent.is_contiguous()
+    assert latent.shape == kv.shape and latent.values == kv.values
+    assert (latent is kv) == (kv_dtype == "bf16" and kv_contiguous)
+    assert written_positions is positions and written_cs is cs
+    assert written_cache is cache and cache.dtype == cache_dtype
+    assert written_slots.dtype == "int64" and written_slots.is_contiguous()
+    assert written_slots.values == slots.values[:rows]
+    assert ratio == 1
+    expected_operations = (
+        (["to"] if kv_dtype != "bf16" else [])
+        + (["contiguous"] if not kv_contiguous else [])
+        + (["contiguous"] if not slots_contiguous else [])
+    )
+    assert [event[0] for event in s.tensor_events] == expected_operations
+    assert kv.dtype == kv_dtype and kv.is_contiguous() == kv_contiguous
+    assert slots.numel() == slot_rows and slots.is_contiguous() == slots_contiguous
+
+
+@pytest.mark.parametrize("cache_dtype", ["int8", "uint8"])
+def test_swa_kv_helper_preserves_writer_errors(swa_kv_ops, monkeypatch, cache_dtype):
+    s = swa_kv_ops
+    positions = s.Tensor([0, 1], dtype="int64", contiguous=False)
+    error = ValueError("writer metadata validation")
+    calls = []
+
+    def fail(*args):
+        calls.append(args)
+        raise error
+
+    monkeypatch.setattr(
+        s.ops,
+        "rope_quant_insert_int" if cache_dtype == "int8" else "rope_quant_insert_mxfp8",
+        fail,
+    )
+    with pytest.raises(ValueError) as caught:
+        s.ops.write_swa_kv(
+            s.Tensor([10, 11], width=512),
+            types.SimpleNamespace(dtype=cache_dtype),
+            s.Tensor([0, -1], dtype="int64"),
+            positions,
+            object(),
+        )
+    assert caught.value is error
+    assert len(calls) == 1 and calls[0][1] is positions
+    assert not positions.is_contiguous() and not s.tensor_events
+    assert not s.events
+
+
+@pytest.mark.parametrize("entry", ["target", "forward_kv", "dspark"])
+@pytest.mark.parametrize("cache_dtype", ["int8", "uint8"])
+def test_swa_patch_entries_share_ops_preparation_and_log_rows(
+    swa_writers, swa_kv_ops, entry, cache_dtype
+):
+    s = swa_writers
+    assert (
+        s.target.write_swa_kv is s.producer.write_swa_kv is swa_kv_ops.ops.write_swa_kv
+    )
+    s.layer.use_pcp = False
+    s.layer.swa_cache_layer.kv_cache.dtype = cache_dtype
+    kv = swa_kv_ops.Tensor([10, 11, 12], dtype="fp32", width=512, contiguous=False)
+    slots = swa_kv_ops.Tensor([0, -1, 32, -1], dtype="int64", contiguous=False)
+    s.metadata.slot_mapping = slots
+    s.layer._split_qkv_and_norm = lambda x: (None, None, kv)
+    q = object()
+    if entry == "target":
+        result = s.attention.DeepseekV4Attention._fused_qnorm_rope_kv_insert(
+            s.layer, q, kv, s.local_positions, s.context.attn_metadata
+        )
+        assert result is q
+    elif entry == "forward_kv":
+        result = s.attention.DeepseekV4Attention.forward_kv(
+            s.layer, s.local_positions, object()
+        )
+        assert result is None
+    else:
+        result = s.dspark._insert_context_kv(s.layer, kv, s.local_positions, slots)
+        assert result is None
+    assert len(s.events) == 1
+    kind, args = s.events[0]
+    assert kind == ("int" if cache_dtype == "int8" else "fp")
+    assert args[0].dtype == "bf16" and args[0].is_contiguous()
+    assert args[0].values == kv.values
+    assert args[1] is s.local_positions and args[2] is s.layer.rotary_emb.cos_sin_cache
+    assert args[3] is s.layer.swa_cache_layer.kv_cache
+    assert args[4].values == (0, -1) and args[4].is_contiguous()
+    assert args[5] == 1
+    assert len(s.logs) == 1
+    if entry == "target":
+        assert s.logs[0][1:] == (True, 0, 2, 32, cache_dtype)
+    else:
+        assert s.logs[0][1:] == (
+            "forward_kv" if entry == "forward_kv" else "dspark context",
+            2,
+            32,
+            cache_dtype,
+        )
+
+
+@pytest.mark.parametrize("pcp", [False, True])
+@pytest.mark.parametrize("pad", [False, True])
+def test_integer_target_writer_preserves_pcp_cache_and_local_q(swa_writers, pcp, pad):
+    s = swa_writers
+    s.layer.use_pcp = pcp
+    s.layer.n_local_heads = 32 if pad else 64
+    q = object()
+    result = s.attention.DeepseekV4Attention._fused_qnorm_rope_kv_insert(
+        s.layer, q, s.local, s.local_positions, s.context.attn_metadata
+    )
+    assert result is (s.q_out if pad else q)
+    assert [kind for kind, _ in s.events] == (
+        (["gather"] if pcp else []) + (["q"] if pad else []) + ["int"]
+    )
+    args = s.events[-1][1]
+    assert args[0] is (s.gathered if pcp else s.local)
+    assert args[1] is (s.positions if pcp else s.local_positions)
+    assert args[3] is s.layer.swa_cache_layer.kv_cache
+    assert args[4].values == (s.slots.values if pcp else (0, 1))
+    assert args[5] == 1
+    if pad:
+        q_args = next(args for kind, args in s.events if kind == "q")
+        assert q_args[0] is q and q_args[1] is s.local
+        assert q_args[2] == "scratch"
+        assert q_args[3].numel() == (0 if pcp else 2)
+        assert q_args[4] is s.local_positions
+        assert q_args[11] is False
+
+
+@pytest.mark.parametrize("pcp", [False, True])
+@pytest.mark.parametrize("has_latent", [False, True])
+def test_integer_forward_kv_gathers_compressed_latent_and_positions(
+    swa_writers, pcp, has_latent
+):
+    s = swa_writers
+    s.layer.use_pcp = pcp
+
+    class Compressor:
+        def __call__(self, score, positions):
+            assert score == "kv_score" and positions is s.local_positions
+            s.events.append(("compress", positions))
+            return s.latent if has_latent else None
+
+        def insert_cache(self, *args):
+            s.events.append(("compressed_write", args))
+
+    s.layer.compressor = Compressor()
+    s.layer.indexer_rotary_emb = object()
+    s.layer.indexer = types.SimpleNamespace(
+        owns_k=True, _produce_k=lambda *args: s.events.append(("index_write", args))
+    )
+    s.attention.DeepseekV4Attention.forward_kv(s.layer, s.local_positions, object())
+    assert [kind for kind, _ in s.events] == (
+        (["gather"] if pcp else [])
+        + ["int", "compress"]
+        + (["gather"] if pcp and has_latent else [])
+        + ["compressed_write", "index_write"]
+    )
+    write = next(args for kind, args in s.events if kind == "int")
+    assert write[0] is (s.gathered if pcp else s.local)
+    assert write[1] is (s.positions if pcp else s.local_positions)
+    assert write[4].values == (s.slots.values if pcp else (0, 1))
+    expected = (s.gathered_latent if pcp else s.latent) if has_latent else None
+    compressed, index = s.events[-2][1], s.events[-1][1]
+    assert compressed[0] is expected and index[0] is expected
+    assert compressed[1] is write[1] and index[1] is write[1]
+    assert compressed[2] is s.layer.rotary_emb
+    assert index[2] is s.layer.indexer_rotary_emb
+
+
+@pytest.mark.parametrize("entry", ["target", "forward_kv"])
+@pytest.mark.parametrize("field", ["cache_positions", "cache_slot_mapping"])
+def test_integer_pcp_writer_requires_gather_metadata(swa_writers, entry, field):
+    s = swa_writers
+    setattr(s.metadata, field, None)
+    with pytest.raises(AssertionError):
+        if entry == "target":
+            s.attention.DeepseekV4Attention._fused_qnorm_rope_kv_insert(
+                s.layer, object(), s.local, s.local_positions, s.context.attn_metadata
+            )
+        else:
+            s.attention.DeepseekV4Attention.forward_kv(
+                s.layer, s.local_positions, object()
+            )
+    assert not s.events
+
+
+@pytest.mark.parametrize("entry", ["target", "forward_kv"])
+def test_floating_pcp_writer_keeps_upstream(swa_writers, entry):
+    s = swa_writers
+    s.layer.swa_cache_layer.kv_cache.dtype = "uint8"
+    if entry == "target":
+        result = s.attention.DeepseekV4Attention._fused_qnorm_rope_kv_insert(
+            s.layer, object(), s.local, s.local_positions, s.context.attn_metadata
+        )
+    else:
+        result = s.attention.DeepseekV4Attention.forward_kv(
+            s.layer, s.local_positions, object()
+        )
+    assert result == "upstream"
+    assert [kind for kind, _ in s.events] == ["upstream"]
+
+
+def test_dspark_integer_writer_uses_caller_cache_rows_without_extra_gather(swa_writers):
+    s = swa_writers
+    s.dspark._insert_context_kv(s.layer, s.gathered, s.positions, s.slots)
+    assert [kind for kind, _ in s.events] == ["int"]
+    args = s.events[0][1]
+    assert args[0] is s.gathered and args[1] is s.positions
+    assert args[4].values == s.slots.values
 
 
 def test_fp8_indexer_software_fallback_is_removed():

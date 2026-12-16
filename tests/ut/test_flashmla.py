@@ -18,6 +18,82 @@ from tests.support.source import (
 )
 
 
+@pytest.mark.parametrize("width", [656, 584, 528])
+@pytest.mark.parametrize("positional", [False, True])
+def test_sparse_fp8_bytes_are_viewed_without_changing_extra(width, positional):
+    views = []
+    typed = object()
+    cache = SimpleNamespace(
+        dtype="uint8",
+        shape=(2, 64, 1, width),
+        view=lambda dtype: views.append(dtype) or typed,
+    )
+    extra = SimpleNamespace(dtype="uint8", shape=(8, 64, 1, 288))
+    namespace = {"torch": SimpleNamespace(uint8="uint8", float8_e4m3fn="fp8")}
+    adapt = function(
+        "vllm_sail/patch/enhancement/attention/flashmla_ops.py",
+        "_ppu_sparse_fp8_args",
+        namespace,
+    )
+    indices = object()
+    args = (
+        (object(), cache, None, None, 512, None, None, None, False, True, indices)
+        if positional
+        else ()
+    )
+    kwargs = {"extra_k_cache": extra}
+    if not positional:
+        kwargs.update(k_cache=cache, is_fp8_kvcache=True, indices=indices)
+    adapted, keywords = adapt(args, kwargs)
+    assert (adapted[1] if positional else keywords["k_cache"]) is typed
+    assert keywords["extra_k_cache"] is extra
+    assert views == ["fp8"]
+
+
+@pytest.mark.parametrize(
+    "dtype,width,fp8,sparse",
+    [
+        ("int8", 528, True, True),
+        ("fp8", 528, True, True),
+        ("uint8", 528, False, True),
+        ("uint8", 528, True, False),
+        ("uint8", 288, True, True),
+        ("bf16", 512, True, True),
+    ],
+)
+def test_sparse_encoding_adapter_keeps_other_contracts(dtype, width, fp8, sparse):
+    def forbidden(*args):
+        raise AssertionError(
+            "Explicit encodings, dense paths and unknown records must not be converted"
+        )
+
+    cache = SimpleNamespace(dtype=dtype, shape=(2, 64, 1, width), view=forbidden)
+    namespace = {"torch": SimpleNamespace(uint8="uint8", float8_e4m3fn="fp8")}
+    adapt = function(
+        "vllm_sail/patch/enhancement/attention/flashmla_ops.py",
+        "_ppu_sparse_fp8_args",
+        namespace,
+    )
+    kwargs = dict(
+        k_cache=cache, is_fp8_kvcache=fp8, indices=object() if sparse else None
+    )
+    args, result = adapt((), kwargs)
+    assert args == () and result["k_cache"] is cache
+
+
+def test_sparse_encoding_adapter_is_wired_only_inside_ppu_branch():
+    body = function(
+        "vllm_sail/patch/enhancement/attention/flashmla_ops.py",
+        "flash_mla_with_kvcache",
+        {
+            "current_platform": SimpleNamespace(is_ppu=lambda: False),
+            "_upstream_flash_mla_with_kvcache": lambda *a, **k: (a, k),
+        },
+    )
+    cache = object()
+    assert body(k_cache=cache) == ((), {"k_cache": cache})
+
+
 @pytest.mark.parametrize(
     "patch_module,upstream_module",
     (
@@ -109,6 +185,12 @@ def test_sparse_backend_import_registers_fp8_patch(modules, patch_utils_module):
     class Impl:
         def _fp8_flash_mla_kernel(self, *args, **kwargs):
             pass
+
+        # The strict (no allow_missing) BF16 small-head patch binds this
+        # pinned-upstream hook at install; the stub models the pinned
+        # mainline where it exists.
+        def _should_use_bf16_small_head_kernel(self, *args, **kwargs):
+            return False
 
     original = Impl._fp8_flash_mla_kernel
     modules("torch")

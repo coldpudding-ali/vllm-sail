@@ -17,6 +17,24 @@ on:
         description: Validated SAIL source of the reused wheels
         type: string
         default: ""
+      scope:
+        type: string
+        default: all
+      changed_files:
+        type: string
+        default: '[]'
+      ready_epoch:
+        description: Wall-clock start of the reuse budget, after wheel upload or donor validation
+        type: string
+        default: ""
+      ppu_shards:
+        description: Maximum shards per PPU resource shape
+        type: number
+        default: 3
+      ppu_parallel:
+        description: Maximum concurrent cluster submissions
+        type: number
+        default: 4
 
 permissions:
   contents: read
@@ -24,17 +42,26 @@ permissions:
 cache-mode: none
 
 jobs:
-  upstream-reuse:
-    name: Upstream reuse (M890 single card)
+  plan:
+    name: Plan upstream reuse
     runs-on: sail-cluster
-    timeout-minutes: 120
+    timeout-minutes: 10
     container:
       image: ghcr.io/actions/actions-runner:latest
     defaults:
       run:
         shell: bash
+    outputs:
+      image: ${{ steps.runtime-image.outputs.image }}
+      stamp: ${{ steps.plan.outputs.stamp }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      has_cpu: ${{ steps.plan.outputs.has_cpu }}
+      has_ppu: ${{ steps.plan.outputs.has_ppu }}
+      legacy: ${{ steps.plan.outputs.legacy }}
+      planned: ${{ steps.plan.outputs.planned }}
     steps:
-      - name: Prepare private runtime directories and masked K8s log_dir
+      - &workspace
+        name: Prepare private runtime directories and masked K8s log_dir
         id: runtime
         run: |
           if command -v python3 >/dev/null 2>&1; then
@@ -75,7 +102,8 @@ jobs:
             printf 'upstream=%s\n' "$upstream"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Require disabled cache access
+      - &check-cache
+        name: Require disabled cache access
         uses: actions/github-script@v7
         with:
           script: |
@@ -83,7 +111,8 @@ jobs:
               core.setFailed('PPU CI requires cache-mode: none');
             }
 
-      - name: Check out vLLM SAIL
+      - &checkout-sail
+        name: Check out vLLM SAIL
         uses: actions/checkout@v4
         with:
           github-server-url: https://github.com
@@ -91,29 +120,32 @@ jobs:
           path: ${{ steps.runtime.outputs.source_rel }}
           persist-credentials: false
 
-      - name: Verify checked-out revision
+      - &verify-sail
+        name: Verify checked-out revision
         env:
           EXPECTED_SHA: ${{ inputs.pr_head_sha || github.sha }}
           SOURCE_DIR: ${{ steps.runtime.outputs.source }}
         run: test "$(git -c safe.directory="$SOURCE_DIR" -C "$SOURCE_DIR" rev-parse HEAD)" = "$EXPECTED_SHA"
 
-      - name: Check out trusted K8s entrypoint
+      - &checkout-planner
+        name: Check out trusted planner
         uses: actions/checkout@v4
         with:
           github-server-url: https://github.com
           ref: ${{ github.sha }}
-          sparse-checkout: scripts/ci/ppu_k8s_pod_entrypoint.sh
-          sparse-checkout-cone-mode: false
+          sparse-checkout: scripts/ci
           path: ${{ steps.runtime.outputs.trusted_rel }}
           persist-credentials: false
 
-      - name: Verify trusted K8s entrypoint revision
+      - &verify-planner
+        name: Verify trusted planner revision
         env:
           EXPECTED_SHA: ${{ github.sha }}
           TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
         run: test "$(git -c safe.directory="$TRUSTED_DIR" -C "$TRUSTED_DIR" rev-parse HEAD)" = "$EXPECTED_SHA"
 
-      - name: Resolve the pinned upstream ref
+      - &pin
+        name: Resolve the pinned upstream ref
         id: upstream
         env:
           SOURCE_DIR: ${{ steps.runtime.outputs.source }}
@@ -122,7 +154,8 @@ jobs:
           [[ "$pin" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid upstream pin"; exit 1; }
           echo "ref=$pin" >> "$GITHUB_OUTPUT"
 
-      - name: Check out pinned upstream source
+      - &checkout-tests
+        name: Check out pinned upstream source
         uses: actions/checkout@v4
         with:
           repository: vllm-project/vllm
@@ -130,32 +163,30 @@ jobs:
           path: ${{ steps.runtime.outputs.upstream_rel }}
           persist-credentials: false
 
-      - name: Verify upstream revision
+      - &verify-tests
+        name: Verify upstream revision
         env:
           EXPECTED_SHA: ${{ steps.upstream.outputs.ref }}
           UPSTREAM_DIR: ${{ steps.runtime.outputs.upstream }}
         run: test "$(git -c safe.directory="$UPSTREAM_DIR" -C "$UPSTREAM_DIR" rev-parse HEAD)" = "$EXPECTED_SHA"
 
-      - name: Download CI-built wheels
-        uses: actions/download-artifact@v4
-        with:
-          name: ppu-wheels-${{ inputs.build_run_id }}
-          path: ${{ steps.runtime.outputs.wheels }}
-          run-id: ${{ inputs.build_run_id }}
-          repository: ${{ github.repository }}
-          github-token: ${{ github.token }}
-
       - name: Set the CI runtime image
         id: runtime-image
         uses: actions/github-script@v7
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         with:
           retries: 3
           script: |
             if (context.eventName !== 'pull_request' && !/^[0-9a-f]{40}$/.test(context.sha)) {
               throw new Error('Expected 40-character workflow commit SHA');
             }
+            const defaultBranch = (process.env.DEFAULT_BRANCH || context.payload?.repository?.default_branch || '').trim();
+            if (context.eventName === 'pull_request' && !defaultBranch) {
+              throw new Error('Expected repository default_branch for pull_request event');
+            }
             const ref = context.eventName === 'pull_request'
-              ? context.payload.repository.default_branch
+              ? defaultBranch
               : context.sha;
             const { data } = await github.rest.repos.getContent({
               owner: context.repo.owner,
@@ -210,6 +241,253 @@ jobs:
             core.exportVariable('PPU_CI_RUNTIME_IMAGE', image);
             core.setOutput('image', image);
 
+      - name: Validate the complete inventory and select shards
+        id: plan
+        env:
+          SOURCE: ${{ steps.runtime.outputs.source }}
+          UPSTREAM: ${{ steps.runtime.outputs.upstream }}
+          TRUSTED: ${{ steps.runtime.outputs.trusted }}
+          TESTED_SAIL_COMMIT: ${{ inputs.pr_head_sha || github.sha }}
+          EXPECTED_SAIL_COMMIT: ${{ inputs.wheel_source_sha || inputs.pr_head_sha || github.sha }}
+          EXPECTED_VLLM_COMMIT: ${{ steps.upstream.outputs.ref }}
+          SCOPE: ${{ inputs.scope }}
+          CHANGES: ${{ inputs.changed_files }}
+          SHARDS: ${{ inputs.ppu_shards }}
+          PR_MODE: ${{ inputs.pr_mode }}
+        run: |
+          echo "stamp=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          # Older release branches have only the original single-card launcher.
+          if [[ "$PR_MODE" == true && "$SCOPE" != changed &&
+                ! -e "$SOURCE/scripts/ci/ppu_upstream_reuse.py" &&
+                ! -d "$SOURCE/tests/upstream_reuse/modules" &&
+                -f "$SOURCE/tests/upstream_reuse/REUSE_MANIFEST.toml" ]]; then
+            {
+              echo 'legacy=true'
+              echo 'has_cpu=false'
+              echo 'has_ppu=true'
+              echo 'matrix={"include":[{"id":"legacy","nodes":1,"cards_per_node":1}]}'
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 -I "$TRUSTED/scripts/ci/ppu_upstream_reuse.py" plan \
+            --source "$SOURCE" --upstream "$UPSTREAM" --scope "$SCOPE" --changes "$CHANGES" \
+            --ppu-shards "$SHARDS" --github-output "$GITHUB_OUTPUT" --output "$RUNNER_TEMP/plan.json"
+          echo "planned=$(date +%s)" >> "$GITHUB_OUTPUT"
+
+      - name: Publish the immutable execution plan
+        if: steps.plan.outputs.legacy != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: reuse-plan-${{ steps.plan.outputs.stamp }}
+          path: ${{ runner.temp }}/plan.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - &clean-workspace
+        name: Clean up isolated checkout directories
+        if: always() && steps.runtime.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          SOURCE_REL: ${{ steps.runtime.outputs.source_rel }}
+          TRUSTED_REL: ${{ steps.runtime.outputs.trusted_rel }}
+          WHEELS_REL: ${{ steps.runtime.outputs.wheels_rel }}
+          UPSTREAM_REL: ${{ steps.runtime.outputs.upstream_rel }}
+        run: |
+          : "${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is required}"
+          for rel in "${SOURCE_REL:-}" "${TRUSTED_REL:-}" "${WHEELS_REL:-}" "${UPSTREAM_REL:-}"; do
+            [[ -n "$rel" ]] || continue
+            if [[ ! "$rel" =~ ^\.ppu-[a-z0-9-]+-[0-9]+-[0-9]+$ ]]; then
+              echo "::warning::Skipping unexpected checkout path: $rel" >&2
+              continue
+            fi
+            target="${GITHUB_WORKSPACE}/${rel}"
+            if [[ -d "$target" && ! -L "$target" ]]; then
+              chmod -R u+w -- "$target" 2>/dev/null || true
+            fi
+            if [[ -e "$target" || -L "$target" ]]; then
+              rm -rf -- "$target"
+            fi
+          done
+
+  cpu:
+    name: CPU upstream reuse
+    needs: plan
+    if: needs.plan.outputs.has_cpu == 'true'
+    runs-on: sail-cluster
+    timeout-minutes: ${{ inputs.pr_mode && 30 || 90 }}
+    container:
+      image: ${{ needs.plan.outputs.image }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - *workspace
+      - *check-cache
+      - &budget
+        name: Set reuse deadline
+        id: budget
+        uses: actions/github-script@v7
+        env:
+          READY: ${{ inputs.ready_epoch }}
+          PR_MODE: ${{ inputs.pr_mode }}
+        with:
+          script: |
+            const pr = process.env.PR_MODE === 'true';
+            let start = Number(process.env.READY);
+            if (!Number.isSafeInteger(start) || start < 0 || (pr && !start)) {
+              throw new Error('Missing or invalid wheel readiness timestamp');
+            }
+            if (pr && Number(process.env.GITHUB_RUN_ATTEMPT) > 1) {
+              // A retry can inherit already successful build and plan jobs.
+              const {data} = await github.rest.actions.getWorkflowRunAttempt({
+                ...context.repo, run_id: context.runId, attempt_number: Number(process.env.GITHUB_RUN_ATTEMPT)
+              });
+              start = Math.max(start, Math.floor(Date.parse(data.run_started_at) / 1000));
+              if (!Number.isSafeInteger(start)) throw new Error('Invalid retry start');
+            }
+            const deadline = pr ? start + 1800 : 0;
+            core.setOutput('start', String(start));
+            core.setOutput('runtime', String(Math.floor(Date.now() / 1000)));
+            core.setOutput('deadline', String(deadline));
+      - *checkout-sail
+      - *verify-sail
+      - *pin
+      - *checkout-tests
+      - *verify-tests
+      - &download-wheels
+        name: Download CI-built wheels
+        uses: actions/download-artifact@v4
+        with:
+          name: ppu-wheels-${{ inputs.build_run_id }}
+          path: ${{ steps.runtime.outputs.wheels }}
+          run-id: ${{ inputs.build_run_id }}
+          repository: ${{ github.repository }}
+          github-token: ${{ github.token }}
+
+      - &download-plan
+        name: Download upstream reuse plan
+        if: needs.plan.outputs.legacy != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: reuse-plan-${{ needs.plan.outputs.stamp }}
+          path: ${{ steps.runtime.outputs.wheels }}
+
+      - name: Run CPU shards with no visible accelerators
+        env:
+          SOURCE: ${{ steps.runtime.outputs.source }}
+          WHEELS_DIR: ${{ steps.runtime.outputs.wheels }}
+          VLLM_SOURCE_ROOT: ${{ steps.runtime.outputs.upstream }}
+          REUSE_RESULTS_DIR: ${{ steps.runtime.outputs.artifacts }}/reuse
+          REUSE_PLAN: ${{ steps.runtime.outputs.wheels }}/plan.json
+          REUSE_SHARD: cpu
+          REUSE_CARDS: "0"
+          REUSE_DISPATCH_EPOCH: ${{ needs.plan.outputs.planned }}
+          REUSE_RUNTIME_EPOCH: ${{ steps.budget.outputs.runtime }}
+          REUSE_DEADLINE: ${{ steps.budget.outputs.deadline }}
+          TESTED_SAIL_COMMIT: ${{ inputs.pr_head_sha || github.sha }}
+          EXPECTED_SAIL_COMMIT: ${{ inputs.wheel_source_sha || inputs.pr_head_sha || github.sha }}
+          EXPECTED_VLLM_COMMIT: ${{ steps.upstream.outputs.ref }}
+        run: |
+          # Include installation and preflight in the remaining PR budget.
+          launcher="$SOURCE/scripts/ci/ppu_upstream_reuse.sh"
+          if [[ "$REUSE_DEADLINE" == 0 ]]; then
+            exec bash "$launcher"
+          fi
+          [[ "$REUSE_DEADLINE" =~ ^[1-9][0-9]*$ ]] || exit 1
+          left=$((REUSE_DEADLINE - $(date +%s)))
+          # Leave time for the runner to stop detached pytest process groups.
+          (( left > 10 )) || { echo "::error::CPU reuse budget exhausted"; exit 1; }
+          export REUSE_DEADLINE=$((REUSE_DEADLINE - 10))
+          timeout --kill-after=10s "${left}s" bash "$launcher"
+
+      # Keep timing next to the reports in the same artifact. A failed-jobs
+      # retry can inherit the plan and any subset of successful shard jobs.
+      - &execution
+        name: Record the PR execution attempt
+        id: execution
+        if: >-
+          inputs.pr_mode && !cancelled() && steps.budget.outcome == 'success' &&
+          needs.plan.outputs.legacy != 'true'
+        env:
+          START: ${{ steps.budget.outputs.start }}
+          RESULTS: ${{ steps.runtime.outputs.artifacts }}/reuse
+        run: |
+          [[ -d "$RESULTS" && ! -L "$RESULTS" ]] || exit 1
+          set -C
+          printf '{"attempt":%s,"budget_start":%s}\n' "$GITHUB_RUN_ATTEMPT" "$START" > "$RESULTS/attempt.json"
+
+      - name: Publish CPU diagnostics
+        if: always() && steps.runtime.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: reuse-shard-${{ needs.plan.outputs.stamp }}-cpu
+          path: ${{ steps.runtime.outputs.artifacts }}/reuse
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 14
+      - *clean-workspace
+
+  upstream-reuse:
+    name: M890 reuse ${{ matrix.id }} (${{ matrix.nodes }} x ${{ matrix.cards_per_node }})
+    needs: plan
+    if: needs.plan.outputs.has_ppu == 'true'
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ inputs.ppu_parallel }}
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: sail-cluster
+    timeout-minutes: ${{ inputs.pr_mode && 30 || 120 }}
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - *workspace
+      - *check-cache
+      - *budget
+      - *checkout-sail
+      - *verify-sail
+      - name: Check out trusted K8s entrypoint
+        uses: actions/checkout@v4
+        with:
+          github-server-url: https://github.com
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/ci/ppu_k8s_pod_entrypoint.sh
+          sparse-checkout-cone-mode: false
+          path: ${{ steps.runtime.outputs.trusted_rel }}
+          persist-credentials: false
+
+      - name: Verify trusted K8s entrypoint revision
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
+        run: test "$(git -c safe.directory="$TRUSTED_DIR" -C "$TRUSTED_DIR" rev-parse HEAD)" = "$EXPECTED_SHA"
+
+      - *pin
+      - *checkout-tests
+      - *verify-tests
+      - *download-wheels
+      - *download-plan
+      - name: Record cluster dispatch
+        id: dispatch
+        env:
+          DEADLINE: ${{ steps.budget.outputs.deadline }}
+        run: |
+          now="$(date +%s)"
+          minutes=100
+          if [[ "$DEADLINE" != 0 ]]; then
+            [[ "$DEADLINE" =~ ^[1-9][0-9]*$ ]] && (( now + 10 < DEADLINE )) || exit 1
+            minutes=$(( (DEADLINE - now + 59) / 60 ))
+            DEADLINE=$((DEADLINE - 10))
+          fi
+          {
+            echo "test_deadline=$DEADLINE"
+            echo "epoch=$now"
+            echo "minutes=$minutes"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Run strict M890 reuse on K8s PPU cluster
         id: cluster
         uses: t-head/ci-infra/cluster-run@3661b2f715e378431ea06f2124fb0e78b4c1c20b
@@ -220,18 +498,22 @@ jobs:
           SAIL_K8S_UPSTREAM_REL: ${{ steps.runtime.outputs.upstream_rel }}
           SAIL_K8S_ART_NONCE: ${{ steps.runtime.outputs.art_nonce }}
           PPU_CI_SOURCE_SHA: ${{ inputs.pr_head_sha || github.sha }}
-          PPU_CI_DEVICE_COUNT: "1"
+          PPU_CI_DEVICE_COUNT: ${{ matrix.cards_per_node }}
+          REUSE_SHARD: ${{ matrix.id }}
+          REUSE_DISPATCH_EPOCH: ${{ steps.dispatch.outputs.epoch }}
+          REUSE_PLANNED_EPOCH: ${{ needs.plan.outputs.planned }}
+          REUSE_RUNNER_EPOCH: ${{ steps.budget.outputs.runtime }}
+          REUSE_DEADLINE: ${{ steps.dispatch.outputs.test_deadline }}
           PPU_CI_REQUIRE_PR_ARTIFACT: ${{ inputs.pr_mode }}
           PPU_CI_WHEEL_SOURCE_SHA: ${{ inputs.wheel_source_sha || inputs.pr_head_sha || github.sha }}
           PPU_CI_EXPECTED_VLLM_COMMIT: ${{ steps.upstream.outputs.ref }}
         with:
           namespace: ppu-sched
-          nnodes: 0
-          nproc_per_node: 1
+          nnodes: ${{ matrix.nodes == 1 && '0' || matrix.nodes }}
+          nproc_per_node: ${{ matrix.cards_per_node }}
           node_selector: board-type=ZW-M890P
-          image: ${{ steps.runtime-image.outputs.image }}
-          timeout_minutes: 45
-          execution_timeout_minutes: 70
+          image: ${{ needs.plan.outputs.image }}
+          timeout_minutes: ${{ steps.dispatch.outputs.minutes }}
           source_dir: /workspace/staged
           log_dir: ${{ steps.runtime.outputs.log_dir }}
           default_nas_mounts: none
@@ -239,6 +521,8 @@ jobs:
           container_options: |
             shm_size: 8Gi
           command: |
+            export REUSE_RUNTIME_EPOCH="$(date +%s)"
+            export REUSE_PLAN="/wheels/plan.json"
             bash "${SOURCE_DIR}/${SAIL_K8S_TRUSTED_REL}/scripts/ci/ppu_k8s_pod_entrypoint.sh" upstream-reuse
 
       - name: Collect and validate K8s pod artifacts
@@ -250,6 +534,7 @@ jobs:
           PPU_CI_ARTIFACT_DIR: ${{ steps.runtime.outputs.artifacts }}
           WORKER_OUTCOME: ${{ steps.cluster.outcome }}
           ARTIFACT_MODE: upstream-reuse
+          OCCUPIED_HOURS: ${{ steps.cluster.outputs.occupied_ppu_card_hours }}
         run: |
           python3 -I - <<'PY'
           import base64
@@ -515,45 +800,94 @@ jobs:
               for rel_path, data in extracted.items():
                   _safe_write_bytes(stage_path / rel_path, data)
 
+              hours = os.environ.get("OCCUPIED_HOURS", "")
+              if re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", hours):
+                  _safe_write_bytes(stage_path / "reuse" / "cluster-hours.txt", hours.encode())
+
               for item in stage_path.iterdir():
                   shutil.move(str(item), str(art_path / item.name))
           finally:
               shutil.rmtree(stage_path, ignore_errors=True)
           PY
 
+      - *execution
       - name: Upload upstream reuse diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ppu-upstream-reuse-m890-${{ github.run_id }}-${{ github.run_attempt }}
+          name: reuse-shard-${{ needs.plan.outputs.stamp }}-${{ matrix.id }}
+          overwrite: true
           path: |
             ${{ steps.runtime.outputs.artifacts }}/**
             ${{ steps.runtime.outputs.wheels }}/wheel-manifest.json
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 14
 
-      - name: Clean up isolated checkout directories
-        if: always() && steps.runtime.outcome == 'success'
-        continue-on-error: true
+      - *clean-workspace
+
+  summarize:
+    name: Check every upstream reuse shard
+    needs: [plan, cpu, upstream-reuse]
+    if: always()
+    runs-on: sail-cluster
+    timeout-minutes: 5
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    defaults:
+      run:
         shell: bash
+    steps:
+      - *workspace
+      - *check-cache
+      - *checkout-planner
+      - *verify-planner
+      - *download-plan
+      - name: Fetch all execution receipts
+        if: needs.plan.outputs.legacy != 'true' && (needs.plan.outputs.has_cpu == 'true' || needs.plan.outputs.has_ppu == 'true')
+        uses: actions/download-artifact@v4
+        with:
+          pattern: reuse-shard-${{ needs.plan.outputs.stamp }}-*
+          path: ${{ steps.runtime.outputs.artifacts }}
+
+      - name: Validate results against the original plan
+        if: needs.plan.outputs.legacy != 'true'
         env:
-          SOURCE_REL: ${{ steps.runtime.outputs.source_rel }}
-          TRUSTED_REL: ${{ steps.runtime.outputs.trusted_rel }}
-          WHEELS_REL: ${{ steps.runtime.outputs.wheels_rel }}
-          UPSTREAM_REL: ${{ steps.runtime.outputs.upstream_rel }}
+          PLAN: ${{ steps.runtime.outputs.wheels }}/plan.json
+          RESULTS: ${{ steps.runtime.outputs.artifacts }}
+          TRUSTED: ${{ steps.runtime.outputs.trusted }}
+          READY: ${{ inputs.ready_epoch }}
+          BUDGET: ${{ inputs.pr_mode && '1800' || '0' }}
         run: |
-          : "${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is required}"
-          for rel in "${SOURCE_REL:-}" "${TRUSTED_REL:-}" "${WHEELS_REL:-}" "${UPSTREAM_REL:-}"; do
-            [[ -n "$rel" ]] || continue
-            if [[ ! "$rel" =~ ^\.ppu-[a-z0-9-]+-[0-9]+-[0-9]+$ ]]; then
-              echo "::warning::Skipping unexpected checkout path: $rel" >&2
-              continue
-            fi
-            target="${GITHUB_WORKSPACE}/${rel}"
-            if [[ -d "$target" && ! -L "$target" ]]; then
-              chmod -R u+w -- "$target" 2>/dev/null || true
-            fi
-            if [[ -e "$target" || -L "$target" ]]; then
-              rm -rf -- "$target"
-            fi
+          python3 -I "$TRUSTED/scripts/ci/ppu_upstream_reuse.py" summarize \
+            --plan "$PLAN" --results "$RESULTS" --ready-epoch "${READY:-0}" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --budget "$BUDGET" --output "$RUNNER_TEMP/reuse-summary.json"
+
+      - name: Upload upstream reuse summary
+        if: always() && needs.plan.outputs.legacy != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: reuse-summary-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/reuse-summary.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Require all and only the planned jobs
+        if: always()
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          HAS_CPU: ${{ needs.plan.outputs.has_cpu }}
+          HAS_PPU: ${{ needs.plan.outputs.has_ppu }}
+          CPU_RESULT: ${{ needs.cpu.result }}
+          PPU_RESULT: ${{ needs.upstream-reuse.result }}
+        run: |
+          [[ "$PLAN_RESULT" == success ]] || exit 1
+          for lane in CPU PPU; do
+            planned="HAS_${lane}"
+            result="${lane}_RESULT"
+            case "${!planned}:${!result}" in
+              true:success|false:skipped) ;;
+              *) echo "::error::Unexpected $lane job outcome: ${!planned}:${!result}"; exit 1 ;;
+            esac
           done
+      - *clean-workspace

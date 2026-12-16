@@ -21,10 +21,16 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     get_fp8_min_max,
 )
 from vllm.platforms import current_platform
-from vllm.utils.import_utils import has_deep_gemm
+from vllm.utils.import_utils import has_deep_gemm as _has_deep_gemm
 from vllm.utils.math_utils import cdiv
 
 import vllm_sail.envs as ppu_envs
+
+
+@torch.compiler.assume_constant_result
+def has_deep_gemm() -> bool:
+    return _has_deep_gemm()
+
 
 best_configs = None
 MAX_DECODE_BS = 1025
@@ -33,6 +39,9 @@ CANDIDATE_Ms = [1, 2, 4, 8] + list(range(16, MAX_DECODE_BS, 16))
 
 @functools.cache
 def get_deep_gemm_best_configs():
+    # The modern SM90 API does not consume the legacy HGGC tuned-config table.
+    if is_ppu_17():
+        return None
     config_dir = os.path.join(
         os.path.dirname(os.path.realpath(__file__)), "deepgemm_configs"
     )
@@ -249,6 +258,11 @@ _quant_mode_impl: Any | None = None
 _activation_and_mul_impl: Callable[..., Any] | None = None
 _activation_and_mul_masked_impl: Callable[..., Any] | None = None
 
+# Per-feature symbol table; load the SDK on first use instead of guessing
+# capabilities from the distribution version.
+_deep_gemm_apis: dict[str, Callable[..., Any] | None] = {}
+_deep_gemm_initialized = False
+
 
 def _lazy_init() -> None:
     """Import deep_gemm and resolve symbols on first use."""
@@ -287,45 +301,11 @@ def _lazy_init() -> None:
         _activation_and_mul_impl, \
         _activation_and_mul_masked_impl
 
-    # fast path
-    if (
-        _fp8_gemm_nt_impl is not None
-        or _fp8_einsum_impl is not None
-        or _grouped_masked_impl is not None
-        or _fp8_grouped_nopad_impl is not None
-        or _int8_gemm_nt_impl is not None
-        or _int8_einsum_impl is not None
-        or _int8_grouped_nopad_impl is not None
-        or _int8_grouped_masked_impl is not None
-        or _bf16_gemm_nt_impl is not None
-        or _bf16_grouped_nopad_impl is not None
-        or _bf16_grouped_masked_impl is not None
-        or _fp4_grouped_nopad_impl is not None
-        or _fp4_grouped_fused_impl is not None
-        or _fp4_grouped_masked_impl is not None
-        or _fp8_fp4_grouped_nopad_impl is not None
-        or _fp8_fp4_grouped_fused_impl is not None
-        or _fp8_fp4_grouped_masked_impl is not None
-        or _preprocess_weights_and_scales_impl is not None
-        or _w4a16_grouped_nopad_impl is not None
-        or _w4a16_grouped_fused_impl is not None
-        or _w4a16_grouped_masked_impl is not None
-        or _fp8_mqa_logits_impl is not None
-        or _fp8_paged_mqa_logits_impl is not None
-        or _int8_mqa_logits_impl is not None
-        or _int8_paged_mqa_logits_impl is not None
-        or _fp8_fp4_mqa_logits_impl is not None
-        or _fp8_fp4_paged_mqa_logits_impl is not None
-        or _fp4_mqa_avg_logits_impl is not None
-        or _fp4_paged_mqa_avg_logits_impl is not None
-        or _get_paged_mqa_logits_metadata_impl is not None
-        or _tf32_hc_prenorm_gemm_impl is not None
-        or _mega_mhc_impl is not None
-        or _get_mk_alignment_for_contiguous_layout_impl is not None
-        or _transform_sf_into_required_layout_impl is not None
-        or _moe_align_block_size_impl is not None
-        or _activation_and_mul_impl is not None
-    ):
+    global _deep_gemm_initialized
+
+    # Cache only after a full resolution; a partial symbol set does not make
+    # the whole API family available.
+    if _deep_gemm_initialized:
         return
 
     if not has_deep_gemm():
@@ -408,13 +388,143 @@ def _lazy_init() -> None:
     _quant_mode_impl = getattr(_dg, "QuantMode", None)
     _activation_and_mul_impl = getattr(_dg, "activation_and_mul", None)
     _activation_and_mul_masked_impl = getattr(_dg, "activation_and_mul_masked", None)
+
+    if is_ppu_17():
+        # Legacy HGGC aliases are not used on SM90; missing symbols stay
+        # unavailable so callers fall back first.
+        if dg_has_renamed_entries():
+            # Unified line: the conflicting generic entries are legacy-arch
+            # only; V900 resolves the ppu0017_* names instead.
+            _fp8_gemm_nt_impl = getattr(_dg, "ppu0017_fp8_gemm_nt", None)
+            _bf16_gemm_nt_impl = getattr(_dg, "bf16_gemm_nt", None)
+            _bf16_grouped_masked_impl = getattr(
+                _dg, "ppu0017_m_grouped_bf16_gemm_nt_masked", None
+            )
+            _grouped_masked_impl = getattr(
+                _dg, "ppu0017_fp8_m_grouped_gemm_nt_masked", None
+            )
+        else:
+            _fp8_gemm_nt_impl = getattr(_dg, "fp8_gemm_nt", None)
+            _bf16_gemm_nt_impl = getattr(_dg, "bf16_gemm_nt", None)
+            _bf16_grouped_masked_impl = getattr(
+                _dg, "m_grouped_bf16_gemm_nt_masked", None
+            )
+        for name in (
+            "m_grouped_fp8_gemm_nt_contiguous",
+            "m_grouped_fp8_gemm_nt_nopad",
+            "m_grouped_fp8_gemm_nt_fused",
+            "m_grouped_fp8_fp4_gemm_nt_contiguous",
+            "m_grouped_fp8_fp4_gemm_nt_nopad",
+            "m_grouped_fp8_fp4_gemm_nt_masked",
+            "m_grouped_fp8_fp4_gemm_nt_fused",
+            "m_grouped_bf16_gemm_nt_contiguous",
+            "m_grouped_bf16_gemm_nt_fused",
+            "get_mk_alignment_for_contiguous_layout",
+        ):
+            function = getattr(_dg, name, None)
+            _deep_gemm_apis[name] = function if callable(function) else None
+        if dg_has_renamed_entries():
+            # Unified line: the nopad names are legacy-arch only (fp8) or
+            # removed (fp8_fp4); V900 nopad callers route through the unified
+            # contiguous entry in the wrapper functions below. The fused and
+            # masked families move to the ppu0017_* signatures.
+            _deep_gemm_apis["m_grouped_fp8_gemm_nt_nopad"] = None
+            _deep_gemm_apis["m_grouped_fp8_fp4_gemm_nt_nopad"] = None
+            for legacy_name, renamed_name in (
+                ("m_grouped_fp8_gemm_nt_fused", "ppu0017_m_grouped_fp8_gemm_nt_fused"),
+                (
+                    "m_grouped_fp8_fp4_gemm_nt_masked",
+                    "ppu0017_m_grouped_fp8_fp4_gemm_nt_masked",
+                ),
+                (
+                    "m_grouped_fp8_fp4_gemm_nt_fused",
+                    "ppu0017_m_grouped_fp8_fp4_gemm_nt_fused",
+                ),
+                (
+                    "m_grouped_bf16_gemm_nt_fused",
+                    "ppu0017_m_grouped_bf16_gemm_nt_fused",
+                ),
+            ):
+                function = getattr(_dg, renamed_name, None)
+                _deep_gemm_apis[legacy_name] = function if callable(function) else None
+            _deep_gemm_apis["ppu0017_moe_align_block_size"] = getattr(
+                _dg, "ppu0017_moe_align_block_size", None
+            )
+    _deep_gemm_apis.update(
+        fp8_gemm_nt=_fp8_gemm_nt_impl,
+        bf16_gemm_nt=_bf16_gemm_nt_impl,
+        int8_gemm_nt=_int8_gemm_nt_impl,
+        int8_einsum=_int8_einsum_impl,
+        bf16_m_grouped_gemm_nt_masked=_bf16_grouped_masked_impl,
+        fp8_m_grouped_gemm_nt_masked=_grouped_masked_impl,
+        fp8_einsum=_fp8_einsum_impl,
+    )
     DeepGemmQuantScaleFMT.init_oracle_cache()
+    _deep_gemm_initialized = True
+
+
+def has_deep_gemm_api(name: str) -> bool:
+    """Look up one adapted API; an installed package does not make every
+    quantization combination executable."""
+    _lazy_init()
+    return callable(_deep_gemm_apis.get(name))
+
+
+def _require_deep_gemm_api(name: str) -> Callable[..., Any]:
+    _lazy_init()
+    function = _deep_gemm_apis.get(name)
+    if not callable(function):
+        raise RuntimeError(
+            f"SAIL DeepGEMM has no adapted interface {name}; select an "
+            "available portable backend or install the SAIL SDK matching "
+            "this device."
+        )
+    return function
+
+
+def m_grouped_fp8_gemm_nt_contiguous(a, b, d, grouped_layout, **kwargs):
+    """Modern block-padded contiguous layout; rejects compact nopad rows."""
+    kwargs.setdefault("disable_ue8m0_cast", True)
+    return _require_deep_gemm_api("m_grouped_fp8_gemm_nt_contiguous")(
+        a, b, d, grouped_layout, **kwargs
+    )
+
+
+def m_grouped_fp8_gemm_nt_compact(a, b, d, m_rows, expected_m: int, **kwargs):
+    """Modern true nopad; m_rows and the legacy per-row expert_ids are not
+    interchangeable."""
+    if type(expected_m) is not int or expected_m < 0:
+        raise ValueError("compact nopad expected_m must be a non-negative host integer")
+    kwargs.setdefault("disable_ue8m0_cast", True)
+    return _require_deep_gemm_api("m_grouped_fp8_gemm_nt_nopad")(
+        a, b, d, m_rows, expected_m, **kwargs
+    )
+
+
+def m_grouped_bf16_gemm_nt_contiguous(a, b, d, grouped_layout, **kwargs):
+    """Modern BF16 contiguous; no alias is fabricated when BF16 nopad is
+    absent."""
+    return _require_deep_gemm_api("m_grouped_bf16_gemm_nt_contiguous")(
+        a, b, d, grouped_layout, **kwargs
+    )
 
 
 def get_num_sms() -> int:
     _lazy_init()
     _dg = importlib.import_module("deep_gemm")
     return int(_dg.get_num_sms())
+
+
+@functools.cache
+def get_deep_gemm_contiguous_alignment() -> int:
+    """Logical M/K alignment of the modern contiguous layout, not the
+    quantization scale group size."""
+    alignment = _require_deep_gemm_api("get_mk_alignment_for_contiguous_layout")()
+    if type(alignment) is not int or alignment <= 0:
+        raise RuntimeError(
+            "SAIL DeepGEMM contiguous alignment must be a positive integer"
+        )
+    return alignment
 
 
 @functools.cache
@@ -430,6 +540,11 @@ def get_mk_alignment_for_contiguous_layout(
         block = 128
     else:
         block = 1
+    if is_ppu_17():
+        # Existing callers use the second entry as the scale group/storage
+        # unit; it must not become TMA alignment. Modern callers query the
+        # logical K alignment via get_deep_gemm_contiguous_alignment.
+        return [get_deep_gemm_contiguous_alignment(), block]
     return [1, block]
 
 
@@ -445,20 +560,62 @@ def fp8_gemm_nt(*args, **kwargs):
     _lazy_init()
     if _fp8_gemm_nt_impl is None:
         return _missing(*args, **kwargs)
+    if is_ppu_17():
+        kwargs.setdefault("disable_ue8m0_cast", True)
     return _fp8_gemm_nt_impl(*args, **kwargs)
 
 
-def m_grouped_fp8_gemm_nt_nopad(*args, **kwargs):
+def m_grouped_fp8_gemm_nt_nopad(a, b, d, rows, counts=None, **kwargs):
     _lazy_init()
-    if _fp8_grouped_nopad_impl is None:
-        return _missing(*args, **kwargs)
-    return _fp8_grouped_nopad_impl(*args, **kwargs)
+    if is_ppu_17() and dg_has_renamed_entries():
+        # Unified line: the legacy nopad entry rejects PPU 1.7. The permute
+        # already produces the aligned m_indices layout (rows carry -1 for
+        # padding), which is exactly the unified contiguous contract.
+        # Channelwise scales ([M,1] with K>128) are not accepted by that
+        # entry; channelwise FP8 MoE is routed to the portable backend by
+        # the experts oracle and never reaches this wrapper at runtime.
+        impl = _deep_gemm_apis.get("m_grouped_fp8_fp4_gemm_nt_contiguous")
+        if not callable(impl):
+            return _missing()
+        if a[1].dim() == 2 and a[1].size(1) == 1 and a[0].size(1) > 128:
+            raise RuntimeError(
+                "PPU 1.7 unified DeepGEMM FP8 grouped GEMM accepts only "
+                "128-block K-granularity scales; channelwise FP8 must use "
+                "the portable MoE backend."
+            )
+        kwargs.setdefault("disable_ue8m0_cast", True)
+        return impl(a, b, d, rows, **kwargs)
+    if _fp8_grouped_nopad_impl is not None:
+        if counts is None:
+            return _fp8_grouped_nopad_impl(a, b, d, rows, **kwargs)
+        return _fp8_grouped_nopad_impl(a, b, d, rows, counts, **kwargs)
+    modern_impl = _deep_gemm_apis.get("m_grouped_fp8_gemm_nt_nopad")
+    if not (is_ppu_17() and callable(modern_impl)):
+        return _missing()
+    # The PPU 1.7 build exposes only the 2.6 signature, which takes the
+    # per-expert token counts as ``m_rows`` and a host ``expected_m``. The row
+    # ids are only needed when no counts are passed (warmup).
+    num_groups = b[0].shape[0]
+    if counts is None:
+        counts = torch.bincount(rows[rows >= 0], minlength=num_groups).to(torch.int32)
+    align = get_mk_alignment_for_contiguous_layout(is_blockwise=True)[0]
+    expected_m = max(1, -(-(d.shape[0] - num_groups * (align - 1)) // num_groups))
+    kwargs.setdefault("disable_ue8m0_cast", True)
+    # FP8 activation quant emits column-major scale views for the contiguous
+    # kernels; the nopad entry asserts a plain contiguous 2-D scale tensor.
+    if not a[1].is_contiguous():
+        a = (a[0], a[1].contiguous())
+    return modern_impl(a, b, d, counts, expected_m, **kwargs)
 
 
 def fp8_m_grouped_gemm_nt_masked(*args, **kwargs):
     _lazy_init()
     if _grouped_masked_impl is None:
         return _missing(*args, **kwargs)
+    if is_ppu_17():
+        # Matches the other FP8 wrappers: the PPU 1.7 scale oracle resolves to
+        # FLOAT32_CEIL_UE8M0, so keep the entry from re-casting UE8M0 scales.
+        kwargs.setdefault("disable_ue8m0_cast", True)
     return _grouped_masked_impl(*args, **kwargs)
 
 
@@ -514,13 +671,96 @@ def bf16_gemm_nt(*args, **kwargs):
 
 def m_grouped_bf16_gemm_nt_nopad(*args, **kwargs):
     _lazy_init()
+    if is_ppu_17() and dg_has_renamed_entries():
+        # Unified line: the bf16 nopad entry is legacy-arch only; the
+        # aligned m_indices layout maps to the bf16 contiguous entry.
+        impl = _deep_gemm_apis.get("m_grouped_bf16_gemm_nt_contiguous")
+        if not callable(impl):
+            return _missing()
+        # Callers pass (a, b, d, m_indices, experts_for_rows); the unified
+        # entry's 5th parameter is compiled_dims, so drop experts_for_rows
+        # exactly like the fp8/fp4 nopad wrappers do.
+        return impl(*args[:4], **kwargs)
     if _bf16_grouped_nopad_impl is None:
         return _missing(*args, **kwargs)
     return _bf16_grouped_nopad_impl(*args, **kwargs)
 
 
+def _mxfp4_e8m0_scales_to_fp32(scales: torch.Tensor) -> torch.Tensor:
+    """Decode raw uint8 E8M0 MXFP4 scales to float32 (``2 ** (e - 127)``).
+
+    The unified PPU 1.7 entries accept float32 gran-32 scales and pack them
+    into UE8M0 internally when ``disable_ue8m0_cast=False``.
+    """
+    return (scales.to(torch.int32) << 23).view(torch.float32)
+
+
+def _ppu17_unified_fp4_operands(a, b):
+    """Adapt (packed-uint8, raw-uint8-scale) MXFP4 operands to the unified
+    contiguous contract: int8-viewed packed FP4 plus float32 gran-32 scales
+    (raw E8M0 decoded) or already-prepacked int32 weight scales."""
+    a_q, a_sf = a
+    b_q, b_sf = b
+    if a_q.dtype == torch.uint8:
+        a_q = a_q.view(torch.int8)
+    if b_q.dtype == torch.uint8:
+        b_q = b_q.view(torch.int8)
+    if a_sf.dtype == torch.uint8:
+        a_sf = _mxfp4_e8m0_scales_to_fp32(a_sf)
+    elif a_sf.dtype == torch.uint16:
+        a_sf = _mxfp4_e8m0_scales_to_fp32(a_sf.contiguous().view(torch.uint8))
+    if b_sf.dtype == torch.uint8:
+        b_sf = _mxfp4_e8m0_scales_to_fp32(b_sf)
+    elif b_sf.dtype == torch.uint16:
+        # Legacy col-major E8M0 pairs (preprocess_mxfp4_scales output):
+        # decode to row-major float32; the library packs it per call.
+        b_sf = _mxfp4_e8m0_scales_to_fp32(b_sf.contiguous().view(torch.uint8))
+    return (a_q, a_sf), (b_q, b_sf)
+
+
+def mxfp4_scales_to_ppu17_packed(
+    scales: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    """Prepack preprocessed MXFP4 weight scales for the unified PPU 1.7 line.
+
+    ``preprocess_mxfp4_scales`` returns uint16 col-major E8M0 pairs (the
+    legacy-arch consumption format). The unified entries validate prepacked
+    int32 UE8M0 scales, so decode to float32 row-major once at load time and
+    let the library pack them — the same convention the library's own tests
+    use (``transform_sf_into_required_layout(..., (1, 32), num_groups=E)``).
+    """
+    _lazy_init()
+    transform = getattr(
+        importlib.import_module("deep_gemm"),
+        "transform_sf_into_required_layout",
+        None,
+    )
+    if not callable(transform):
+        return _missing()
+    sf = _mxfp4_e8m0_scales_to_fp32(scales.contiguous().view(torch.uint8))
+    num_groups, n, k_packed = weight.shape
+    return transform(sf, n, k_packed * 2, (1, 32), num_groups=num_groups)
+
+
 def m_grouped_fp4_gemm_nt_nopad(*args, **kwargs):
     _lazy_init()
+    if is_ppu_17() and dg_has_renamed_entries():
+        # Unified line: the generic fp4 nopad entry is legacy-arch only and
+        # the dedicated ppu0017 nopad entry was removed. The aligned
+        # m_indices permute maps to the unified contiguous entry, which
+        # dispatches packed-FP4 operands to the PPU 1.7 1d1d kernels.
+        impl = _deep_gemm_apis.get("m_grouped_fp8_fp4_gemm_nt_contiguous")
+        if not callable(impl):
+            return _missing()
+        a, b, bias, d, m_indices = args[:5]
+        if bias is not None and bias.numel() > 0:
+            raise RuntimeError(
+                "PPU 1.7 unified DeepGEMM fp4 contiguous GEMM has no bias "
+                "epilogue; bias-bearing MXFP4 MoE needs the fused entry."
+            )
+        a, b = _ppu17_unified_fp4_operands(a, b)
+        kwargs.setdefault("disable_ue8m0_cast", False)
+        return impl(a, b, d, m_indices, **kwargs)
     if _fp4_grouped_nopad_impl is None:
         return _missing(*args, **kwargs)
     return _fp4_grouped_nopad_impl(*args, **kwargs)
@@ -528,6 +768,15 @@ def m_grouped_fp4_gemm_nt_nopad(*args, **kwargs):
 
 def m_grouped_fp4_gemm_nt_fused(*args, **kwargs):
     _lazy_init()
+    if is_ppu_17() and dg_has_renamed_entries():
+        # The legacy fp4 fused entry (m_rows/configs signature) is
+        # legacy-arch only on the unified line. PPU 1.7 MXFP4 MoE uses the
+        # unified contiguous path; the experts class gates the fused env
+        # path off accordingly.
+        raise RuntimeError(
+            "The legacy fp4 fused MoE entry is not available for PPU 1.7 "
+            "on the unified DeepGEMM line; use the unified contiguous path."
+        )
     if _fp4_grouped_fused_impl is None:
         return _missing(*args, **kwargs)
     return _fp4_grouped_fused_impl(*args, **kwargs)
@@ -535,6 +784,25 @@ def m_grouped_fp4_gemm_nt_fused(*args, **kwargs):
 
 def fp4_m_grouped_gemm_nt_masked(*args, **kwargs):
     _lazy_init()
+    if is_ppu_17() and dg_has_renamed_entries():
+        # Unified line: the generic fp4 masked entry is legacy-arch only;
+        # the ppu0017 unified masked entry consumes both FP8 and packed-FP4
+        # operands (float32 gran-32 scales are packed internally).
+        impl = getattr(
+            importlib.import_module("deep_gemm"),
+            "ppu0017_m_grouped_fp8_fp4_gemm_nt_masked",
+            None,
+        )
+        if not callable(impl):
+            return _missing()
+        a, b, bias, d, masked_m, expected_m = args[:6]
+        if bias is not None and bias.numel() > 0:
+            raise RuntimeError(
+                "PPU 1.7 unified DeepGEMM fp4 masked GEMM has no bias epilogue."
+            )
+        a, b = _ppu17_unified_fp4_operands(a, b)
+        kwargs.setdefault("disable_ue8m0_cast", False)
+        return impl(a, b, d, masked_m, expected_m, **kwargs)
     if _fp4_grouped_masked_impl is None:
         return _missing(*args, **kwargs)
     return _fp4_grouped_masked_impl(*args, **kwargs)
@@ -562,15 +830,40 @@ def m_grouped_fp8_fp4_gemm_nt_nopad(*args, **kwargs):
     return _fp8_fp4_grouped_nopad_impl(*args, **kwargs)
 
 
-def m_grouped_fp8_fp4_gemm_nt_fused(*args, **kwargs):
+def _fp8_fp4_fused_impl() -> Callable[..., Any] | None:
+    """Resolve the fused FP8-activation grouped GEMM for the installed build."""
     _lazy_init()
-    if _fp8_fp4_grouped_fused_impl is None:
+    if is_ppu_17():
+        # PPU 1.7 always takes the API-table entry: on the unified line the
+        # table holds the ppu0017_* renamed fused signature, while the plain
+        # module attribute is the legacy-arch-only generic entry.
+        modern_impl = _deep_gemm_apis.get("m_grouped_fp8_fp4_gemm_nt_fused")
+        if callable(modern_impl):
+            return modern_impl
+        return None
+    if _fp8_fp4_grouped_fused_impl is not None:
+        return _fp8_fp4_grouped_fused_impl
+    return None
+
+
+def m_grouped_fp8_fp4_gemm_nt_fused(*args, **kwargs):
+    impl = _fp8_fp4_fused_impl()
+    if impl is None:
         return _missing(*args, **kwargs)
-    return _fp8_fp4_grouped_fused_impl(*args, **kwargs)
+    return impl(*args, **kwargs)
 
 
 def fp8_fp4_m_grouped_gemm_nt_masked(*args, **kwargs):
     _lazy_init()
+    if is_ppu_17():
+        # PPU 1.7 takes the API-table entry, which on the unified line holds
+        # the ppu0017_* renamed masked signature (same positional contract:
+        # (a, b, d, masked_m, expected_m, **kwargs)); the generic module
+        # attribute is legacy-arch only there.
+        modern_impl = _deep_gemm_apis.get("m_grouped_fp8_fp4_gemm_nt_masked")
+        if callable(modern_impl):
+            return modern_impl(*args, **kwargs)
+        return _missing(*args, **kwargs)
     if _fp8_fp4_grouped_masked_impl is None:
         return _missing(*args, **kwargs)
     return _fp8_fp4_grouped_masked_impl(*args, **kwargs)
@@ -642,6 +935,24 @@ def has_fused_act_quant() -> bool:
     """
     _lazy_init()
     return _activation_and_mul_impl is not None and _quant_mode_impl is not None
+
+
+def has_fused_moe() -> bool:
+    """Whether DeepGEMM exposes the PPU1.7 double-fused MoE entry points.
+
+    `moe_align_block_size` produces the route/block metadata,
+    `m_grouped_fp8_fp4_gemm_nt_fused` consumes it (gather-read GEMM), and
+    `activation_and_mul(route_ids=...)` skips the invalid routes in place.
+    """
+    _lazy_init()
+    return (
+        _moe_align_block_size_impl is not None
+        and _fp8_fp4_fused_impl() is not None
+        and _activation_mode_impl is not None
+        and _quant_mode_impl is not None
+        and _activation_and_mul_impl is not None
+        and "route_ids" in (_activation_and_mul_impl.__doc__ or "")
+    )
 
 
 def has_masked_fused_act_quant() -> bool:
@@ -1201,6 +1512,12 @@ def tf32_hc_prenorm_gemm(
 def get_compile_mode(*args, **kwargs):
     _lazy_init()
     if _get_compile_mode_impl is None:
+        # Optional JIT tuning knob: the PPU deep_gemm 2.6.2 build does not
+        # expose it, and warmup only uses it to force mode 1 around its
+        # shape sweep, so its absence must not abort warmup. PPU 1.0/1.5
+        # keep the original missing-symbol behaviour.
+        if is_ppu_17():
+            return None
         return _missing(*args, **kwargs)
     return _get_compile_mode_impl(*args, **kwargs)
 
@@ -1208,6 +1525,8 @@ def get_compile_mode(*args, **kwargs):
 def set_compile_mode(*args, **kwargs):
     _lazy_init()
     if _set_compile_mode_impl is None:
+        if is_ppu_17():
+            return None
         return _missing(*args, **kwargs)
     return _set_compile_mode_impl(*args, **kwargs)
 
@@ -1299,9 +1618,14 @@ def should_use_deepgemm_for_fp8_linear(
 
 
 @functools.cache
+def _is_ppu_15() -> bool:
+    return current_platform.is_ppu() and current_platform.is_device_capability((8, 9))
+
+
+@torch.compiler.assume_constant_result
 def is_ppu_15() -> bool:
     """Return `True` on PPU 1.5 (890p), which reports capability (8, 9)."""
-    return current_platform.is_ppu() and current_platform.is_device_capability((8, 9))
+    return _is_ppu_15()
 
 
 # Process-level invariants for the BF16 dense dispatch, resolved once at
@@ -1310,7 +1634,7 @@ def is_ppu_15() -> bool:
 # performs a trial importlib.import_module(), which Dynamo refuses to trace
 # (importlib is a skip directory), and a cold capability probe is equally
 # untraceable. A first evaluation inside the capture region therefore aborts
-# serving with "Attempted to call function marked as skipped" (Aone 89448383).
+# serving with "Attempted to call function marked as skipped".
 # Plain bool constants keep the traced predicate free of graph breaks; both
 # probes fail closed so an early import (platform not yet PPU-aware, no
 # device) only disables the DeepGEMM path, never breaks eager execution.
@@ -1325,6 +1649,123 @@ except Exception:
     _BF16_DENSE_ANY_N = False
 
 
+@functools.cache
+def is_ppu_17() -> bool:
+    """Return `True` on PPU 1.7 (V900), which reports capability (9, 0).
+
+    Exact match: NVIDIA SM90 and the other PPU generations must not hit the
+    1.7-only branches.
+    """
+    return current_platform.is_ppu() and current_platform.is_device_capability((9, 0))
+
+
+@functools.cache
+def dg_has_renamed_entries() -> bool:
+    """Whether the installed DeepGEMM is the renamed/unified PPU 1.7 line.
+
+    The unified line moves the V900 entries behind ``ppu0017_*`` names and
+    narrows the conflicting generic names (``fp8_gemm_nt``, the grouped
+    masked/fused/nopad entries) to the legacy architectures. The older 2.6
+    line exposes V900 under the generic names and has no ``ppu0017_*``
+    symbols, so probing one renamed entry distinguishes the two lines.
+    """
+    if not has_deep_gemm():
+        return False
+    _dg = importlib.import_module("deep_gemm")
+    return callable(getattr(_dg, "ppu0017_fp8_gemm_nt", None))
+
+
+def bf16_dense_deepgemm_enabled() -> bool:
+    """Whether unquantized BF16 dense GEMMs should run on DeepGEMM.
+
+    An explicit `VLLM_SAIL_DENSE_BF16_DEEPGEMM` / `VLLM_SAIL_DENSE_BACKEND`
+    always wins. When unset, PPU 1.7 (capability 9.0) defaults to enabled:
+    ``F.linear`` there lands on the vendor runtime-compiled BF16 GEMM whose
+    fused-bias kernel faults on device (``Invalid instruction``), while the
+    DeepGEMM BF16 NT kernel is numerically equivalent. PPU 1.0/1.5 keep the
+    original explicit-switch-only semantics.
+    """
+    if not is_ppu_17():
+        # PPU 1.0/1.5 keep the pre-existing semantics verbatim: only the
+        # explicit VLLM_SAIL_DENSE_BF16_DEEPGEMM switch decides.
+        return ppu_envs.VLLM_SAIL_DENSE_BF16_DEEPGEMM
+    dense_backend = ppu_envs.VLLM_SAIL_DENSE_BACKEND
+    if dense_backend and dense_backend != "deepgemm":
+        return False
+    if ppu_envs.is_set("VLLM_SAIL_DENSE_BF16_DEEPGEMM"):
+        return ppu_envs.VLLM_SAIL_DENSE_BF16_DEEPGEMM
+    return True
+
+
+def bf16_dense_deepgemm_available() -> bool:
+    """Platform + API half of the BF16 dense DeepGEMM gate."""
+    if not bf16_dense_deepgemm_enabled():
+        return False
+    if not (current_platform.is_ppu() and has_deep_gemm()):
+        return False
+    if is_ppu_15():
+        return True
+    if not is_ppu_17():
+        return False
+    return is_deep_gemm_supported() and has_deep_gemm_api("bf16_gemm_nt")
+
+
+def bf16_dense_deepgemm_weight_ok(weight: torch.Tensor) -> bool:
+    """Layout/shape half of the gate, shared by dispatch and warmup."""
+    if weight.dtype != torch.bfloat16 or weight.dim() != 2:
+        return False
+    if weight.shape[0] <= 0 or weight.shape[1] <= 0:
+        return False
+    if not (weight.is_cuda and weight.is_contiguous()):
+        return False
+    if is_ppu_15():
+        # The 1.5 NT kernel tiles N in pairs and rejects an odd N at JIT time
+        # (``BF16 dense GEMM requires even N``), N == 1 included.
+        return weight.shape[0] % 2 == 0
+    # 1.7 accepts arbitrary M/N/K (verified down to K=4 and odd N), so no
+    # extra alignment is imposed.
+    return True
+
+
+# V900 (PPU 1.7) half of the same dispatch, under the same import-time
+# discipline: the generation check, the env-switch priority and the DeepGEMM
+# symbol-presence probe are all resolved once here, so the traced predicate
+# below only reads plain bools and tensor attributes. Fail closed like the
+# probes above: an early import only disables the V900 DeepGEMM path.
+try:
+    _IS_PPU_17 = bool(
+        current_platform.is_ppu() and current_platform.is_device_capability((9, 0))
+    )
+except Exception:
+    _IS_PPU_17 = False
+
+try:
+    _BF16_DENSE_V900_ENABLED = bool(
+        _IS_PPU_17
+        and (
+            not ppu_envs.VLLM_SAIL_DENSE_BACKEND
+            or ppu_envs.VLLM_SAIL_DENSE_BACKEND == "deepgemm"
+        )
+        and (
+            ppu_envs.VLLM_SAIL_DENSE_BF16_DEEPGEMM
+            if ppu_envs.is_set("VLLM_SAIL_DENSE_BF16_DEEPGEMM")
+            else True
+        )
+    )
+except Exception:
+    _BF16_DENSE_V900_ENABLED = False
+
+try:
+    _BF16_DENSE_V900_AVAILABLE = bool(
+        _BF16_DENSE_V900_ENABLED
+        and _BF16_DENSE_DEEPGEMM_AVAILABLE
+        and is_deep_gemm_supported()
+        and has_deep_gemm_api("bf16_gemm_nt")
+    )
+except Exception:
+    _BF16_DENSE_V900_AVAILABLE = False
+
+
 def should_use_deepgemm_for_bf16_linear(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -1332,7 +1773,8 @@ def should_use_deepgemm_for_bf16_linear(
 ) -> bool:
     """Decide whether an unquantized BF16 dense GEMM should run on DeepGEMM.
 
-    Requires `VLLM_SAIL_DENSE_BF16_DEEPGEMM` (explicit opt-in on 810E;
+    Non-V900 chips keep the existing gate: requires
+    `VLLM_SAIL_DENSE_BF16_DEEPGEMM` (explicit opt-in on 810E;
     default-on on M890+); DeepGEMM dense
     GEMM only supports K-major (nt) operands, so both A `[..., K]` and
     B `[N, K]` must be contiguous BF16.  When *bias* is present the caller
@@ -1346,40 +1788,94 @@ def should_use_deepgemm_for_bf16_linear(
     16-byte-aligned operands). Anything else falls back to acblas instead of
     failing inside the JIT kernel.
 
-    Compile-safe by construction: apart from the lazy env read, every check
-    reads either a module-level constant resolved at import time or plain
-    tensor attributes, so fullgraph capture never traces importlib or NVML
-    probes. The odd-N alignment branch is dead code under fullgraph on
-    M890+ (_BF16_DENSE_ANY_N is True); data_ptr() arithmetic is untraceable,
-    so chips without any-N support must stay eager for odd-N GEMV.
+    V900 defaults to enabled (an explicit `VLLM_SAIL_DENSE_BF16_DEEPGEMM` /
+    `VLLM_SAIL_DENSE_BACKEND` still wins) and accepts any N. There ``bias``
+    is accepted and added after the GEMM by :func:`bf16_dense_linear`: the
+    kernel has no bias epilogue, and the fused-bias variant of the vendor
+    runtime-compiled GEMM is exactly the kernel that faults on V900, so a
+    bias must not force the acblas fallback. The generation check, the
+    switch priority and the DeepGEMM symbol presence are resolved once at
+    import time (_IS_PPU_17 / _BF16_DENSE_V900_ENABLED /
+    _BF16_DENSE_V900_AVAILABLE), mirroring the non-V900 constants.
+
+    Compile-safe by construction: apart from the lazy env read in the
+    non-V900 branch, every check reads either a module-level constant
+    resolved at import time or plain tensor attributes, so fullgraph capture
+    never traces importlib or NVML probes. The odd-N alignment branch is dead
+    code under fullgraph on M890+ (_BF16_DENSE_ANY_N is True); data_ptr()
+    arithmetic is untraceable, so chips without any-N support must stay eager
+    for odd-N GEMV.
     """
-    if bias is not None:
-        return False
-
-    if not ppu_envs.VLLM_SAIL_DENSE_BF16_DEEPGEMM:
-        return False
-
-    if not _BF16_DENSE_DEEPGEMM_AVAILABLE:
-        return False
-
-    if weight.dim() != 2:
-        return False
-
-    # 890P+ runs any N; everything else needs even N, or the N=1 GEMV path
-    # (K % 8 == 0, 16-byte-aligned x/w).
-    n, k = weight.shape
-    if n % 2 != 0 and not _BF16_DENSE_ANY_N:
-        if n != 1 or k % 8 != 0:
-            return False
-        if x.data_ptr() % 16 != 0 or weight.data_ptr() % 16 != 0:
+    if not _IS_PPU_17:
+        # Non-V900 chips: the existing gate, verbatim (bias forces acblas,
+        # explicit switch, import-time availability, N rules, contiguous
+        # BF16 operands).
+        if bias is not None:
             return False
 
+        if not ppu_envs.VLLM_SAIL_DENSE_BF16_DEEPGEMM:
+            return False
+
+        if not _BF16_DENSE_DEEPGEMM_AVAILABLE:
+            return False
+
+        if weight.dim() != 2:
+            return False
+
+        # 890P+ runs any N; everything else needs even N, or the N=1 GEMV path
+        # (K % 8 == 0, 16-byte-aligned x/w).
+        n, k = weight.shape
+        if n % 2 != 0 and not _BF16_DENSE_ANY_N:
+            if n != 1 or k % 8 != 0:
+                return False
+            if x.data_ptr() % 16 != 0 or weight.data_ptr() % 16 != 0:
+                return False
+
+        return (
+            x.is_cuda
+            and weight.is_cuda
+            and x.dtype == torch.bfloat16
+            and weight.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and weight.is_contiguous()
+        )
+
+    # V900: default-on with the env priority frozen at import time, bias
+    # allowed (added after the GEMM), any N. Only import-time bools and plain
+    # tensor attributes below, so this branch is compile-safe like the one
+    # above. Layout half mirrors bf16_dense_deepgemm_weight_ok (the eager
+    # helper shared with warmup); the 1.5 even-N rule does not apply here.
+    if not _BF16_DENSE_V900_AVAILABLE:
+        return False
+    if weight.dtype != torch.bfloat16 or weight.dim() != 2:
+        return False
+    if weight.shape[0] <= 0 or weight.shape[1] <= 0:
+        return False
+    if not (weight.is_cuda and weight.is_contiguous()):
+        return False
     return (
         x.dtype == torch.bfloat16
-        and weight.dtype == torch.bfloat16
+        and x.is_cuda
+        and x.device == weight.device
+        and x.dim() >= 1
+        and x.shape[-1] == weight.shape[1]
         and x.is_contiguous()
-        and weight.is_contiguous()
     )
+
+
+# The TMA descriptors built by the DeepGEMM JIT require 16-byte-aligned
+# global addresses; an unaligned operand makes
+# ``lazy_cuTensorMapEncodeTiled`` fail with a driver error that PPU surfaces
+# as 999 HGGC_ERROR_UNKNOWN. Contiguous views into stacked pixel data can
+# start at an odd-element offset, so a fresh (allocator-aligned) copy is
+# taken when the base address is misaligned.
+_TMA_ADDR_ALIGNMENT_BYTES = 16
+
+
+def _tma_aligned(tensor: torch.Tensor) -> torch.Tensor:
+    if tensor.data_ptr() % _TMA_ADDR_ALIGNMENT_BYTES == 0:
+        return tensor
+    return tensor.clone()
 
 
 def bf16_dense_linear(
@@ -1389,14 +1885,20 @@ def bf16_dense_linear(
 ) -> torch.Tensor:
     """BF16 dense linear via DeepGEMM (K-major operands only).
 
-    Callers must check `should_use_deepgemm_for_bf16_linear` first.
+    Callers must check `should_use_deepgemm_for_bf16_linear` first. Operands
+    whose base address is not TMA-aligned are copied, not rejected.
     """
     original_shape = x.shape
     x_2d = x.reshape(-1, original_shape[-1])
     m = x_2d.shape[0]
     n = weight.shape[0]
     output = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
-    bf16_gemm_nt(x_2d, weight, output)
+    if is_ppu_17():
+        if m != 0:
+            bf16_gemm_nt(_tma_aligned(x_2d), _tma_aligned(weight), output)
+    else:
+        # PPU 1.0/1.5 keep the original call verbatim.
+        bf16_gemm_nt(x_2d, weight, output)
     if bias is not None:
         output = output + bias
     return output.view(*original_shape[:-1], n)
@@ -1547,6 +2049,9 @@ __all__ = [
     "fp8_einsum",
     "has_fp8_einsum",
     "m_grouped_fp8_gemm_nt_nopad",
+    "m_grouped_fp8_gemm_nt_contiguous",
+    "m_grouped_fp8_gemm_nt_compact",
+    "m_grouped_bf16_gemm_nt_contiguous",
     "fp8_m_grouped_gemm_nt_masked",
     "int8_gemm_nt",
     "bf16_gemm_nt",
@@ -1588,7 +2093,13 @@ __all__ = [
     "is_deep_gemm_e8m0_used",
     "is_deep_gemm_supported",
     "is_ppu_15",
+    "is_ppu_17",
+    "has_deep_gemm_api",
+    "get_deep_gemm_contiguous_alignment",
     "should_use_deepgemm_for_bf16_linear",
+    "bf16_dense_deepgemm_enabled",
+    "bf16_dense_deepgemm_available",
+    "bf16_dense_deepgemm_weight_ok",
     "get_num_sms",
     "should_use_deepgemm_for_fp8_linear",
     "get_col_major_tma_aligned_tensor",

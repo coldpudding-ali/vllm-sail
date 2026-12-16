@@ -1,0 +1,204 @@
+schema_version: ppu-serving/v1
+meta:
+  title: MiniMax-M3
+  provider: MiniMax
+  architecture: moe
+  tasks:
+    - text
+ppu:
+  framework: vllm
+  visibility: public
+  upstream_schema: vllm-project/recipes@b08ad738
+  assets:
+    model: minimax-m3-fp8
+    tokenizer: minimax-m3-fp8
+  hf_model_id: T-HEAD/MiniMax-M3-Quant-W-FP8-PerChannel-A-FP8-PerToken
+  golden_model_key: minimax-m3-fp8
+  served_name: MiniMax-M3-Quant-W-FP8-PerChannel-A-FP8-PerToken
+  topology:
+    kind: single_node
+    nodes: 1
+    devices_per_node: 8
+  default_features:
+    - tool_calling
+    - reasoning
+  external_env:
+    - HGGC_EMBEDDED_COPY_THRESHOLD
+model:
+  model_id: MiniMaxAI/MiniMax-M3
+  base_args:
+    - --trust-remote-code
+    - --tensor-parallel-size
+    - "8"
+    - --block-size
+    - "128"
+    - --kv-cache-dtype
+    - fp8
+    - --gpu-memory-utilization
+    - "0.9"
+    - --distributed-timeout-seconds
+    - "3600"
+    - --cpu-distributed-timeout-seconds
+    - "3600"
+  base_env: {}
+features:
+  tool_calling:
+    args:
+      - --enable-auto-tool-choice
+      - --tool-call-parser
+      - minimax_m3
+  reasoning:
+    args:
+      - --reasoning-parser
+      - minimax_m3
+variants:
+  default:
+    label: FP8-Channelwise
+    sources:
+      modelscope: T-HEAD/MiniMax-M3-Quant-W-FP8-PerChannel-A-FP8-PerToken
+    precision: fp8
+    hardware: zhenwu_m890
+    assets:
+      model: minimax-m3-fp8
+      tokenizer: minimax-m3-fp8
+    hf_model_id: T-HEAD/MiniMax-M3-Quant-W-FP8-PerChannel-A-FP8-PerToken
+    golden_model_key: minimax-m3-fp8
+    served_name: MiniMax-M3-Quant-W-FP8-PerChannel-A-FP8-PerToken
+    extra_args: []
+    extra_env: {}
+  mxfp4_fp8:
+    label: MXFP4-FP8
+    sources:
+      modelscope: T-HEAD/MiniMax-M3-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
+    precision: mxfp4
+    hardware: zhenwu_m890
+    assets:
+      model: minimax-m3-mxfp4-fp8
+      tokenizer: minimax-m3-mxfp4-fp8
+    hf_model_id: T-HEAD/MiniMax-M3-MXFP4-FP8
+    golden_model_key: minimax-m3-mxfp4-fp8
+    served_name: minimax-m3-mxfp4-fp8
+    extra_args: []
+    extra_env: {}
+  bf16:
+    label: BF16
+    sources:
+      huggingface: MiniMaxAI/MiniMax-M3
+    precision: bf16
+    hardware: zhenwu_m890
+    topology:
+      kind: single_node
+      nodes: 1
+      devices_per_node: 8
+    assets:
+      model: minimax-m3-bf16
+      tokenizer: minimax-m3-bf16
+    hf_model_id: MiniMaxAI/MiniMax-M3
+    allow_shared_fields:
+      - hf_model_id
+    golden_model_key: minimax-m3-bf16
+    served_name: minimax-m3-bf16
+    extra_args: []
+    extra_env:
+      VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS: "0"
+  bf16_810e:
+    label: BF16
+    sources:
+      huggingface: MiniMaxAI/MiniMax-M3
+    precision: bf16
+    hardware: zhenwu_810e
+    topology:
+      kind: single_node
+      nodes: 1
+      devices_per_node: 16
+    assets:
+      model: minimax-m3-bf16-810e
+      tokenizer: minimax-m3-bf16-810e
+    hf_model_id: MiniMaxAI/MiniMax-M3
+    allow_shared_fields:
+      - hf_model_id
+    golden_model_key: minimax-m3-bf16-810e
+    served_name: minimax-m3-bf16-810e
+    extra_args:
+      - --tensor-parallel-size
+      - "16"
+      - --kv-cache-dtype
+      - auto
+      # Fit the context to the KV cache remaining after the BF16 weights load.
+      - --max-model-len
+      - auto
+    extra_env: {}
+  w8a8_int8:
+    label: W8A8-INT8
+    sources:
+      modelscope: T-HEAD/MiniMax-M3-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken
+    precision: w8a8_int8
+    hardware: zhenwu_810e
+    topology:
+      kind: single_node
+      nodes: 1
+      devices_per_node: 8
+    assets:
+      model: minimax-m3-w8a8-int8
+      tokenizer: minimax-m3-w8a8-int8
+    hf_model_id: T-HEAD/MiniMax-M3-W8A8-INT8
+    golden_model_key: minimax-m3-w8a8-int8
+    served_name: minimax-m3-w8a8-int8
+    extra_args:
+      - --tensor-parallel-size
+      - "8"
+      - --kv-cache-dtype
+      - bfloat16
+      - --max-model-len
+      - auto
+      - --gpu-memory-utilization
+      - "0.95"
+    extra_env:
+      VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS: "0"
+      VLLM_SAIL_MINIMAX_M3_MSA: "0"
+hardware_overrides:
+  zhenwu_m890:
+    extra_args: []
+    extra_env: {}
+presets:
+  prefill:
+    args: []
+  decode:
+    hardware: zhenwu_m890
+    remove_args:
+      - --tensor-parallel-size
+    args:
+      - --data-parallel-size
+      - "8"
+      - --enable-expert-parallel
+      - --all2all-backend
+      - deepep_low_latency
+      - --max-model-len
+      - auto
+    env:
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+      VLLM_ENGINE_READY_TIMEOUT_S: "60000"
+      VLLM_PROCESS_GROUP_TIMEOUT_M: "60"
+  dp_ep_low_latency:
+    hardware: zhenwu_m890
+    remove_args:
+      - --tensor-parallel-size
+    args:
+      - --data-parallel-size
+      - "8"
+      - --enable-expert-parallel
+      - --all2all-backend
+      - deepep_low_latency
+      - --max-model-len
+      - auto
+    env:
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+      VLLM_ENGINE_READY_TIMEOUT_S: "60000"
+      VLLM_PROCESS_GROUP_TIMEOUT_M: "60"
+notes: >-
+  Default serving configuration aligns with the P0 single-node 8-card Zhenwu M890
+  performance baseline (TP8, FP8 KV cache, block size 128, and MiniMax M3
+  tool-call/reasoning parsers). Variants cover M890 FP8 (default), MXFP4-FP8,
+  and BF16 alongside Zhenwu 810E BF16 (TP16) and W8A8 INT8 (TP8); preset
+  dp_ep_low_latency matches the P0 8-card DP+EP decode layout. Prefix caching is
+  controlled by the test policy.

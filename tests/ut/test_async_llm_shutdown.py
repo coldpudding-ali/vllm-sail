@@ -259,7 +259,8 @@ def test_real_output_loop_distinguishes_shutdown_from_engine_failure(
                 assert errors == ["AsyncLLM output_handler failed."]
                 assert notices == []
         else:
-            assert errors == [] and notices == [] and propagated == []
+            assert errors == [] and notices == []
+            assert len(propagated) == 1 and isinstance(propagated[0], EngineDeadError)
             assert instance.output_handler.cancelled()
 
     asyncio.run(scenario())

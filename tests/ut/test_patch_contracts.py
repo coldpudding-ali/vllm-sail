@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import ast
+import functools
 import inspect
+import re
 
 import pytest
 
@@ -14,6 +16,7 @@ from tests.support.patch_inventory import (
     scan_patch_file,
     scan_patches,
 )
+from tests.support.source import definition, function
 from tests.support.upstream import (
     FUNC_NODES,
     PATCH_ROOT,
@@ -187,14 +190,14 @@ def target_problems(root, hooks):
     calls = None
     consumers = None
     registry = ROOT / "vllm_sail/registry/moe_backends/__init__.py"
-    alias_bodies = {
-        hook.target: hook.node
+    registry_aliases = {
+        hook.target: hook
         for hook in hooks
         if hook.path == registry and isinstance(hook.node, FUNC_NODES)
     }
     for hook in hooks:
-        if hook.path == registry and hook.node is None:
-            hook = hook._replace(node=alias_bodies.get(hook.target))
+        if hook.path == registry:
+            hook = registry_aliases.get(hook.target, hook)
         resolved = resolve_symbol(root, hook.target)
         if not resolved.module_found:
             failures.append(f"{hook.target}: missing upstream module")
@@ -291,6 +294,87 @@ def test_discovery_to_source_gate_rejects_real_contract_faults(tmp_path, fault):
     assert bool(problems) is (fault is not None), problems
     if fault:
         assert name in " ".join(problems)
+
+
+@pytest.mark.parametrize(
+    "declaration,call",
+    [
+        ("from vllm_sail.factories import wrap as factory", "factory"),
+        ("from vllm_sail import factories as wrappers", "wrappers.wrap"),
+        ("import vllm_sail.factories as wrappers", "wrappers.wrap"),
+    ],
+)
+@pytest.mark.parametrize("valid", [False, True])
+def test_imported_wrapper_factory_keeps_the_returned_callable_contract(
+    tmp_path, monkeypatch, declaration, call, valid
+):
+    """Resolve a literal-loop replacement without importing its factory module."""
+    monkeypatch.setattr("tests.support.patch_inventory.ROOT", tmp_path)
+    upstream = tmp_path / "vllm/provider.py"
+    upstream.parent.mkdir()
+    upstream.write_text("def run(a, *, used=None): pass\n")
+    factory = tmp_path / "vllm_sail/factories.py"
+    factory.parent.mkdir()
+    parameters = "a, *, used=None" if valid else "a"
+    factory.write_text(
+        'raise AssertionError("Factory modules must not be imported")\n'
+        "def wrap(original):\n"
+        '    """Return a source-visible wrapper."""\n'
+        f"    def replacement({parameters}): pass\n"
+        "    return replacement\n"
+    )
+    plugin = tmp_path / "plugin.py"
+    plugin.write_text(
+        declaration + "\n"
+        f'for name, replacement in (("run", {call}(original)),):\n'
+        '    patch("vllm.provider", name)(replacement)\n'
+    )
+    hooks, unresolved = scan_patch_file(plugin)
+    assert not unresolved and len(hooks) == 1
+    assert isinstance(hooks[0].node, ast.FunctionDef)
+    problems = target_problems(tmp_path, hooks)
+    assert bool(problems) is (not valid), problems
+    if not valid:
+        assert any("used" in problem for problem in problems)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "external-module",
+        "conditional-return",
+        "rebound-return",
+        "opaque-return",
+        "shadowed-factory",
+    ],
+)
+def test_imported_wrapper_factory_unknowns_still_fail_closed(
+    tmp_path, monkeypatch, fault
+):
+    monkeypatch.setattr("tests.support.patch_inventory.ROOT", tmp_path)
+    upstream = tmp_path / "vllm/provider.py"
+    upstream.parent.mkdir()
+    upstream.write_text("def run(a): pass\n")
+    package = "external_library" if fault == "external-module" else "vllm_sail"
+    factory = tmp_path / package / "factories.py"
+    factory.parent.mkdir()
+    ending = {
+        "conditional-return": "    if enabled:\n        return other\n    return replacement\n",
+        "rebound-return": "    replacement = other\n    return replacement\n",
+        "opaque-return": "    return choose(replacement)\n",
+    }.get(fault, "    return replacement\n")
+    factory.write_text("def wrap(original):\n    def replacement(a): pass\n" + ending)
+    body = 'patch("vllm.provider", "run")(wrappers.wrap(original))\n'
+    if fault == "shadowed-factory":
+        body = "def install(wrappers):\n    " + body
+    plugin = tmp_path / "plugin.py"
+    plugin.write_text(f"from {package} import factories as wrappers\n" + body)
+    hooks, unresolved = scan_patch_file(plugin)
+    assert not unresolved and len(hooks) == 1
+    assert any(
+        "unresolved callable replacement" in problem
+        for problem in target_problems(tmp_path, hooks)
+    )
 
 
 def test_discovery_covers_supported_forms_and_reports_unknowns(tmp_path):
@@ -597,6 +681,40 @@ def test_flashmla_signature_fault_is_rejected_with_optional_source_missing(
     assert problems and any(target in problem for problem in problems)
 
 
+@pytest.mark.parametrize("active", [False, True])
+def test_step5_pack_wrapper_accepts_upstream_keyword_arguments(active):
+    """functools.wraps must not hide incompatible runtime keyword binding."""
+    calls = []
+    values = tuple(object() for _ in range(4))
+
+    def original(self, mean, block_table, regions):
+        calls.append("original")
+        assert (self, mean, block_table, regions) == values
+        return "packed"
+
+    class Context:
+        def get(self):
+            return self if active else None
+
+        def pack(self, callback, *args):
+            calls.append("context")
+            return callback(*args)
+
+    factory = function(
+        "vllm_sail/models/step5/ops/score_pipeline.py",
+        "wrap_layer_pack",
+        {"functools": functools, "_LAYER_CONTEXT": Context()},
+    )
+    wrapped = factory(original)
+    assert (
+        wrapped(
+            self=values[0], mean=values[1], block_table=values[2], regions=values[3]
+        )
+        == "packed"
+    )
+    assert calls == (["context", "original"] if active else ["original"])
+
+
 def test_unconditional_dangling_import_cannot_be_repaired_by_later_assignment(tmp_path):
     package = tmp_path / "vllm"
     package.mkdir()
@@ -704,6 +822,25 @@ def test_every_unresolved_installation_has_a_feature_contract():
             "name",
             "attr",
         ),
+        # Sparse providers, consumers, owned targets and opt-in retries are
+        # exercised in test_step5_sparse_cases.py.
+        ("profiling/step5_sparse.py", "_install_one", "module_name", "attribute"),
+        # The borrowed wrapper resolves these calls to upstream's unittest.mock.patch.
+        *(
+            (
+                "patch/_upstream/simulated_router_graphs.py",
+                "__call__",
+                repr(target),
+                "lambda *args, **kwargs: None",
+            )
+            for target in ("gc.collect", "torch.accelerator.empty_cache")
+        ),
+        (
+            "patch/_upstream/simulated_router_graphs.py",
+            "__call__",
+            "f'torch.{device_type}.empty_cache'",
+            "lambda *args, **kwargs: None",
+        ),
         # V1/V2 runner module paths come from the caller's literal loop;
         # covered by test_layerwise_nvtx.py.
         (
@@ -726,12 +863,83 @@ def test_every_unresolved_installation_has_a_feature_contract():
 
 
 @pytest.mark.upstream_source
+def test_step5_mtp_reuses_target_dp_sync_without_a_sail_patch(upstream_source_root):
+    """0.35 hands the target's DP agreement to the draft passes natively, so
+    SAIL must not re-implement the coordination on 0.33's removed hooks."""
+    gpu = upstream_source_root / "vllm/v1/worker/gpu"
+    runner = ast.parse((gpu / "model_runner.py").read_text())
+    proposals = [
+        node
+        for node in ast.walk(runner)
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "self.speculator.propose"
+    ]
+    assert proposals
+    for call in proposals:
+        assert "dp_sync_state" in {kw.arg for kw in call.keywords}
+
+    propose = definition(
+        gpu / "spec_decode/target_dependent_ar/speculator.py",
+        "TargetDependentARSpeculator.propose",
+    )
+    accepted = {arg.arg for arg in propose.args.args + propose.args.kwonlyargs}
+    assert "dp_sync_state" in accepted
+    forwarded = [
+        node
+        for node in ast.walk(propose)
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "dispatch_cg_and_sync_dp"
+    ]
+    assert forwarded
+    assert all(
+        any(kw.arg == "dp_sync_state" for kw in call.keywords) for call in forwarded
+    )
+    decode = definition(
+        gpu / "spec_decode/autoregressive/speculator.py",
+        "AutoRegressiveSpeculator._run_multi_step_decode",
+    )
+    assert any(
+        isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "self._build_uniform_batch_dp_sync"
+        for node in ast.walk(decode)
+    )
+    mtp = definition(gpu / "spec_decode/mtp/speculator.py", "MTPSpeculator")
+    assert [ast.unparse(base) for base in mtp.bases] == ["TargetDependentARSpeculator"]
+    assert not (ROOT / "vllm_sail/patch/performance/step5_dp_coordination.py").exists()
+
+
+@pytest.mark.upstream_source
 def test_declared_targets_and_calls_fit_pinned_source(upstream_source_root):
     hooks, _ = scan_patches()
     hooks.extend(dispatcher_hooks(PATCH_ROOT / "enhancement" / "triton_moe.py"))
     hooks.extend(registry_alias_hooks(hooks))
     problems = target_problems(upstream_source_root, hooks)
     assert not problems, "\n".join(problems)
+
+
+@pytest.mark.upstream_source
+def test_simulated_router_capture_bodies_match_pin_except_rng_registration(
+    upstream_source_root,
+):
+    path = PATCH_ROOT / "_upstream/simulated_router_graphs.py"
+    source = path.read_text()
+    unmodified = re.sub(
+        r"^[ \t]*# PPU MODIFICATION: begin\n.*?^[ \t]*# PPU MODIFICATION: end\n",
+        "",
+        source,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    targets = (
+        "vllm.compilation.cuda_graph.CUDAGraphWrapper.__call__",
+        "vllm.compilation.breakable_cudagraph.BreakableCUDAGraphCapture._begin_segment",
+        "vllm.v1.worker.gpu.cudagraph_utils.CudaGraphManager.capture",
+    )
+    for body, target in zip(ast.parse(unmodified).body[-3:], targets, strict=True):
+        original = resolve_symbol(upstream_source_root, target).node
+        for node in (body, original):
+            if docstring := ast.get_docstring(node):
+                node.body[0].value.value = docstring
+        assert ast.dump(body) == ast.dump(original), target
 
 
 @pytest.mark.upstream_source

@@ -203,11 +203,9 @@ def test_is_device_capability_mutually_exclusive(chip: str) -> None:
 @pytest.mark.parametrize("chip", CHIPS)
 def test_is_ppu_15_only_on_890p(chip: str) -> None:
     """``is_ppu_15()`` is the PPU 1.5 ``(8, 9)`` discriminator used by gates."""
-    fn = extract(
-        "vllm_sail/utils/deep_gemm.py",
-        "is_ppu_15",
-        {"current_platform": platform_double(chip)},
-    )
+    namespace = {"current_platform": platform_double(chip)}
+    extract("vllm_sail/utils/deep_gemm.py", "_is_ppu_15", namespace)
+    fn = extract("vllm_sail/utils/deep_gemm.py", "is_ppu_15", namespace)
     assert fn() is (chip == "890p")
 
 

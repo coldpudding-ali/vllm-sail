@@ -1,0 +1,38 @@
+name: Public Reference Scan
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - name: Scan added lines with the base revision's scanner
+        shell: bash
+        run: |
+          scanner=scripts/ci/public_reference_scan.py
+          if [[ ! -f "$scanner" ]]; then
+            echo '::warning::Public reference scan unavailable until the scanner lands on main.'
+            exit 0
+          fi
+          # Fetch the immutable PR merge commit as data; never check it out.
+          if [[ ! "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] ||
+             ! git fetch --no-tags --no-recurse-submodules --depth=1 origin "$GITHUB_SHA" >/dev/null 2>&1; then
+            echo '::warning::Public reference scan could not fetch the PR diff.'
+            exit 0
+          fi
+          if ! git diff --no-ext-diff --no-textconv --no-color --find-renames \
+              --src-prefix=a/ --dst-prefix=b/ --unified=0 HEAD "$GITHUB_SHA" -- 2>/dev/null |
+              python3 -I "$scanner" 2>/dev/null; then
+            echo '::warning::Public reference scan could not process the PR diff.'
+          fi

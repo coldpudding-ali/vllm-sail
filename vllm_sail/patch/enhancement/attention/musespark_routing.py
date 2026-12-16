@@ -18,6 +18,39 @@ _META = dict(
     remove_when='MuseSpark selects the native router through a platform implementation capability or PPU implements and verifies this native operator.',
 )
 
+# The new shared router checks this capability before dispatching the native
+# op from fused_topk_bias. Older vLLM only has the model-specific route below.
+try:
+    import vllm.model_executor.layers.fused_moe.router.muse_spark_routing as _shared
+except ModuleNotFoundError as exc:
+    if exc.name != "vllm.model_executor.layers.fused_moe.router.muse_spark_routing":
+        raise
+else:
+    _original_can_use = _shared.can_use_muse_spark_routing
+
+    @patch(
+        "vllm.model_executor.layers.fused_moe.router.muse_spark_routing",
+        "can_use_muse_spark_routing",
+        **_META,
+    )
+    @functools.wraps(_original_can_use)
+    def can_use_muse_spark_routing(*args, **kwargs):
+        return not current_platform.is_ppu() and _original_can_use(*args, **kwargs)
+
+    for _name in (
+        "vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router",
+        "vllm.models.muse_spark.common.ops.fused_routing",
+    ):
+        _consumer = sys.modules.get(_name)
+        if (
+            _consumer is not None
+            and getattr(_consumer, "can_use_muse_spark_routing", None)
+            is _original_can_use
+        ):
+            patch(_name, "can_use_muse_spark_routing", **_META)(
+                can_use_muse_spark_routing
+            )
+
 # Import the provider first so the original callable can be captured. Importing it
 # also executes ``vllm.models.muse_spark``, which reaches
 # ``vllm.compilation.passes.fusion.matcher_utils`` and reads ``torch.ops._C`` at

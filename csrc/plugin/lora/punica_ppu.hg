@@ -1,0 +1,1804 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "punica_ppu.h"
+
+#include <hggc_bf16.h>
+#include <hggc_fp16.h>
+#include <hggc_runtime.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <type_traits>
+
+namespace {
+
+thread_local char g_last_err[512] = "";
+
+inline void set_last_error(const char* msg) {
+    if (msg) {
+        std::snprintf(g_last_err, sizeof(g_last_err), "%s", msg);
+    } else {
+        g_last_err[0] = '\0';
+    }
+}
+
+inline void set_hggc_error(const char* ctx, hggcError_t err) {
+    std::snprintf(g_last_err, sizeof(g_last_err), "%s: %s (code %d)",
+                  ctx, hggcGetErrorString(err), static_cast<int>(err));
+}
+
+// RAII device guard ensuring caller's active CUDA/PPU device is always restored.
+struct DeviceGuard {
+    int prev_device = -1;
+    bool switched = false;
+    hggcError_t err = hggcSuccess;
+
+    explicit DeviceGuard(int target_device) {
+        err = hggcGetDevice(&prev_device);
+        if (err != hggcSuccess) return;
+        if (prev_device != target_device) {
+            err = hggcSetDevice(target_device);
+            if (err == hggcSuccess) switched = true;
+        }
+    }
+
+    ~DeviceGuard() {
+        if (switched && prev_device >= 0) {
+            (void)hggcSetDevice(prev_device);
+        }
+    }
+
+    DeviceGuard(const DeviceGuard&) = delete;
+    DeviceGuard& operator=(const DeviceGuard&) = delete;
+};
+
+// ============================================================================
+// Type Traits, Strict-Aliasing-Safe Conversions & sm_80 MMA Primitives
+// ============================================================================
+template <typename T>
+struct TypeTraits;
+
+template <>
+struct TypeTraits<__half> {
+    using Vec2 = __half2;
+
+    __device__ __forceinline__ static float to_float(__half v) { return __half2float(v); }
+    __device__ __forceinline__ static __half from_float(float v) { return __float2half_rn(v); }
+    __device__ __forceinline__ static __half zero() { return __float2half_rn(0.0f); }
+    __device__ __forceinline__ static float2 unpack2(uint32_t u) {
+        union { uint32_t u; Vec2 v; } cvt;
+        cvt.u = u;
+        return __half22float2(cvt.v);
+    }
+    __device__ __forceinline__ static uint32_t pack2(float a, float b) {
+        union { uint32_t u; Vec2 v; } cvt;
+        cvt.v = __floats2half2_rn(a, b);
+        return cvt.u;
+    }
+
+    __device__ __forceinline__ static void mma_m16n8k16(
+        float& d0, float& d1, float& d2, float& d3,
+        uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+        uint32_t b0, uint32_t b1
+    ) {
+#if (defined(__HGGC_ARCH__) && (__HGGC_ARCH__ >= 100)) || (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800))
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+            : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+        );
+#else
+        (void)d0; (void)d1; (void)d2; (void)d3;
+        (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+#endif
+    }
+};
+
+template <>
+struct TypeTraits<__ppu_bfloat16> {
+    using Vec2 = __ppu_bfloat162;
+
+    __device__ __forceinline__ static float to_float(__ppu_bfloat16 v) { return __bfloat162float(v); }
+    __device__ __forceinline__ static __ppu_bfloat16 from_float(float v) { return __float2bfloat16_rn(v); }
+    __device__ __forceinline__ static __ppu_bfloat16 zero() { return __float2bfloat16_rn(0.0f); }
+    __device__ __forceinline__ static float2 unpack2(uint32_t u) {
+        union { uint32_t u; Vec2 v; } cvt;
+        cvt.u = u;
+        return __bfloat1622float2(cvt.v);
+    }
+    __device__ __forceinline__ static uint32_t pack2(float a, float b) {
+        union { uint32_t u; Vec2 v; } cvt;
+        cvt.v = __floats2bfloat162_rn(a, b);
+        return cvt.u;
+    }
+
+    __device__ __forceinline__ static void mma_m16n8k16(
+        float& d0, float& d1, float& d2, float& d3,
+        uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+        uint32_t b0, uint32_t b1
+    ) {
+#if (defined(__HGGC_ARCH__) && (__HGGC_ARCH__ >= 100)) || (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800))
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+            : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+        );
+#else
+        (void)d0; (void)d1; (void)d2; (void)d3;
+        (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+#endif
+    }
+};
+
+template <>
+struct TypeTraits<float> {
+    __device__ __forceinline__ static float to_float(float v) { return v; }
+    __device__ __forceinline__ static float from_float(float v) { return v; }
+    __device__ __forceinline__ static float zero() { return 0.0f; }
+};
+
+template <typename T>
+__device__ __forceinline__ void unpack_u4_to_f8(uint4 v, float out[8]) {
+    float2 f0 = TypeTraits<T>::unpack2(v.x);
+    float2 f1 = TypeTraits<T>::unpack2(v.y);
+    float2 f2 = TypeTraits<T>::unpack2(v.z);
+    float2 f3 = TypeTraits<T>::unpack2(v.w);
+    out[0] = f0.x; out[1] = f0.y;
+    out[2] = f1.x; out[3] = f1.y;
+    out[4] = f2.x; out[5] = f2.y;
+    out[6] = f3.x; out[7] = f3.y;
+}
+
+template <typename T>
+__device__ __forceinline__ uint4 pack_f8_to_u4(const float in[8]) {
+    uint4 out;
+    out.x = TypeTraits<T>::pack2(in[0], in[1]);
+    out.y = TypeTraits<T>::pack2(in[2], in[3]);
+    out.z = TypeTraits<T>::pack2(in[4], in[5]);
+    out.w = TypeTraits<T>::pack2(in[6], in[7]);
+    return out;
+}
+
+__device__ __forceinline__ int64_t load_index(const void* ptr, int idx, int idx_is_int64) {
+    return idx_is_int64
+        ? static_cast<const int64_t*>(ptr)[idx]
+        : static_cast<int64_t>(static_cast<const int32_t*>(ptr)[idx]);
+}
+
+__device__ __forceinline__ float warp_reduce_sum(float val) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val += __shfl_down_sync(0xffffffffu, val, offset);
+    }
+    return val;
+}
+
+__device__ __forceinline__ bool is_aligned_16(const void* ptr) {
+    return (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u;
+}
+
+__device__ __forceinline__ bool is_aligned_8(const void* ptr) {
+    return (reinterpret_cast<uintptr_t>(ptr) & 7u) == 0u;
+}
+
+// ============================================================================
+// By-Value Multi-Slice Descriptors (Zero Device Pointer-Array Allocation!)
+// ============================================================================
+struct ShrinkSlices {
+    const void* w_ptrs[PPU_PUNICA_MAX_SLICES];
+    int64_t w_lora_strides[PPU_PUNICA_MAX_SLICES];
+    int64_t w_row_strides[PPU_PUNICA_MAX_SLICES];
+    void* y_ptrs[PPU_PUNICA_MAX_SLICES];
+    int64_t y_row_strides[PPU_PUNICA_MAX_SLICES];
+};
+
+struct ExpandSlices {
+    const void* x_ptrs[PPU_PUNICA_MAX_SLICES];
+    int64_t x_row_strides[PPU_PUNICA_MAX_SLICES];
+    const void* w_ptrs[PPU_PUNICA_MAX_SLICES];
+    int64_t w_lora_strides[PPU_PUNICA_MAX_SLICES];
+    int64_t w_row_strides[PPU_PUNICA_MAX_SLICES];
+    int slice_offsets[PPU_PUNICA_MAX_SLICES];
+    int slice_sizes[PPU_PUNICA_MAX_SLICES];
+};
+
+// ============================================================================
+// Kernel 1: Decode BGMV Shrink (Fused 1/2/3 Slices, 512B-Coalesced uint4)
+//   y_s[t, r] = (add_inputs ? y_s[t, r] : 0) + scale * dot(x[t, :], A_s[l, r, :])
+// ============================================================================
+template <typename InT, typename OutT, int R_TILE>
+__global__ void bgmv_shrink_kernel(
+    const InT* __restrict__ x,
+    int64_t x_stride_m,
+    ShrinkSlices slices,
+    const void* __restrict__ lora_indices,
+    int idx_is_int64,
+    int H,
+    int R,
+    int num_loras,
+    float scale,
+    int add_inputs
+) {
+    constexpr int kThreads = 256;
+    constexpr int kWarps = kThreads / 32;
+
+    const int r0 = static_cast<int>(blockIdx.x) * R_TILE;
+    const int t = static_cast<int>(blockIdx.y);
+    const int s = static_cast<int>(blockIdx.z);
+
+    // Block-uniform base-only / OOB guard: leave y[t, :] 100% bit-exact untouched.
+    const int64_t lora_idx = load_index(lora_indices, t, idx_is_int64);
+    if (lora_idx < 0 || lora_idx >= num_loras) {
+        return;
+    }
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    const InT* x_row = x + static_cast<int64_t>(t) * x_stride_m;
+    const InT* w_base = reinterpret_cast<const InT*>(slices.w_ptrs[s])
+                      + lora_idx * slices.w_lora_strides[s];
+    const int64_t w_rs = slices.w_row_strides[s];
+
+    const InT* w_rows[R_TILE];
+    bool all_aligned = is_aligned_16(x_row);
+    #pragma unroll
+    for (int i = 0; i < R_TILE; ++i) {
+        const int r = r0 + i;
+        if (r < R) {
+            w_rows[i] = w_base + static_cast<int64_t>(r) * w_rs;
+            all_aligned = all_aligned && is_aligned_16(w_rows[i]);
+        } else {
+            w_rows[i] = nullptr;
+        }
+    }
+
+    float acc[R_TILE];
+    #pragma unroll
+    for (int i = 0; i < R_TILE; ++i) {
+        acc[i] = 0.0f;
+    }
+
+    if (all_aligned) {
+        const int h_vec = H & ~7;
+        for (int k = tid * 8; k < h_vec; k += kThreads * 8) {
+            const uint4 xv = *reinterpret_cast<const uint4*>(x_row + k);
+            float xf[8];
+            unpack_u4_to_f8<InT>(xv, xf);
+
+            #pragma unroll
+            for (int i = 0; i < R_TILE; ++i) {
+                if (w_rows[i] != nullptr) {
+                    const uint4 wv = *reinterpret_cast<const uint4*>(w_rows[i] + k);
+                    float wf[8];
+                    unpack_u4_to_f8<InT>(wv, wf);
+                    acc[i] = fmaf(xf[0], wf[0], acc[i]);
+                    acc[i] = fmaf(xf[1], wf[1], acc[i]);
+                    acc[i] = fmaf(xf[2], wf[2], acc[i]);
+                    acc[i] = fmaf(xf[3], wf[3], acc[i]);
+                    acc[i] = fmaf(xf[4], wf[4], acc[i]);
+                    acc[i] = fmaf(xf[5], wf[5], acc[i]);
+                    acc[i] = fmaf(xf[6], wf[6], acc[i]);
+                    acc[i] = fmaf(xf[7], wf[7], acc[i]);
+                }
+            }
+        }
+        // Tail elements when H % 8 != 0
+        for (int k = h_vec + tid; k < H; k += kThreads) {
+            const float xv = TypeTraits<InT>::to_float(x_row[k]);
+            #pragma unroll
+            for (int i = 0; i < R_TILE; ++i) {
+                if (w_rows[i] != nullptr) {
+                    acc[i] = fmaf(xv, TypeTraits<InT>::to_float(w_rows[i][k]), acc[i]);
+                }
+            }
+        }
+    } else {
+        // Alignment-safe scalar path for shifted/unaligned views
+        for (int k = tid; k < H; k += kThreads) {
+            const float xv = TypeTraits<InT>::to_float(x_row[k]);
+            #pragma unroll
+            for (int i = 0; i < R_TILE; ++i) {
+                if (w_rows[i] != nullptr) {
+                    acc[i] = fmaf(xv, TypeTraits<InT>::to_float(w_rows[i][k]), acc[i]);
+                }
+            }
+        }
+    }
+
+    __shared__ float smem[kWarps][R_TILE];
+    #pragma unroll
+    for (int i = 0; i < R_TILE; ++i) {
+        const float wsum = warp_reduce_sum(acc[i]);
+        if (lane == 0) {
+            smem[warp_id][i] = wsum;
+        }
+    }
+    __syncthreads();
+
+    if (warp_id == 0) {
+        OutT* y_row = reinterpret_cast<OutT*>(slices.y_ptrs[s])
+                    + static_cast<int64_t>(t) * slices.y_row_strides[s];
+        #pragma unroll
+        for (int i = 0; i < R_TILE; ++i) {
+            float v = (lane < kWarps) ? smem[lane][i] : 0.0f;
+            v = warp_reduce_sum(v);
+            if (lane == 0 && (r0 + i) < R) {
+                float res = v * scale;
+                if (add_inputs) {
+                    res += TypeTraits<OutT>::to_float(y_row[r0 + i]);
+                }
+                y_row[r0 + i] = TypeTraits<OutT>::from_float(res);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Kernel 2: Decode BGMV Expand / Expand-Slice (Fused 1/2/3 Slices)
+//   Sub-warp size G adapts to rank R so 32 threads in a warp read 512B contiguous
+//   from B_s[l, n, r] (for R in {8, 16, 32, 64, 128})!
+// ============================================================================
+template <typename InT, typename WeightT, int G, bool VEC8>
+__global__ void bgmv_expand_kernel(
+    ExpandSlices slices,
+    WeightT* __restrict__ y,
+    int64_t y_stride_m,
+    const void* __restrict__ lora_indices,
+    int idx_is_int64,
+    int R,
+    int num_loras,
+    float scale,
+    int add_inputs,
+    int cast_acc_before_add
+) {
+    constexpr int kThreads = 128;
+    constexpr int kRowsPerBlock = kThreads / G;
+    constexpr int kSmemR = 512;
+
+    const int s = static_cast<int>(blockIdx.z);
+    const int H_s = slices.slice_sizes[s];
+    const int n0 = static_cast<int>(blockIdx.x) * kRowsPerBlock;
+    if (n0 >= H_s) {
+        return;
+    }
+
+    const int t = static_cast<int>(blockIdx.y);
+    const int64_t lora_idx = load_index(lora_indices, t, idx_is_int64);
+    if (lora_idx < 0 || lora_idx >= num_loras) {
+        return;
+    }
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int row_local = tid / G;
+    const int group_lane = tid & (G - 1);
+    const int n = n0 + row_local;
+
+    const InT* x_row = reinterpret_cast<const InT*>(slices.x_ptrs[s])
+                     + static_cast<int64_t>(t) * slices.x_row_strides[s];
+    const WeightT* w_row = nullptr;
+    if (n < H_s) {
+        w_row = reinterpret_cast<const WeightT*>(slices.w_ptrs[s])
+              + lora_idx * slices.w_lora_strides[s]
+              + static_cast<int64_t>(n) * slices.w_row_strides[s];
+    }
+
+    __shared__ float sx[kSmemR];
+    float acc = 0.0f;
+
+    for (int r_base = 0; r_base < R; r_base += kSmemR) {
+        const int r_chunk = ((R - r_base) < kSmemR) ? (R - r_base) : kSmemR;
+        for (int r = tid; r < r_chunk; r += kThreads) {
+            sx[r] = TypeTraits<InT>::to_float(x_row[r_base + r]);
+        }
+        __syncthreads();
+
+        if (w_row != nullptr) {
+            const WeightT* w_ptr = w_row + r_base;
+            if constexpr (VEC8) {
+                if (is_aligned_16(w_ptr) && ((r_chunk & 7) == 0)) {
+                    for (int r = group_lane * 8; r < r_chunk; r += G * 8) {
+                        const uint4 wv = *reinterpret_cast<const uint4*>(w_ptr + r);
+                        float wf[8];
+                        unpack_u4_to_f8<WeightT>(wv, wf);
+                        acc = fmaf(sx[r + 0], wf[0], acc);
+                        acc = fmaf(sx[r + 1], wf[1], acc);
+                        acc = fmaf(sx[r + 2], wf[2], acc);
+                        acc = fmaf(sx[r + 3], wf[3], acc);
+                        acc = fmaf(sx[r + 4], wf[4], acc);
+                        acc = fmaf(sx[r + 5], wf[5], acc);
+                        acc = fmaf(sx[r + 6], wf[6], acc);
+                        acc = fmaf(sx[r + 7], wf[7], acc);
+                    }
+                } else {
+                    for (int r = group_lane; r < r_chunk; r += G) {
+                        acc = fmaf(sx[r], TypeTraits<WeightT>::to_float(w_ptr[r]), acc);
+                    }
+                }
+            } else if constexpr (G == 1) {
+                // Fast uint2 path for R == 4 when 8-byte aligned
+                if (r_chunk == 4 && is_aligned_8(w_ptr)) {
+                    const uint2 wv = *reinterpret_cast<const uint2*>(w_ptr);
+                    float2 f0 = TypeTraits<WeightT>::unpack2(wv.x);
+                    float2 f1 = TypeTraits<WeightT>::unpack2(wv.y);
+                    acc = fmaf(sx[0], f0.x, acc);
+                    acc = fmaf(sx[1], f0.y, acc);
+                    acc = fmaf(sx[2], f1.x, acc);
+                    acc = fmaf(sx[3], f1.y, acc);
+                } else {
+                    for (int r = 0; r < r_chunk; ++r) {
+                        acc = fmaf(sx[r], TypeTraits<WeightT>::to_float(w_ptr[r]), acc);
+                    }
+                }
+            } else {
+                for (int r = group_lane; r < r_chunk; r += G) {
+                    acc = fmaf(sx[r], TypeTraits<WeightT>::to_float(w_ptr[r]), acc);
+                }
+            }
+        }
+
+        // Trailing barrier before sx is overwritten on the next chunk (when R > 512).
+        if (r_base + kSmemR < R) {
+            __syncthreads();
+        }
+    }
+
+    // Sub-warp reduction across G lanes (all 32 lanes in warp active!).
+    #pragma unroll
+    for (int offset = G / 2; offset > 0; offset >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, offset);
+    }
+
+    if (group_lane == 0 && n < H_s) {
+        WeightT* y_ptr = y + static_cast<int64_t>(t) * y_stride_m + slices.slice_offsets[s] + n;
+        float res = acc * scale;
+        if (cast_acc_before_add) {
+            res = TypeTraits<WeightT>::to_float(TypeTraits<WeightT>::from_float(res));
+        }
+        if (add_inputs) {
+            res += TypeTraits<WeightT>::to_float(*y_ptr);
+        }
+        *y_ptr = TypeTraits<WeightT>::from_float(res);
+    }
+}
+
+// ============================================================================
+// Shared Flat-Tile Segment Resolver for Prefill SGMV (Zero Host Sync!)
+// ============================================================================
+struct SegTileInfo {
+    int seg;
+    int64_t lora_idx;
+    int seg_start;
+    int seg_len;
+    int m0;
+};
+
+template <int BM>
+__device__ __forceinline__ SegTileInfo resolve_sgmv_tile(
+    int tile_id,
+    const void* seg_indptr,
+    const void* seg_lens,
+    const void* lora_indices,
+    int idx_is_int64,
+    int num_segs,
+    int M_total,
+    int num_loras
+) {
+    SegTileInfo info{-1, -1, 0, 0, 0};
+    int acc_tiles = 0;
+    for (int s = 0; s < num_segs; ++s) {
+        const int64_t l_idx = load_index(lora_indices, s, idx_is_int64);
+        if (l_idx < 0 || l_idx >= num_loras) {
+            continue;
+        }
+        const int64_t s_start = load_index(seg_indptr, s, idx_is_int64);
+        int64_t s_len = 0;
+        if (seg_lens != nullptr) {
+            s_len = load_index(seg_lens, s, idx_is_int64);
+        } else {
+            const int64_t s_end = load_index(seg_indptr, s + 1, idx_is_int64);
+            if (s_start < 0 || s_end <= s_start) {
+                continue;
+            }
+            s_len = s_end - s_start;
+        }
+        if (s_start < 0 || s_len <= 0 || s_start >= M_total) {
+            continue;
+        }
+        const int64_t max_len = static_cast<int64_t>(M_total) - s_start;
+        if (s_len > max_len) {
+            s_len = max_len;
+        }
+        const int s_tiles = static_cast<int>((s_len + BM - 1) / BM);
+        if (tile_id < acc_tiles + s_tiles) {
+            info.seg = s;
+            info.lora_idx = l_idx;
+            info.seg_start = static_cast<int>(s_start);
+            info.seg_len = static_cast<int>(s_len);
+            info.m0 = (tile_id - acc_tiles) * BM;
+            return info;
+        }
+        acc_tiles += s_tiles;
+    }
+    return info;
+}
+
+// Helper: execute one 16x8x16 MMA step reading from padded shared memory smA/smB.
+// On sm_80 (PPU-ZW810E) uses native Tensor Core `mma.sync.aligned.m16n8k16.row.col`.
+template <typename T, int SK>
+__device__ __forceinline__ void mma_tile_m16n8k16_smem(
+    float& d0, float& d1, float& d2, float& d3,
+    const T (*smA)[SK],
+    const T (*smB)[SK],
+    int m_sub,
+    int n_sub,
+    int k_sub,
+    int lane
+) {
+    const int group_id = lane >> 2;
+    const int tid_in_group = lane & 3;
+#if (defined(__HGGC_ARCH__) && (__HGGC_ARCH__ >= 100)) || (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800))
+    const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&smA[m_sub + group_id    ][k_sub + tid_in_group * 2]);
+    const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&smA[m_sub + group_id + 8][k_sub + tid_in_group * 2]);
+    const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&smA[m_sub + group_id    ][k_sub + tid_in_group * 2 + 8]);
+    const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&smA[m_sub + group_id + 8][k_sub + tid_in_group * 2 + 8]);
+    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&smB[n_sub + group_id    ][k_sub + tid_in_group * 2]);
+    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&smB[n_sub + group_id    ][k_sub + tid_in_group * 2 + 8]);
+    TypeTraits<T>::mma_m16n8k16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+#else
+    const int r0 = m_sub + group_id;
+    const int r1 = m_sub + group_id + 8;
+    const int c0 = n_sub + tid_in_group * 2;
+    const int c1 = c0 + 1;
+    for (int k = 0; k < 16; ++k) {
+        const float av0 = TypeTraits<T>::to_float(smA[r0][k_sub + k]);
+        const float av1 = TypeTraits<T>::to_float(smA[r1][k_sub + k]);
+        const float bv0 = TypeTraits<T>::to_float(smB[c0][k_sub + k]);
+        const float bv1 = TypeTraits<T>::to_float(smB[c1][k_sub + k]);
+        d0 = fmaf(av0, bv0, d0);
+        d1 = fmaf(av0, bv1, d1);
+        d2 = fmaf(av1, bv0, d2);
+        d3 = fmaf(av1, bv1, d3);
+    }
+#endif
+}
+
+// Helper: load a [ROWS x BK] 2D tile from global memory into padded smem[ROWS][SK]
+// using uint4 (8 elems/thread) when aligned & in-bounds, with clean scalar fallback.
+template <typename SrcT, typename DstT, int ROWS, int BK, int SK, int kThreads>
+__device__ __forceinline__ void load_tile_to_smem(
+    DstT (*smem)[SK],
+    const SrcT* base_ptr,
+    int64_t row_stride,
+    int row_start,
+    int row_limit,
+    int k0,
+    int K_limit,
+    int tid
+) {
+    constexpr int kVecsPerRow = BK / 8;
+    constexpr int kTotalVecs = ROWS * kVecsPerRow;
+    const DstT zero_v = TypeTraits<DstT>::zero();
+
+    for (int idx = tid; idx < kTotalVecs; idx += kThreads) {
+        const int r_loc = idx / kVecsPerRow;
+        const int k_loc = (idx % kVecsPerRow) * 8;
+        const int r_glb = row_start + r_loc;
+        const int k_glb = k0 + k_loc;
+
+        if (r_glb < row_limit) {
+            const SrcT* src_row = base_ptr + static_cast<int64_t>(r_glb) * row_stride + k_glb;
+            if constexpr (std::is_same_v<SrcT, DstT>) {
+                if ((k_glb + 8 <= K_limit) && is_aligned_16(src_row)) {
+                    *reinterpret_cast<uint4*>(&smem[r_loc][k_loc]) =
+                        *reinterpret_cast<const uint4*>(src_row);
+                    continue;
+                }
+            }
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                if (k_glb + j < K_limit) {
+                    smem[r_loc][k_loc + j] =
+                        TypeTraits<DstT>::from_float(TypeTraits<SrcT>::to_float(src_row[j]));
+                } else {
+                    smem[r_loc][k_loc + j] = zero_v;
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                smem[r_loc][k_loc + j] = zero_v;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Kernel 3: Unified Prefill SGMV Shrink (BM=16, BK=64, templated N_WARPS x K_WARPS)
+//   - R <= 16:      BN=16 (1 N-warp x 4 K-warps) -> reads X ONCE!
+//   - 16 < R <= 32: BN=32 (2 N-warps x 2 K-warps) -> reads X ONCE!
+//   - R > 32:       BN=64 (4 N-warps x 1 K-warp)  -> reads X ONCE for R=64, zero smRed!
+// ============================================================================
+template <typename InT, typename OutT, int N_WARPS, int K_WARPS>
+__global__ void sgmv_shrink_mma_kernel(
+    const InT* __restrict__ x,
+    int64_t x_stride_m,
+    ShrinkSlices slices,
+    const void* __restrict__ seg_indptr,
+    const void* __restrict__ seg_lens,
+    const void* __restrict__ lora_indices,
+    int idx_is_int64,
+    int num_segs,
+    int M_total,
+    int H,
+    int R,
+    int num_loras,
+    float scale,
+    int add_inputs
+) {
+    static_assert(N_WARPS * K_WARPS == 4, "sgmv_shrink_mma_kernel uses 4 warps (128 threads)");
+    constexpr int BM = 16;
+    constexpr int BN = N_WARPS * 16;
+    constexpr int BK = 64;
+    constexpr int SK = BK + 8;  // 72 (multiple of 8 -> 16B aligned for uint4!)
+    constexpr int kThreads = 128;
+    constexpr int kWarpK = BK / K_WARPS;
+
+    const SegTileInfo tile = resolve_sgmv_tile<BM>(
+        static_cast<int>(blockIdx.x), seg_indptr, seg_lens, lora_indices,
+        idx_is_int64, num_segs, M_total, num_loras
+    );
+    if (tile.seg < 0) {
+        return;
+    }
+
+    const int n0 = static_cast<int>(blockIdx.y) * BN;
+    const int s = static_cast<int>(blockIdx.z);
+    if (n0 >= R) {
+        return;
+    }
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int wn = warp_id / K_WARPS;
+    const int wk = warp_id % K_WARPS;
+
+    alignas(16) __shared__ InT smA[BM][SK];
+    alignas(16) __shared__ InT smB[BN][SK];
+
+    const InT* x_seg = x + static_cast<int64_t>(tile.seg_start) * x_stride_m;
+    const InT* w_lora = reinterpret_cast<const InT*>(slices.w_ptrs[s])
+                      + tile.lora_idx * slices.w_lora_strides[s];
+    const int64_t w_rs = slices.w_row_strides[s];
+
+    float d00 = 0.0f, d01 = 0.0f, d02 = 0.0f, d03 = 0.0f;
+    float d10 = 0.0f, d11 = 0.0f, d12 = 0.0f, d13 = 0.0f;
+
+    const int n_sub = wn * 16;
+    const int k_sub_base = wk * kWarpK;
+
+    for (int k0 = 0; k0 < H; k0 += BK) {
+        load_tile_to_smem<InT, InT, BM, BK, SK, kThreads>(
+            smA, x_seg, x_stride_m, tile.m0, tile.seg_len, k0, H, tid
+        );
+        load_tile_to_smem<InT, InT, BN, BK, SK, kThreads>(
+            smB, w_lora, w_rs, n0, R, k0, H, tid
+        );
+        __syncthreads();
+
+        #pragma unroll
+        for (int ks = 0; ks < kWarpK; ks += 16) {
+            mma_tile_m16n8k16_smem<InT, SK>(d00, d01, d02, d03, smA, smB, 0, n_sub,     k_sub_base + ks, lane);
+            mma_tile_m16n8k16_smem<InT, SK>(d10, d11, d12, d13, smA, smB, 0, n_sub + 8, k_sub_base + ks, lane);
+        }
+
+        // Trailing barrier before smA/smB are overwritten on next K-tile!
+        __syncthreads();
+    }
+
+    OutT* y_seg = reinterpret_cast<OutT*>(slices.y_ptrs[s])
+                + static_cast<int64_t>(tile.seg_start) * slices.y_row_strides[s];
+    const int64_t y_rs = slices.y_row_strides[s];
+    const int group_id = lane >> 2;
+    const int tid_in_group = lane & 3;
+
+    if constexpr (K_WARPS == 1) {
+        // Direct register writeback (zero reduction smem!)
+        const int r_a = tile.m0 + group_id;
+        const int r_b = r_a + 8;
+        const int c0_a = n0 + n_sub + tid_in_group * 2;
+        const int c1_a = c0_a + 8;
+
+        auto store_elem = [&](int r_loc, int c_loc, float acc_v) {
+            if (r_loc < tile.seg_len && c_loc < R) {
+                OutT* y_ptr = y_seg + static_cast<int64_t>(r_loc) * y_rs + c_loc;
+                float res = acc_v * scale;
+                if (add_inputs) res += TypeTraits<OutT>::to_float(*y_ptr);
+                *y_ptr = TypeTraits<OutT>::from_float(res);
+            }
+        };
+        store_elem(r_a, c0_a,     d00);
+        store_elem(r_a, c0_a + 1, d01);
+        store_elem(r_b, c0_a,     d02);
+        store_elem(r_b, c0_a + 1, d03);
+        store_elem(r_a, c1_a,     d10);
+        store_elem(r_a, c1_a + 1, d11);
+        store_elem(r_b, c1_a,     d12);
+        store_elem(r_b, c1_a + 1, d13);
+    } else {
+        __shared__ float smRed[K_WARPS][BM][BN];
+        smRed[wk][group_id    ][n_sub + tid_in_group * 2    ] = d00;
+        smRed[wk][group_id    ][n_sub + tid_in_group * 2 + 1] = d01;
+        smRed[wk][group_id + 8][n_sub + tid_in_group * 2    ] = d02;
+        smRed[wk][group_id + 8][n_sub + tid_in_group * 2 + 1] = d03;
+        smRed[wk][group_id    ][n_sub + 8 + tid_in_group * 2    ] = d10;
+        smRed[wk][group_id    ][n_sub + 8 + tid_in_group * 2 + 1] = d11;
+        smRed[wk][group_id + 8][n_sub + 8 + tid_in_group * 2    ] = d12;
+        smRed[wk][group_id + 8][n_sub + 8 + tid_in_group * 2 + 1] = d13;
+        __syncthreads();
+
+        constexpr int kTotalOut = BM * BN;
+        constexpr int kSteps = kTotalOut / kThreads;
+        #pragma unroll
+        for (int step = 0; step < kSteps; ++step) {
+            const int idx = tid + step * kThreads;
+            const int r_loc = idx / BN;
+            const int c_loc = idx % BN;
+            const int m_loc = tile.m0 + r_loc;
+            const int n_loc = n0 + c_loc;
+            if (m_loc < tile.seg_len && n_loc < R) {
+                float sum = 0.0f;
+                #pragma unroll
+                for (int kw = 0; kw < K_WARPS; ++kw) {
+                    sum += smRed[kw][r_loc][c_loc];
+                }
+                float res = sum * scale;
+                OutT* y_ptr = y_seg + static_cast<int64_t>(m_loc) * y_rs + n_loc;
+                if (add_inputs) {
+                    res += TypeTraits<OutT>::to_float(*y_ptr);
+                }
+                *y_ptr = TypeTraits<OutT>::from_float(res);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Kernel 4: Prefill SGMV Expand / Expand-Slice (Fused 1/2/3 Asymmetric Slices)
+//   BM = 64, BN = 64, BK = 16, 4 warps (2 M-warps x 2 N-warps), mma.sync.m16n8k16
+//   + 100% Coalesced 128-bit uint4 Shared-Memory Epilogue (512B warp transactions!)
+// ============================================================================
+template <typename InT, typename WeightT>
+__global__ void sgmv_expand_kernel(
+    ExpandSlices slices,
+    WeightT* __restrict__ y,
+    int64_t y_stride_m,
+    const void* __restrict__ seg_indptr,
+    const void* __restrict__ seg_lens,
+    const void* __restrict__ lora_indices,
+    int idx_is_int64,
+    int num_segs,
+    int M_total,
+    int R,
+    int num_loras,
+    float scale,
+    int add_inputs,
+    int cast_acc_before_add
+) {
+    constexpr int BM = 64;
+    constexpr int BN = 64;
+    constexpr int BK = 16;
+    constexpr int SK = BK + 8;  // 24 (multiple of 8 -> 16B aligned for uint4!)
+    constexpr int kThreads = 128;
+
+    const int s = static_cast<int>(blockIdx.z);
+    const int H_s = slices.slice_sizes[s];
+    const int n0 = static_cast<int>(blockIdx.y) * BN;
+    if (n0 >= H_s) {
+        return;
+    }
+
+    const SegTileInfo tile = resolve_sgmv_tile<BM>(
+        static_cast<int>(blockIdx.x), seg_indptr, seg_lens, lora_indices,
+        idx_is_int64, num_segs, M_total, num_loras
+    );
+    if (tile.seg < 0) {
+        return;
+    }
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int wm = warp_id >> 1;  // 0..1 -> 32 rows/warp
+    const int wn = warp_id & 1;   // 0..1 -> 32 cols/warp
+
+    alignas(16) __shared__ WeightT smA[BM][SK];
+    alignas(16) __shared__ WeightT smB[BN][SK];
+
+    const InT* x_seg = reinterpret_cast<const InT*>(slices.x_ptrs[s])
+                     + static_cast<int64_t>(tile.seg_start) * slices.x_row_strides[s];
+    const int64_t x_rs = slices.x_row_strides[s];
+    const WeightT* w_lora = reinterpret_cast<const WeightT*>(slices.w_ptrs[s])
+                          + tile.lora_idx * slices.w_lora_strides[s];
+    const int64_t w_rs = slices.w_row_strides[s];
+
+    float d[2][4][4];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+            #pragma unroll
+            for (int c = 0; c < 4; ++c)
+                d[mi][ni][c] = 0.0f;
+
+    for (int k0 = 0; k0 < R; k0 += BK) {
+        load_tile_to_smem<InT, WeightT, BM, BK, SK, kThreads>(
+            smA, x_seg, x_rs, tile.m0, tile.seg_len, k0, R, tid
+        );
+        load_tile_to_smem<WeightT, WeightT, BN, BK, SK, kThreads>(
+            smB, w_lora, w_rs, n0, H_s, k0, R, tid
+        );
+        __syncthreads();
+
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                mma_tile_m16n8k16_smem<WeightT, SK>(
+                    d[mi][ni][0], d[mi][ni][1], d[mi][ni][2], d[mi][ni][3],
+                    smA, smB, wm * 32 + mi * 16, wn * 32 + ni * 8, 0, lane
+                );
+            }
+        }
+        // Trailing barrier before smA/smB are overwritten on next K-tile!
+        __syncthreads();
+    }
+
+    // Coalesced 128-bit uint4 epilogue staging 32 rows x 64 cols per pass in shared memory
+    alignas(16) __shared__ float smOut[32][64];
+    WeightT* y_seg = y + static_cast<int64_t>(tile.seg_start) * y_stride_m + slices.slice_offsets[s];
+    const int group_id = lane >> 2;
+    const int tid_in_group = lane & 3;
+
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        const int r0_sm = wm * 16 + group_id;
+        const int r1_sm = r0_sm + 8;
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int c0_sm = wn * 32 + ni * 8 + tid_in_group * 2;
+            smOut[r0_sm][c0_sm    ] = d[mi][ni][0];
+            smOut[r0_sm][c0_sm + 1] = d[mi][ni][1];
+            smOut[r1_sm][c0_sm    ] = d[mi][ni][2];
+            smOut[r1_sm][c0_sm + 1] = d[mi][ni][3];
+        }
+        __syncthreads();
+
+        // 128 threads x 2 vectors of 8 elements = 32 rows x 64 cols (coalesced 512B/warp!)
+        #pragma unroll
+        for (int step = 0; step < 2; ++step) {
+            const int vec_idx = tid + step * kThreads;  // 0..255
+            const int r_sm = vec_idx >> 3;              // 0..31
+            const int c_loc = (vec_idx & 7) * 8;        // 0, 8, ..., 56
+            const int r_glb = tile.m0 + ((r_sm >> 4) * 32) + (mi * 16) + (r_sm & 15);
+            const int c_glb = n0 + c_loc;
+
+            if (r_glb < tile.seg_len) {
+                WeightT* y_ptr = y_seg + static_cast<int64_t>(r_glb) * y_stride_m + c_glb;
+                if ((c_glb + 8 <= H_s) && is_aligned_16(y_ptr)) {
+                    float vals[8];
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        float v = smOut[r_sm][c_loc + j] * scale;
+                        if (cast_acc_before_add) {
+                            v = TypeTraits<WeightT>::to_float(TypeTraits<WeightT>::from_float(v));
+                        }
+                        vals[j] = v;
+                    }
+                    if (add_inputs) {
+                        const uint4 prev_u4 = *reinterpret_cast<const uint4*>(y_ptr);
+                        float prev_f[8];
+                        unpack_u4_to_f8<WeightT>(prev_u4, prev_f);
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            vals[j] += prev_f[j];
+                        }
+                    }
+                    *reinterpret_cast<uint4*>(y_ptr) = pack_f8_to_u4<WeightT>(vals);
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        if (c_glb + j < H_s) {
+                            float v = smOut[r_sm][c_loc + j] * scale;
+                            if (cast_acc_before_add) {
+                                v = TypeTraits<WeightT>::to_float(TypeTraits<WeightT>::from_float(v));
+                            }
+                            if (add_inputs) {
+                                v += TypeTraits<WeightT>::to_float(y_ptr[j]);
+                            }
+                            y_ptr[j] = TypeTraits<WeightT>::from_float(v);
+                        }
+                    }
+                }
+            }
+        }
+        // Trailing barrier before next pass overwrites smOut!
+        if (mi == 0) {
+            __syncthreads();
+        }
+    }
+}
+
+// ============================================================================
+// Kernel 4B: Prefill SGMV Expand for FP32 Input `x` (100% FP32-Exact, No BF16/FP16
+//   Truncation of `x` Before Multiply-Accumulate!)
+//   BM = 32, BN = 64, BK = 16, 128 threads (8 M x 16 N), each thread computes 4x4 FP32 tile.
+// ============================================================================
+template <typename WeightT>
+__global__ void sgmv_expand_fp32x_kernel(
+    ExpandSlices slices,
+    WeightT* __restrict__ y,
+    int64_t y_stride_m,
+    const void* __restrict__ seg_indptr,
+    const void* __restrict__ seg_lens,
+    const void* __restrict__ lora_indices,
+    int idx_is_int64,
+    int num_segs,
+    int M_total,
+    int R,
+    int num_loras,
+    float scale,
+    int add_inputs,
+    int cast_acc_before_add
+) {
+    constexpr int BM = 32;
+    constexpr int BN = 64;
+    constexpr int BK = 16;
+
+    const int s = static_cast<int>(blockIdx.z);
+    const int H_s = slices.slice_sizes[s];
+    const int n0 = static_cast<int>(blockIdx.y) * BN;
+    if (n0 >= H_s) {
+        return;
+    }
+
+    const SegTileInfo tile = resolve_sgmv_tile<BM>(
+        static_cast<int>(blockIdx.x), seg_indptr, seg_lens, lora_indices,
+        idx_is_int64, num_segs, M_total, num_loras
+    );
+    if (tile.seg < 0) {
+        return;
+    }
+
+    const int tid = static_cast<int>(threadIdx.x);
+    // 128 threads = 8 rows x 16 col-groups (each thread computes 4 rows x 4 contiguous cols)
+    const int tm = tid >> 4;          // 0..7
+    const int tn = (tid & 15) * 4;    // 0, 4, ..., 60
+
+    alignas(16) __shared__ float smA[BM][BK + 1];
+    alignas(16) __shared__ float smB[BN][BK + 1];
+
+    const float* x_seg = reinterpret_cast<const float*>(slices.x_ptrs[s])
+                       + static_cast<int64_t>(tile.seg_start) * slices.x_row_strides[s];
+    const int64_t x_rs = slices.x_row_strides[s];
+    const WeightT* w_lora = reinterpret_cast<const WeightT*>(slices.w_ptrs[s])
+                          + tile.lora_idx * slices.w_lora_strides[s];
+    const int64_t w_rs = slices.w_row_strides[s];
+
+    float acc[4][4];
+    #pragma unroll
+    for (int mi = 0; mi < 4; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+            acc[mi][ni] = 0.0f;
+
+    for (int k0 = 0; k0 < R; k0 += BK) {
+        // Load smA[32][16] (512 floats -> 128 threads x 4 floats each)
+        {
+            const int r_loc = tid >> 2;         // 0..31
+            const int k_loc = (tid & 3) * 4;    // 0, 4, 8, 12
+            const int r_glb = tile.m0 + r_loc;
+            const int k_glb = k0 + k_loc;
+            if (r_glb < tile.seg_len) {
+                const float* src = x_seg + static_cast<int64_t>(r_glb) * x_rs + k_glb;
+                if ((k_glb + 4 <= R) && is_aligned_16(src)) {
+                    const float4 v = *reinterpret_cast<const float4*>(src);
+                    smA[r_loc][k_loc + 0] = v.x;
+                    smA[r_loc][k_loc + 1] = v.y;
+                    smA[r_loc][k_loc + 2] = v.z;
+                    smA[r_loc][k_loc + 3] = v.w;
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        smA[r_loc][k_loc + j] = (k_glb + j < R) ? src[j] : 0.0f;
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    smA[r_loc][k_loc + j] = 0.0f;
+                }
+            }
+        }
+
+        // Load smB[64][16] (1024 WeightT elems -> 128 threads x 8 elems each)
+        {
+            const int n_loc = tid >> 1;         // 0..63
+            const int k_loc = (tid & 1) * 8;    // 0, 8
+            const int n_glb = n0 + n_loc;
+            const int k_glb = k0 + k_loc;
+            if (n_glb < H_s) {
+                const WeightT* src = w_lora + static_cast<int64_t>(n_glb) * w_rs + k_glb;
+                if ((k_glb + 8 <= R) && is_aligned_16(src)) {
+                    const uint4 v = *reinterpret_cast<const uint4*>(src);
+                    float wf[8];
+                    unpack_u4_to_f8<WeightT>(v, wf);
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        smB[n_loc][k_loc + j] = wf[j];
+                    }
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        smB[n_loc][k_loc + j] =
+                            (k_glb + j < R) ? TypeTraits<WeightT>::to_float(src[j]) : 0.0f;
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    smB[n_loc][k_loc + j] = 0.0f;
+                }
+            }
+        }
+        __syncthreads();
+
+        // Exact IEEE FP32 outer-product accumulate (zero half/bf16 truncation of x!)
+        #pragma unroll
+        for (int k = 0; k < BK; ++k) {
+            float a_reg[4];
+            float b_reg[4];
+            #pragma unroll
+            for (int mi = 0; mi < 4; ++mi) {
+                a_reg[mi] = smA[tm + mi * 8][k];
+            }
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                b_reg[ni] = smB[tn + ni][k];
+            }
+            #pragma unroll
+            for (int mi = 0; mi < 4; ++mi) {
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    acc[mi][ni] = fmaf(a_reg[mi], b_reg[ni], acc[mi][ni]);
+                }
+            }
+        }
+
+        // Trailing barrier before next K-tile overwrites smA/smB!
+        __syncthreads();
+    }
+
+    WeightT* y_seg = y + static_cast<int64_t>(tile.seg_start) * y_stride_m + slices.slice_offsets[s];
+    #pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+        const int r_glb = tile.m0 + tm + mi * 8;
+        if (r_glb >= tile.seg_len) {
+            continue;
+        }
+        const int c_glb = n0 + tn;
+        WeightT* y_ptr = y_seg + static_cast<int64_t>(r_glb) * y_stride_m + c_glb;
+        if ((c_glb + 4 <= H_s) && is_aligned_8(y_ptr)) {
+            float vals[4];
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                float v = acc[mi][ni] * scale;
+                if (cast_acc_before_add) {
+                    v = TypeTraits<WeightT>::to_float(TypeTraits<WeightT>::from_float(v));
+                }
+                vals[ni] = v;
+            }
+            if (add_inputs) {
+                const uint2 prev = *reinterpret_cast<const uint2*>(y_ptr);
+                float2 f0 = TypeTraits<WeightT>::unpack2(prev.x);
+                float2 f1 = TypeTraits<WeightT>::unpack2(prev.y);
+                vals[0] += f0.x;
+                vals[1] += f0.y;
+                vals[2] += f1.x;
+                vals[3] += f1.y;
+            }
+            uint2 out_u2;
+            out_u2.x = TypeTraits<WeightT>::pack2(vals[0], vals[1]);
+            out_u2.y = TypeTraits<WeightT>::pack2(vals[2], vals[3]);
+            *reinterpret_cast<uint2*>(y_ptr) = out_u2;
+        } else {
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                if (c_glb + ni < H_s) {
+                    float v = acc[mi][ni] * scale;
+                    if (cast_acc_before_add) {
+                        v = TypeTraits<WeightT>::to_float(TypeTraits<WeightT>::from_float(v));
+                    }
+                    if (add_inputs) {
+                        v += TypeTraits<WeightT>::to_float(y_ptr[ni]);
+                    }
+                    y_ptr[ni] = TypeTraits<WeightT>::from_float(v);
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Template Dispatch Helpers
+// ============================================================================
+template <typename InT, typename OutT>
+int dispatch_bgmv_shrink(
+    hggcStream_t s,
+    const void* x,
+    int64_t x_stride_m,
+    const ShrinkSlices& slices,
+    const void* lora_indices,
+    int idx_is_int64,
+    int num_slices,
+    int M,
+    int H,
+    int R,
+    int num_loras,
+    float scale,
+    int add_inputs
+) {
+    // Choose R_TILE=4 when enough blocks exist to saturate 64 MPs (reuses x 4x in registers),
+    // otherwise R_TILE=1 to maximize MP occupancy for small decode batches.
+    const int64_t blocks_r4 = static_cast<int64_t>(M) * num_slices * ((R + 3) / 4);
+    if (R >= 4 && blocks_r4 >= 64) {
+        dim3 grid((R + 3) / 4, M, num_slices);
+        bgmv_shrink_kernel<InT, OutT, 4><<<grid, 256, 0, s>>>(
+            reinterpret_cast<const InT*>(x), x_stride_m, slices,
+            lora_indices, idx_is_int64, H, R, num_loras, scale, add_inputs
+        );
+    } else {
+        dim3 grid(R, M, num_slices);
+        bgmv_shrink_kernel<InT, OutT, 1><<<grid, 256, 0, s>>>(
+            reinterpret_cast<const InT*>(x), x_stride_m, slices,
+            lora_indices, idx_is_int64, H, R, num_loras, scale, add_inputs
+        );
+    }
+    hggcError_t err = hggcGetLastError();
+    if (err != hggcSuccess) {
+        set_hggc_error("ppu_punica_bgmv_shrink launch", err);
+        return PPU_PUNICA_ERR_RUNTIME;
+    }
+    return PPU_PUNICA_OK;
+}
+
+template <typename InT, typename WeightT>
+int dispatch_bgmv_expand(
+    hggcStream_t s,
+    const ExpandSlices& slices,
+    void* y,
+    int64_t y_stride_m,
+    int max_slice_size,
+    const void* lora_indices,
+    int idx_is_int64,
+    int num_slices,
+    int M,
+    int R,
+    int num_loras,
+    float scale,
+    int add_inputs,
+    int cast_acc_before_add
+) {
+    constexpr int kThreads = 128;
+    auto launch = [&](auto g_tag, auto vec8_tag) {
+        constexpr int G = decltype(g_tag)::value;
+        constexpr bool VEC8 = decltype(vec8_tag)::value;
+        constexpr int kRowsPerBlock = kThreads / G;
+        dim3 grid((max_slice_size + kRowsPerBlock - 1) / kRowsPerBlock, M, num_slices);
+        bgmv_expand_kernel<InT, WeightT, G, VEC8><<<grid, kThreads, 0, s>>>(
+            slices, reinterpret_cast<WeightT*>(y), y_stride_m,
+            lora_indices, idx_is_int64, R, num_loras, scale, add_inputs, cast_acc_before_add
+        );
+    };
+
+    if ((R & 7) == 0) {
+        if (R == 8) {
+            launch(std::integral_constant<int, 1>{}, std::true_type{});
+        } else if (R == 16) {
+            launch(std::integral_constant<int, 2>{}, std::true_type{});
+        } else if (R == 32) {
+            launch(std::integral_constant<int, 4>{}, std::true_type{});
+        } else if (R == 64) {
+            launch(std::integral_constant<int, 8>{}, std::true_type{});
+        } else if (R == 128) {
+            launch(std::integral_constant<int, 16>{}, std::true_type{});
+        } else if (R <= 48) {
+            launch(std::integral_constant<int, 4>{}, std::true_type{});
+        } else if (R <= 96) {
+            launch(std::integral_constant<int, 8>{}, std::true_type{});
+        } else {
+            launch(std::integral_constant<int, 32>{}, std::true_type{});
+        }
+    } else {
+        if (R <= 4) {
+            launch(std::integral_constant<int, 1>{}, std::false_type{});
+        } else if (R <= 8) {
+            launch(std::integral_constant<int, 2>{}, std::false_type{});
+        } else if (R <= 16) {
+            launch(std::integral_constant<int, 4>{}, std::false_type{});
+        } else if (R <= 32) {
+            launch(std::integral_constant<int, 8>{}, std::false_type{});
+        } else if (R <= 64) {
+            launch(std::integral_constant<int, 16>{}, std::false_type{});
+        } else {
+            launch(std::integral_constant<int, 32>{}, std::false_type{});
+        }
+    }
+
+    hggcError_t err = hggcGetLastError();
+    if (err != hggcSuccess) {
+        set_hggc_error("ppu_punica_bgmv_expand launch", err);
+        return PPU_PUNICA_ERR_RUNTIME;
+    }
+    return PPU_PUNICA_OK;
+}
+
+template <typename InT, typename OutT>
+int dispatch_sgmv_shrink(
+    hggcStream_t s,
+    const void* x,
+    int64_t x_stride_m,
+    const ShrinkSlices& slices,
+    const void* seg_indptr,
+    const void* seg_lens,
+    const void* lora_indices,
+    int idx_is_int64,
+    int num_segs,
+    int num_slices,
+    int M_total,
+    int H,
+    int R,
+    int num_loras,
+    float scale,
+    int add_inputs
+) {
+    const int m_tiles = (M_total + 15) / 16 + num_segs;
+    const int64_t est_m_active = (M_total + 15) / 16;
+    const int64_t active_bn64 = est_m_active * ((R + 63) / 64) * num_slices;
+    const int64_t active_bn32 = est_m_active * ((R + 31) / 32) * num_slices;
+
+    // Maximize BN (fewer X re-reads) while maintaining >= 128 active blocks (2+ waves on 64 MPs).
+    if (R > 32 && active_bn64 >= 128) {
+        dim3 grid(m_tiles, (R + 63) / 64, num_slices);
+        sgmv_shrink_mma_kernel<InT, OutT, 4, 1><<<grid, 128, 0, s>>>(
+            reinterpret_cast<const InT*>(x), x_stride_m, slices,
+            seg_indptr, seg_lens, lora_indices, idx_is_int64,
+            num_segs, M_total, H, R, num_loras, scale, add_inputs
+        );
+    } else if (R > 16 && active_bn32 >= 128) {
+        dim3 grid(m_tiles, (R + 31) / 32, num_slices);
+        sgmv_shrink_mma_kernel<InT, OutT, 2, 2><<<grid, 128, 0, s>>>(
+            reinterpret_cast<const InT*>(x), x_stride_m, slices,
+            seg_indptr, seg_lens, lora_indices, idx_is_int64,
+            num_segs, M_total, H, R, num_loras, scale, add_inputs
+        );
+    } else {
+        dim3 grid(m_tiles, (R + 15) / 16, num_slices);
+        sgmv_shrink_mma_kernel<InT, OutT, 1, 4><<<grid, 128, 0, s>>>(
+            reinterpret_cast<const InT*>(x), x_stride_m, slices,
+            seg_indptr, seg_lens, lora_indices, idx_is_int64,
+            num_segs, M_total, H, R, num_loras, scale, add_inputs
+        );
+    }
+
+    hggcError_t err = hggcGetLastError();
+    if (err != hggcSuccess) {
+        set_hggc_error("ppu_punica_sgmv_shrink launch", err);
+        return PPU_PUNICA_ERR_RUNTIME;
+    }
+    return PPU_PUNICA_OK;
+}
+
+template <typename InT, typename WeightT>
+int dispatch_sgmv_expand(
+    hggcStream_t s,
+    const ExpandSlices& slices,
+    void* y,
+    int64_t y_stride_m,
+    int max_slice_size,
+    const void* seg_indptr,
+    const void* seg_lens,
+    const void* lora_indices,
+    int idx_is_int64,
+    int num_segs,
+    int num_slices,
+    int M_total,
+    int R,
+    int num_loras,
+    float scale,
+    int add_inputs,
+    int cast_acc_before_add
+) {
+    if constexpr (std::is_same_v<InT, float>) {
+        // Keep FP32 input x at full IEEE FP32 precision (never truncate x to FP16/BF16!).
+        const int m_tiles = (M_total + 31) / 32 + num_segs;
+        const int n_tiles = (max_slice_size + 63) / 64;
+        dim3 grid(m_tiles, n_tiles, num_slices);
+        sgmv_expand_fp32x_kernel<WeightT><<<grid, 128, 0, s>>>(
+            slices, reinterpret_cast<WeightT*>(y), y_stride_m,
+            seg_indptr, seg_lens, lora_indices, idx_is_int64,
+            num_segs, M_total, R, num_loras, scale, add_inputs, cast_acc_before_add
+        );
+    } else {
+        const int m_tiles = (M_total + 63) / 64 + num_segs;
+        const int n_tiles = (max_slice_size + 63) / 64;
+        dim3 grid(m_tiles, n_tiles, num_slices);
+        sgmv_expand_kernel<InT, WeightT><<<grid, 128, 0, s>>>(
+            slices, reinterpret_cast<WeightT*>(y), y_stride_m,
+            seg_indptr, seg_lens, lora_indices, idx_is_int64,
+            num_segs, M_total, R, num_loras, scale, add_inputs, cast_acc_before_add
+        );
+    }
+
+    hggcError_t err = hggcGetLastError();
+    if (err != hggcSuccess) {
+        set_hggc_error("ppu_punica_sgmv_expand launch", err);
+        return PPU_PUNICA_ERR_RUNTIME;
+    }
+    return PPU_PUNICA_OK;
+}
+
+bool valid_half_dtype(int dt) {
+    return dt == PPU_PUNICA_DTYPE_FP16 || dt == PPU_PUNICA_DTYPE_BF16;
+}
+
+bool valid_inter_dtype(int dt) {
+    return dt == PPU_PUNICA_DTYPE_FP16 || dt == PPU_PUNICA_DTYPE_BF16 || dt == PPU_PUNICA_DTYPE_FP32;
+}
+
+}  // namespace
+
+// ============================================================================
+// Pure extern "C" Entry Points
+// ============================================================================
+extern "C" {
+
+const char* ppu_punica_last_error(void) {
+    return g_last_err;
+}
+
+int ppu_punica_bgmv_shrink(
+    int device_id,
+    void* stream,
+    const void* x,
+    int64_t x_stride_m,
+    const void* const* w_ptrs,
+    const int64_t* w_lora_strides,
+    const int64_t* w_row_strides,
+    void* const* y_ptrs,
+    const int64_t* y_row_strides,
+    const void* lora_indices,
+    int idx_is_int64,
+    int num_slices,
+    int M,
+    int H,
+    int R,
+    int num_loras,
+    float scale,
+    int add_inputs,
+    int x_dtype,
+    int y_dtype
+) {
+    set_last_error(nullptr);
+    if (num_slices < 1 || num_slices > PPU_PUNICA_MAX_SLICES) {
+        set_last_error("num_slices must be in [1, 3]");
+        return PPU_PUNICA_ERR_INVALID_ARG;
+    }
+    if (M < 0 || H <= 0 || R <= 0 || num_loras <= 0) {
+        set_last_error("invalid dimensions (M >= 0, H > 0, R > 0, num_loras > 0 required)");
+        return PPU_PUNICA_ERR_INVALID_ARG;
+    }
+    if (!valid_half_dtype(x_dtype) || !valid_inter_dtype(y_dtype)) {
+        set_last_error("x_dtype must be FP16/BF16 and y_dtype must be FP16/BF16/FP32");
+        return PPU_PUNICA_ERR_UNSUPPORTED;
+    }
+    if (M == 0) {
+        return PPU_PUNICA_OK;
+    }
+    if (!x || !w_ptrs || !w_lora_strides || !w_row_strides || !y_ptrs || !y_row_strides || !lora_indices) {
+        set_last_error("null pointer argument in ppu_punica_bgmv_shrink");
+        return PPU_PUNICA_ERR_INVALID_ARG;
+    }
+
+    ShrinkSlices slices{};
+    for (int i = 0; i < num_slices; ++i) {
+        if (!w_ptrs[i] || !y_ptrs[i]) {
+            set_last_error("null slice pointer in ppu_punica_bgmv_shrink");
+            return PPU_PUNICA_ERR_INVALID_ARG;
+        }
+        slices.w_ptrs[i] = w_ptrs[i];
+        slices.w_lora_strides[i] = w_lora_strides[i];
+        slices.w_row_strides[i] = w_row_strides[i];
+        slices.y_ptrs[i] = y_ptrs[i];
+        slices.y_row_strides[i] = y_row_strides[i];
+    }
+
+    DeviceGuard guard(device_id);
+    if (guard.err != hggcSuccess) {
+        set_hggc_error("DeviceGuard", guard.err);
+        return PPU_PUNICA_ERR_RUNTIME;
+    }
+
+    hggcStream_t hg_stream = reinterpret_cast<hggcStream_t>(stream);
+    if (x_dtype == PPU_PUNICA_DTYPE_FP16) {
+        if (y_dtype == PPU_PUNICA_DTYPE_FP16) {
+            return dispatch_bgmv_shrink<__half, __half>(
+                hg_stream, x, x_stride_m, slices, lora_indices, idx_is_int64,
+                num_slices, M, H, R, num_loras, scale, add_inputs);
+        } else if (y_dtype == PPU_PUNICA_DTYPE_FP32) {
+            return dispatch_bgmv_shrink<__half, float>(
+                hg_stream, x, x_stride_m, slices, lora_indices, idx_is_int64,
+                num_slices, M, H, R, num_loras, scale, add_inputs);
+        } else {
+            return dispatch_bgmv_shrink<__half, __ppu_bfloat16>(
+                hg_stream, x, x_stride_m, slices, lora_indices, idx_is_int64,
+                num_slices, M, H, R, num_loras, scale, add_inputs);
+        }
+    } else {
+        if (y_dtype == PPU_PUNICA_DTYPE_BF16) {
+            return dispatch_bgmv_shrink<__ppu_bfloat16, __ppu_bfloat16>(
+                hg_stream, x, x_stride_m, slices, lora_indices, idx_is_int64,
+                num_slices, M, H, R, num_loras, scale, add_inputs);
+        } else if (y_dtype == PPU_PUNICA_DTYPE_FP32) {
+            return dispatch_bgmv_shrink<__ppu_bfloat16, float>(
+                hg_stream, x, x_stride_m, slices, lora_indices, idx_is_int64,
+                num_slices, M, H, R, num_loras, scale, add_inputs);
+        } else {
+            return dispatch_bgmv_shrink<__ppu_bfloat16, __half>(
+                hg_stream, x, x_stride_m, slices, lora_indices, idx_is_int64,
+                num_slices, M, H, R, num_loras, scale, add_inputs);
+        }
+    }
+}
+
+int ppu_punica_bgmv_expand(
+    int device_id,
+    void* stream,
+    const void* const* x_ptrs,
+    const int64_t* x_row_strides,
+    const void* const* w_ptrs,
+    const int64_t* w_lora_strides,
+    const int64_t* w_row_strides,
+    void* y,
+    int64_t y_stride_m,
+    int H_out,
+    const void* lora_indices,
+    int idx_is_int64,
+    int num_slices,
+    const int* slice_offsets,
+    const int* slice_sizes,
+    int M,
+    int R,
+    int num_loras,
+    float scale,
+    int add_inputs,
+    int cast_acc_before_add,
+    int x_dtype,
+    int w_dtype
+) {
+    set_last_error(nullptr);
+    if (num_slices < 1 || num_slices > PPU_PUNICA_MAX_SLICES) {
+        set_last_error("num_slices must be in [1, 3]");
+        return PPU_PUNICA_ERR_INVALID_ARG;
+    }
+    if (M < 0 || H_out <= 0 || R <= 0 || num_loras <= 0) {
+        set_last_error("invalid dimensions (M >= 0, H_out > 0, R > 0, num_loras > 0 required)");
+        return PPU_PUNICA_ERR_INVALID_ARG;
+    }
+    if (!valid_inter_dtype(x_dtype) || !valid_half_dtype(w_dtype)) {
+        set_last_error("x_dtype must be FP16/BF16/FP32 and w_dtype must be FP16/BF16");
+        return PPU_PUNICA_ERR_UNSUPPORTED;
+    }
+    if (!slice_offsets || !slice_sizes) {
+        set_last_error("null slice_offsets/slice_sizes");
+        return PPU_PUNICA_ERR_INVALID_ARG;
+    }
+
+    ExpandSlices slices{};
+    int max_slice_size = 0;
+    for (int i = 0; i < num_slices; ++i) {
+        if (slice_offsets[i] < 0 || slice_sizes[i] <= 0 ||
+            slice_offsets[i] + slice_sizes[i] > H_out) {
+            set_last_error("slice offset/size out of bounds for H_out");
+            return PPU_PUNICA_ERR_INVALID_ARG;
+        }
+        if (slice_sizes[i] > max_slice_size) {
+            max_slice_size = slice_sizes[i];
+        }
+    }
+    if (M == 0) {
+        return PPU_PUNICA_OK;
+    }
+    if (!x_ptrs || !x_row_strides || !w_ptrs || !w_lora_strides || !w_row_strides || !y || !lora_indices) {
+        set_last_error("null pointer argument in ppu_punica_bgmv_expand");
+        return PPU_PUNICA_ERR_INVALID_ARG;
+    }
+    for (int i = 0; i < num_slices; ++i) {
+        if (!x_ptrs[i] || !w_ptrs[i]) {
+            set_last_error("null slice pointer in ppu_punica_bgmv_expand");
+            return PPU_PUNICA_ERR_INVALID_ARG;
+        }
+        slices.x_ptrs[i] = x_ptrs[i];
+        slices.x_row_strides[i] = x_row_strides[i];
+        slices.w_ptrs[i] = w_ptrs[i];
+        slices.w_lora_strides[i] = w_lora_strides[i];
+        slices.w_row_strides[i] = w_row_strides[i];
+        slices.slice_offsets[i] = slice_offsets[i];
+        slices.slice_sizes[i] = slice_sizes[i];
+    }
+
+    DeviceGuard guard(device_id);
+    if (guard.err != hggcSuccess) {
+        set_hggc_error("DeviceGuard", guard.err);
+        return PPU_PUNICA_ERR_RUNTIME;
+    }
+
+    hggcStream_t hg_stream = reinterpret_cast<hggcStream_t>(stream);
+    if (w_dtype == PPU_PUNICA_DTYPE_FP16) {
+        if (x_dtype == PPU_PUNICA_DTYPE_FP16) {
+            return dispatch_bgmv_expand<__half, __half>(
+                hg_stream, slices, y, y_stride_m, max_slice_size, lora_indices,
+                idx_is_int64, num_slices, M, R, num_loras, scale, add_inputs, cast_acc_before_add);
+        } else if (x_dtype == PPU_PUNICA_DTYPE_FP32) {
+            return dispatch_bgmv_expand<float, __half>(
+                hg_stream, slices, y, y_stride_m, max_slice_size, lora_indices,
+                idx_is_int64, num_slices, M, R, num_loras, scale, add_inputs, cast_acc_before_add);
+        } else {
+            return dispatch_bgmv_expand<__ppu_bfloat16, __half>(
+                hg_stream, slices, y, y_stride_m, max_slice_size, lora_indices,
+                idx_is_int64, num_slices, M, R, num_loras, scale, add_inputs, cast_acc_before_add);
+        }
+    } else {
+        if (x_dtype == PPU_PUNICA_DTYPE_BF16) {
+            return dispatch_bgmv_expand<__ppu_bfloat16, __ppu_bfloat16>(
+                hg_stream, slices, y, y_stride_m, max_slice_size, lora_indices,
+                idx_is_int64, num_slices, M, R, num_loras, scale, add_inputs, cast_acc_before_add);
+        } else if (x_dtype == PPU_PUNICA_DTYPE_FP32) {
+            return dispatch_bgmv_expand<float, __ppu_bfloat16>(
+                hg_stream, slices, y, y_stride_m, max_slice_size, lora_indices,
+                idx_is_int64, num_slices, M, R, num_loras, scale, add_inputs, cast_acc_before_add);
+        } else {
+            return dispatch_bgmv_expand<__half, __ppu_bfloat16>(
+                hg_stream, slices, y, y_stride_m, max_slice_size, lora_indices,
+                idx_is_int64, num_slices, M, R, num_loras, scale, add_inputs, cast_acc_before_add);
+        }
+    }
+}
+
+int ppu_punica_sgmv_shrink(
+    int device_id,
+    void* stream,
+    const void* x,
+    int64_t x_stride_m,
+    const void* const* w_ptrs,
+    const int64_t* w_lora_strides,
+    const int64_t* w_row_strides,
+    void* const* y_ptrs,
+    const int64_t* y_row_strides,
+    const void* seg_indptr,
+    const void* seg_lens,
+    const void* lora_indices,
+    int idx_is_int64,
+    int num_segs,
+    int num_slices,
+    int M_total,
+    int H,
+    int R,
+    int num_loras,
+    float scale,
+    int add_inputs,
+    int x_dtype,
+    int y_dtype
+) {
+    set_last_error(nullptr);
+    if (num_slices < 1 || num_slices > PPU_PUNICA_MAX_SLICES) {
+        set_last_error("num_slices must be in [1, 3]");
+        return PPU_PUNICA_ERR_INVALID_ARG;
+    }
+    if (num_segs < 0 || M_total < 0 || H <= 0 || R <= 0 || num_loras <= 0) {
+        set_last_error("invalid dimensions in ppu_punica_sgmv_shrink");
+        return PPU_PUNICA_ERR_INVALID_ARG;
+    }
+    if (!valid_half_dtype(x_dtype) || !valid_inter_dtype(y_dtype)) {
+        set_last_error("x_dtype must be FP16/BF16 and y_dtype must be FP16/BF16/FP32");
+        return PPU_PUNICA_ERR_UNSUPPORTED;
+    }
+    if (num_segs == 0 || M_total == 0) {
+        return PPU_PUNICA_OK;
+    }
+    if (!x || !w_ptrs || !w_lora_strides || !w_row_strides || !y_ptrs || !y_row_strides ||
+        !seg_indptr || !lora_indices) {
+        set_last_error("null pointer argument in ppu_punica_sgmv_shrink");
+        return PPU_PUNICA_ERR_INVALID_ARG;
+    }
+
+    ShrinkSlices slices{};
+    for (int i = 0; i < num_slices; ++i) {
+        if (!w_ptrs[i] || !y_ptrs[i]) {
+            set_last_error("null slice pointer in ppu_punica_sgmv_shrink");
+            return PPU_PUNICA_ERR_INVALID_ARG;
+        }
+        slices.w_ptrs[i] = w_ptrs[i];
+        slices.w_lora_strides[i] = w_lora_strides[i];
+        slices.w_row_strides[i] = w_row_strides[i];
+        slices.y_ptrs[i] = y_ptrs[i];
+        slices.y_row_strides[i] = y_row_strides[i];
+    }
+
+    DeviceGuard guard(device_id);
+    if (guard.err != hggcSuccess) {
+        set_hggc_error("DeviceGuard", guard.err);
+        return PPU_PUNICA_ERR_RUNTIME;
+    }
+
+    hggcStream_t hg_stream = reinterpret_cast<hggcStream_t>(stream);
+    if (x_dtype == PPU_PUNICA_DTYPE_FP16) {
+        if (y_dtype == PPU_PUNICA_DTYPE_FP16) {
+            return dispatch_sgmv_shrink<__half, __half>(
+                hg_stream, x, x_stride_m, slices, seg_indptr, seg_lens, lora_indices,
+                idx_is_int64, num_segs, num_slices, M_total, H, R, num_loras, scale, add_inputs);
+        } else if (y_dtype == PPU_PUNICA_DTYPE_FP32) {
+            return dispatch_sgmv_shrink<__half, float>(
+                hg_stream, x, x_stride_m, slices, seg_indptr, seg_lens, lora_indices,
+                idx_is_int64, num_segs, num_slices, M_total, H, R, num_loras, scale, add_inputs);
+        } else {
+            return dispatch_sgmv_shrink<__half, __ppu_bfloat16>(
+                hg_stream, x, x_stride_m, slices, seg_indptr, seg_lens, lora_indices,
+                idx_is_int64, num_segs, num_slices, M_total, H, R, num_loras, scale, add_inputs);
+        }
+    } else {
+        if (y_dtype == PPU_PUNICA_DTYPE_BF16) {
+            return dispatch_sgmv_shrink<__ppu_bfloat16, __ppu_bfloat16>(
+                hg_stream, x, x_stride_m, slices, seg_indptr, seg_lens, lora_indices,
+                idx_is_int64, num_segs, num_slices, M_total, H, R, num_loras, scale, add_inputs);
+        } else if (y_dtype == PPU_PUNICA_DTYPE_FP32) {
+            return dispatch_sgmv_shrink<__ppu_bfloat16, float>(
+                hg_stream, x, x_stride_m, slices, seg_indptr, seg_lens, lora_indices,
+                idx_is_int64, num_segs, num_slices, M_total, H, R, num_loras, scale, add_inputs);
+        } else {
+            return dispatch_sgmv_shrink<__ppu_bfloat16, __half>(
+                hg_stream, x, x_stride_m, slices, seg_indptr, seg_lens, lora_indices,
+                idx_is_int64, num_segs, num_slices, M_total, H, R, num_loras, scale, add_inputs);
+        }
+    }
+}
+
+int ppu_punica_sgmv_expand(
+    int device_id,
+    void* stream,
+    const void* const* x_ptrs,
+    const int64_t* x_row_strides,
+    const void* const* w_ptrs,
+    const int64_t* w_lora_strides,
+    const int64_t* w_row_strides,
+    void* y,
+    int64_t y_stride_m,
+    int H_out,
+    const void* seg_indptr,
+    const void* seg_lens,
+    const void* lora_indices,
+    int idx_is_int64,
+    int num_segs,
+    int num_slices,
+    const int* slice_offsets,
+    const int* slice_sizes,
+    int M_total,
+    int R,
+    int num_loras,
+    float scale,
+    int add_inputs,
+    int cast_acc_before_add,
+    int x_dtype,
+    int w_dtype
+) {
+    set_last_error(nullptr);
+    if (num_slices < 1 || num_slices > PPU_PUNICA_MAX_SLICES) {
+        set_last_error("num_slices must be in [1, 3]");
+        return PPU_PUNICA_ERR_INVALID_ARG;
+    }
+    if (num_segs < 0 || M_total < 0 || H_out <= 0 || R <= 0 || num_loras <= 0) {
+        set_last_error("invalid dimensions in ppu_punica_sgmv_expand");
+        return PPU_PUNICA_ERR_INVALID_ARG;
+    }
+    if (!valid_inter_dtype(x_dtype) || !valid_half_dtype(w_dtype)) {
+        set_last_error("x_dtype must be FP16/BF16/FP32 and w_dtype must be FP16/BF16");
+        return PPU_PUNICA_ERR_UNSUPPORTED;
+    }
+    if (!slice_offsets || !slice_sizes) {
+        set_last_error("null slice_offsets/slice_sizes");
+        return PPU_PUNICA_ERR_INVALID_ARG;
+    }
+
+    ExpandSlices slices{};
+    int max_slice_size = 0;
+    for (int i = 0; i < num_slices; ++i) {
+        if (slice_offsets[i] < 0 || slice_sizes[i] <= 0 ||
+            slice_offsets[i] + slice_sizes[i] > H_out) {
+            set_last_error("slice offset/size out of bounds for H_out");
+            return PPU_PUNICA_ERR_INVALID_ARG;
+        }
+        if (slice_sizes[i] > max_slice_size) {
+            max_slice_size = slice_sizes[i];
+        }
+    }
+    if (num_segs == 0 || M_total == 0) {
+        return PPU_PUNICA_OK;
+    }
+    if (!x_ptrs || !x_row_strides || !w_ptrs || !w_lora_strides || !w_row_strides || !y ||
+        !seg_indptr || !lora_indices) {
+        set_last_error("null pointer argument in ppu_punica_sgmv_expand");
+        return PPU_PUNICA_ERR_INVALID_ARG;
+    }
+    for (int i = 0; i < num_slices; ++i) {
+        if (!x_ptrs[i] || !w_ptrs[i]) {
+            set_last_error("null slice pointer in ppu_punica_sgmv_expand");
+            return PPU_PUNICA_ERR_INVALID_ARG;
+        }
+        slices.x_ptrs[i] = x_ptrs[i];
+        slices.x_row_strides[i] = x_row_strides[i];
+        slices.w_ptrs[i] = w_ptrs[i];
+        slices.w_lora_strides[i] = w_lora_strides[i];
+        slices.w_row_strides[i] = w_row_strides[i];
+        slices.slice_offsets[i] = slice_offsets[i];
+        slices.slice_sizes[i] = slice_sizes[i];
+    }
+
+    DeviceGuard guard(device_id);
+    if (guard.err != hggcSuccess) {
+        set_hggc_error("DeviceGuard", guard.err);
+        return PPU_PUNICA_ERR_RUNTIME;
+    }
+
+    hggcStream_t hg_stream = reinterpret_cast<hggcStream_t>(stream);
+    if (w_dtype == PPU_PUNICA_DTYPE_FP16) {
+        if (x_dtype == PPU_PUNICA_DTYPE_FP16) {
+            return dispatch_sgmv_expand<__half, __half>(
+                hg_stream, slices, y, y_stride_m, max_slice_size,
+                seg_indptr, seg_lens, lora_indices, idx_is_int64,
+                num_segs, num_slices, M_total, R, num_loras, scale, add_inputs, cast_acc_before_add);
+        } else if (x_dtype == PPU_PUNICA_DTYPE_FP32) {
+            return dispatch_sgmv_expand<float, __half>(
+                hg_stream, slices, y, y_stride_m, max_slice_size,
+                seg_indptr, seg_lens, lora_indices, idx_is_int64,
+                num_segs, num_slices, M_total, R, num_loras, scale, add_inputs, cast_acc_before_add);
+        } else {
+            return dispatch_sgmv_expand<__ppu_bfloat16, __half>(
+                hg_stream, slices, y, y_stride_m, max_slice_size,
+                seg_indptr, seg_lens, lora_indices, idx_is_int64,
+                num_segs, num_slices, M_total, R, num_loras, scale, add_inputs, cast_acc_before_add);
+        }
+    } else {
+        if (x_dtype == PPU_PUNICA_DTYPE_BF16) {
+            return dispatch_sgmv_expand<__ppu_bfloat16, __ppu_bfloat16>(
+                hg_stream, slices, y, y_stride_m, max_slice_size,
+                seg_indptr, seg_lens, lora_indices, idx_is_int64,
+                num_segs, num_slices, M_total, R, num_loras, scale, add_inputs, cast_acc_before_add);
+        } else if (x_dtype == PPU_PUNICA_DTYPE_FP32) {
+            return dispatch_sgmv_expand<float, __ppu_bfloat16>(
+                hg_stream, slices, y, y_stride_m, max_slice_size,
+                seg_indptr, seg_lens, lora_indices, idx_is_int64,
+                num_segs, num_slices, M_total, R, num_loras, scale, add_inputs, cast_acc_before_add);
+        } else {
+            return dispatch_sgmv_expand<__half, __ppu_bfloat16>(
+                hg_stream, slices, y, y_stride_m, max_slice_size,
+                seg_indptr, seg_lens, lora_indices, idx_is_int64,
+                num_segs, num_slices, M_total, R, num_loras, scale, add_inputs, cast_acc_before_add);
+        }
+    }
+}
+
+}  // extern "C"

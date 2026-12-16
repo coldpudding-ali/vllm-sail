@@ -157,6 +157,12 @@ for _consumer, _name, _original, _replacement in (
         gated_fp4_marlin_supported,
     ),
     (
+        "vllm.model_executor.kernels.linear.fp8.marlin",
+        "is_fp8_marlin_supported",
+        _upstream_fp8_check,
+        gated_fp8_marlin_supported,
+    ),
+    (
         "vllm.model_executor.kernels.linear.scaled_mm.marlin",
         "is_fp8_marlin_supported",
         _upstream_fp8_check,

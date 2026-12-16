@@ -1314,7 +1314,7 @@ void step4_dsa_prefill_attn_kernel(
     int kv_heads, int region_k, int kv_len, int q_len, float scale,
     const int32_t* group_flags = nullptr) {
   // clang-format on
-#if !defined(DSA_PREFILL_PLUGIN_BUILD) || __HGGC_ARCH__ >= 150
+#if !defined(DSA_PREFILL_PLUGIN_BUILD) || __HGGC_ARCH__ == 150
   constexpr int bytes =
       query_scratch_size(BLOCK_Q, REGION_BLOCK, SORTED, HEAD_TILES);
   __shared__ __align__(128) unsigned char scratch[bytes];

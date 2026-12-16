@@ -1,0 +1,172 @@
+schema_version: ppu-serving/v1
+ppu:
+  framework: vllm
+  visibility: public
+  upstream_schema: vllm-project/recipes@b08ad738
+  assets:
+    model: kimi-k3.1-mxfp4
+    tokenizer: kimi-k3.1-mxfp4
+    draft_model: kimi-k3.1-pro-dspark
+  hf_model_id: moonshotai/Kimi-K3.1-Pro
+  draft_hf_model_id: Inferact/Kimi-K3.1-Pro-DSpark
+  golden_model_key: kimi_k3_1_mxfp4
+  served_name: kimi-k3.1-mxfp4
+  topology:
+    kind: multi_node
+    nodes: 2
+    devices_per_node: 8
+  default_features:
+    - tool_calling
+    - reasoning
+model:
+  model_id: moonshotai/Kimi-K3.1-Pro
+  base_args:
+    - --trust-remote-code
+    - --gpu-memory-utilization
+    - "0.9"
+    - --max-model-len
+    - auto
+    - --max-num-seqs
+    - "256"
+    - --tensor-parallel-size
+    - "8"
+    - --nnodes
+    - "2"
+    - --node-rank
+    - "{node_rank}"
+    - --master-addr
+    - "{master_addr}"
+    - --disable-custom-all-reduce
+    - --distributed-timeout-seconds
+    - "3600"
+    - --cpu-distributed-timeout-seconds
+    - "3600"
+  base_env:
+    VLLM_ENGINE_READY_TIMEOUT_S: "3600"
+features:
+  tool_calling:
+    args:
+      - --enable-auto-tool-choice
+      - --tool-call-parser
+      - kimi_k3
+  reasoning:
+    args:
+      - --reasoning-parser
+      - kimi_k3
+  spec_decoding:
+    default_mode: dspark
+    modes:
+      dspark:
+        args:
+          - --use-replayssm
+variants:
+  default:
+    sources:
+      huggingface: moonshotai/Kimi-K3.1-Pro
+    precision: mxfp4
+    hardware: zhenwu_m890
+    assets:
+      model: kimi-k3.1-mxfp4
+      tokenizer: kimi-k3.1-mxfp4
+    hf_model_id: moonshotai/Kimi-K3.1-Pro
+    golden_model_key: kimi_k3_1_mxfp4
+    served_name: kimi-k3.1-mxfp4
+    extra_args: []
+    extra_env: {}
+  w4a16:
+    sources:
+      huggingface: moonshotai/Kimi-K3.1-Pro
+    precision: w4a16
+    hardware: zhenwu_810e
+    topology:
+      kind: multi_node
+      nodes: 2
+      devices_per_node: 16
+    # Same official MXFP4 checkpoint, executed as W4A16 on Zhenwu 810E.
+    allow_shared_fields:
+      - assets
+      - hf_model_id
+    golden_model_key: kimi_k3_1_w4a16
+    served_name: kimi-k3.1-w4a16
+    extra_args:
+      - --pipeline-parallel-size
+      - "4"
+      - --moe-backend
+      - ppu_deep_gemm_w4a16
+    extra_env: {}
+hardware_overrides:
+  zhenwu_m890:
+    extra_args:
+      - --enable-expert-parallel
+      - --moe-backend
+      - deep_gemm_mega_moe
+      - --kernel-config
+      - '{"sparse_indexer_topk_backend":"deep_select"}'
+      - --pipeline-parallel-size
+      - "2"
+    extra_env: {}
+presets:
+  # Same serving layout as the baseline (TP8-EP8-PP2 on M890, TP8-PP4 on 810E);
+  # kept as an explicit name for prefill-only selection.
+  prefill:
+    select:
+      features:
+        spec_decoding: false
+    args: []
+    hardware_overrides:
+      zhenwu_m890:
+        env:
+          VLLM_SAIL_SPARSE_MLA_FP8_PREFILL: "1"
+  decode_ep:
+    select:
+      features:
+        spec_decoding: true
+    remove_args:
+      - --pipeline-parallel-size
+    hardware_overrides:
+      zhenwu_m890:
+        topology:
+          kind: multi_node_ep
+          nodes: 4
+          devices_per_node: 8
+        # {draft_model} is only expanded in preset json_args, not in feature args.
+        json_args:
+          --speculative-config:
+            method: dspark
+            model: "{draft_model}"
+            num_speculative_tokens: 5
+            draft_sample_method: probabilistic
+            rejection_sample_method: block
+        args:
+          - --data-parallel-size
+          - "4"
+          - --max-num-seqs
+          - "32"
+          - --nnodes
+          - "4"
+          - --node-rank
+          - "{node_rank}"
+          - --master-addr
+          - "{master_addr}"
+      zhenwu_810e:
+        select:
+          features:
+            spec_decoding: false
+        tp: 32
+        topology:
+          kind: multi_node_ep
+          nodes: 2
+          devices_per_node: 16
+        args:
+          - --enable-expert-parallel
+notes: >-
+  Static catalog recipe for moonshotai/Kimi-K3.1-Pro aligned with the
+  Kimi-K3.1 inference best-practice guide. Both variants load the same official
+  MXFP4 checkpoint; a single 8-card node cannot serve this model. Zhenwu M890
+  (variant default, W4A8): DeepGEMM MegaMoE with expert parallelism and the
+  deep_select sparse indexer. Its baseline is the 2-node TP8-EP8-PP2 prefill
+  layout, and the decode_ep preset is the 4-node TP8-DP4-EP32 layout with DSpark
+  speculative decoding (ReplaySSM). Zhenwu 810E (variant w4a16, W4A16, 16
+  cards per node, ppu_deep_gemm_w4a16): its baseline is the 2-node TP8-PP4
+  prefill layout, and the decode_ep preset is the 2-node TP32-EP32 layout.
+  Prefix caching is controlled by the test policy.

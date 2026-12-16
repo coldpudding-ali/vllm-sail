@@ -168,6 +168,59 @@ def test_selected_per_tensor_quantizer_receives_actual_rows(aiter):
     check_quantization(PATCH, "_forward_impl_body", aiter)
 
 
+def test_grouped_quantizer_uses_platform_bounds_without_provider_alias(modules):
+    from unittest.mock import Mock
+
+    layer, namespace, output, events, allocated = _make_case(True, True)
+    quantize = Mock()
+    modules(
+        "vllm.model_executor.layers.quantization.utils.quant_utils",
+        get_fp8_min_max=lambda: (-224.0, 224.0),
+    )
+    layer.impl = NS(
+        is_sparse=False,
+        dcp_world_size=1,
+        forward_mha=lambda *args, **kwargs: None,
+    )
+    layer.kv_cache_dtype = "auto"
+    layer.use_pcp = False
+    layer.prefill_backend = None
+    layer._k_scale = object()
+    namespace["torch"].ops = NS(_C=NS(per_token_group_fp8_quant=quantize))
+    namespace.update(
+        _detect_output_quant_key=lambda *args: "fp8-128",
+        is_quantized_kv_cache=lambda dtype: False,
+        kNvfp4Dynamic="nvfp4",
+        kFp8Dynamic128Sym="fp8-128",
+        kFp8Dynamic64Sym="fp8-64",
+    )
+    metadata = NS(
+        num_actual_tokens=2, num_decodes=0, num_prefills=1, num_decode_tokens=0
+    )
+    q = Tensor((4, 2, 4))
+    scale = Tensor((4, 1), dtype="fp32", events=events)
+    forward = function(PATCH, "_forward_impl_body", namespace)
+    assert (
+        forward(
+            layer,
+            q,
+            q,
+            q,
+            q,
+            metadata,
+            output,
+            output_block_scale=scale,
+            quant_group_size=128,
+        )
+        is output
+    )
+    quantize.assert_called_once()
+    actual, dest, dest_scale, group, eps, lo, hi, *_ = quantize.call_args.args
+    assert actual.root is allocated[0] and actual.shape == (2, 8)
+    assert dest.root is output and dest_scale.root is scale
+    assert (group, eps, lo, hi) == (128, 1e-10, -224.0, 224.0)
+
+
 @pytest.mark.upstream_source
 @pytest.mark.parametrize("copied", [False, True])
 @pytest.mark.parametrize("aiter", [False, True])
@@ -194,6 +247,16 @@ def test_complete_forward_body_preserves_only_ppu_profile_region(upstream_source
     assert isinstance(profile.body[0], ast.If)
     assert ast.unparse(profile.body[0].test) == "not current_platform.is_ppu()"
     profile.body[:1] = profile.body[0].body
+    for node in ast.walk(copied):
+        if isinstance(node, ast.If):
+            node.body = [
+                statement
+                for statement in node.body
+                if not (
+                    isinstance(statement, ast.ImportFrom)
+                    and [alias.name for alias in statement.names] == ["get_fp8_min_max"]
+                )
+            ]
     assert ast.dump(copied, include_attributes=False) == ast.dump(
         original, include_attributes=False
     )

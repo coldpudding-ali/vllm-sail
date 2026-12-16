@@ -93,7 +93,10 @@ def test_real_query_quant_uses_platform_pdl_gate_before_early_trigger(
         triton=triton,
         _q_kv_norm_quant_kernel=Kernel(),
         current_platform=ns(
-            is_cuda=lambda: True, is_arch_support_pdl=lambda: hook(None)
+            is_cuda=lambda: True,
+            is_arch_support_pdl=lambda: hook(
+                ns(has_device_capability=lambda arch: arch <= 90)
+            ),
         ),
         kMxfp8Dynamic=key,
         QuantizedActivation=lambda data, scale, dtype, shape, quant_key: ns(
@@ -819,7 +822,7 @@ def test_v41_draft_loads_scales_from_actual_destinations(
     provider.default_weight_loader = lambda p, w: calls.append((p.name, w, (), {}))
     provider.logger = SimpleNamespace(info_once=lambda *args: None)
     provider.is_mtp_completeness_check_enabled = lambda: completeness_check
-    provider._duplicate_context_wkv_weights = lambda weights, count: weights
+    provider.duplicate_context_wkv_weights = lambda weights, count: weights
     provider.extract_layer_index = lambda name: int(name.split(".")[2])
 
     def parameter(name):

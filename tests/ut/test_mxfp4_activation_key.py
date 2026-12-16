@@ -42,13 +42,14 @@ def test_ppu_w4a16_conversion_no_longer_reads_removed_marlin_activation_env(
         },
     )
     inputs = tuple(object() for _ in range(7))
-    assert convert("PPU", *inputs) is result
+    activation = object()
+    assert convert("PPU", *inputs, activation=activation) is result
     assert calls[0][0][:8] == ("marlin", *inputs)
     assert calls[0][1] == (
-        {}
+        dict(activation=activation)
         if gpt_oss
         else dict(
-            activation=None,
+            activation=activation,
             use_separated_a4w4=False,
             activation_key=None,
         )
@@ -309,11 +310,14 @@ def test_humming_converter_retains_checkpoint_key_unless_explicit_override(
         "_humming_input_schema",
     ):
         function(path, name, namespace)
+    warnings = []
+    namespace["_warn_on_humming_bf16_fallback"] = lambda *args: warnings.append(args)
     converter = function(path, "convert_weight_to_mxfp4_moe_kernel_format", namespace)
-    result = converter("humming", layer, *weights, activation_key=key)
+    result = converter("humming", layer, *weights, activation_quant_key=key)
     assert result == (*transformed, None, None)
     assert staged == [(layer, weights)] and order == ["stage", "convert"]
     assert key_calls == ([] if override else [key])
+    assert warnings == [(layer, key)]
     assert conversions == [
         (
             layer,
@@ -348,7 +352,16 @@ def test_w4a8_checkpoint_method_retains_inherited_activation_state(
         / "vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/compressed_tensors_moe_w4a8_mxfp4.py"
     )
     node = definition(path, "CompressedTensorsW4A8Mxfp4MoEMethod")
-    namespace = {"Mxfp4MoEMethod": Mxfp4MoEMethod}
+    Mxfp4MoEMethod._select_backend = object()
+    Mxfp4MoEMethod.supports_eplb = object()
+
+    class PackedMxfp4MoEMethod(Mxfp4MoEMethod):
+        pass
+
+    namespace = {
+        "Mxfp4MoEMethod": Mxfp4MoEMethod,
+        "PackedMxfp4MoEMethod": PackedMxfp4MoEMethod,
+    }
     module = ast.Module(
         body=[
             ast.ImportFrom(
@@ -360,7 +373,9 @@ def test_w4a8_checkpoint_method_retains_inherited_activation_state(
     )
     exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)
     cls = namespace["CompressedTensorsW4A8Mxfp4MoEMethod"]
-    assert cls.__bases__ == (Mxfp4MoEMethod,)
+    assert cls.__bases__ == (PackedMxfp4MoEMethod,)
+    assert cls._select_backend is Mxfp4MoEMethod._select_backend
+    assert cls.supports_eplb is Mxfp4MoEMethod.supports_eplb
     method = cls(key)
     platform = ModuleType("vllm.platforms")
     platform.current_platform = NS(is_ppu=lambda: ppu)

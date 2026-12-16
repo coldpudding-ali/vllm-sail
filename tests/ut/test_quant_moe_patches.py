@@ -251,11 +251,22 @@ def _build_fused_moe_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         "vllm_sail.model_executor.layers.quantization.utils.mxfp4_utils"
     )
     downcast.downcast_to_mxfp4 = lambda A, axis: ("mxfp4-downcast", axis)  # type: ignore[attr-defined]
+    # The patched quantizer also imports ScaleFormat (only consumed on the
+    # V900 unified-line branch) and probes vllm_sail.utils.deep_gemm; both
+    # test platforms are pre-1.7, so the doubles keep the legacy call shape.
+    downcast.ScaleFormat = types.SimpleNamespace(UINT8_ROW_MAJOR="uint8_row_major")  # type: ignore[attr-defined]
     _register_chain(
         monkeypatch,
         "vllm_sail.model_executor.layers.quantization.utils.mxfp4_utils",
         downcast,
     )
+    if "vllm_sail.utils.deep_gemm" not in sys.modules or not hasattr(
+        sys.modules.get("vllm_sail.utils.deep_gemm"), "is_ppu_17"
+    ):
+        deep_gemm_stub = types.ModuleType("vllm_sail.utils.deep_gemm")
+        deep_gemm_stub.is_ppu_17 = lambda: False  # type: ignore[attr-defined]
+        deep_gemm_stub.dg_has_renamed_entries = lambda: False  # type: ignore[attr-defined]
+        _register_chain(monkeypatch, "vllm_sail.utils.deep_gemm", deep_gemm_stub)
 
     naive_dp_ep = types.ModuleType(
         "vllm.model_executor.layers.fused_moe.prepare_finalize.naive_dp_ep"

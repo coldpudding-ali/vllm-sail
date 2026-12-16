@@ -1,0 +1,23 @@
+self-hosted-runner:
+  labels: [sail-cluster]
+
+# actionlint 1.7.12 does not yet recognize these GitHub Actions keys.
+# Scope the exceptions to the workflows that need them; their values are
+# checked in tests/ut/test_ppu_ci_workflows.py.
+paths:
+  .github/workflows/_ppu-{build,model-tests,pin-ut,recipe-fast-sanity,recipe-model-sanity,upstream-reuse}.yaml:
+    ignore:
+      - '^unexpected key "cache-mode" for "workflow" section\.'
+  .github/workflows/ppu-{accuracy-nightly,build-and-test,debug,pr-ci,pr-nightly,recipe-fast-sanity}.yaml:
+    ignore:
+      - '^unexpected key "cache-mode" for "workflow" section\.'
+  .github/workflows/ppu-{accuracy-nightly,pr-ci,pr-nightly}.yaml:
+    ignore:
+      - '^unexpected key "queue" for "concurrency" section\.'
+  .github/workflows/nightly-wheels.yaml:
+    ignore:
+      - '^unexpected key "cache-mode" for "workflow" section\.'
+      - '^unexpected key "queue" for "concurrency" section\.'
+  .github/workflows/{notify-ci-authorized,run-ci-command}.yml:
+    ignore:
+      - '^unexpected key "queue" for "concurrency" section\.'

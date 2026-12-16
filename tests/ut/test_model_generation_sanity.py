@@ -366,51 +366,7 @@ def test_write_golden_creates_parent_dirs(tmp_path: Path) -> None:
     assert path.exists()
 
 
-# ---------------------------------------------------------------------------
-# Integration: the accuracy test module exists and has the right marks.
-# ---------------------------------------------------------------------------
-
 MODELS_DIR = Path(__file__).resolve().parents[1] / "e2e" / "models"
-ACCURACY_TEST = MODELS_DIR / "test_model_accuracy.py"
-
-
-def test_accuracy_test_file_exists() -> None:
-    assert ACCURACY_TEST.exists()
-
-
-def test_accuracy_test_uses_correct_marks() -> None:
-    text = ACCURACY_TEST.read_text()
-    assert "pytest.mark.ppu" in text
-    assert "pytest.mark.model_e2e" in text
-    assert text.count("@pytest.mark.cap89") == 3
-
-
-def test_accuracy_test_requires_eight_devices() -> None:
-    text = ACCURACY_TEST.read_text()
-    assert "PPU_CI_MIN_DEVICES = 8" in text
-
-
-def test_accuracy_test_guards_against_no_device() -> None:
-    text = ACCURACY_TEST.read_text()
-    assert "importorskip" in text
-    assert "is_ppu()" in text
-
-
-def test_accuracy_test_references_eval_script() -> None:
-    text = ACCURACY_TEST.read_text()
-    assert "ppu_gsm8k_eval" in text
-    assert "run_accuracy_eval" in text
-
-
-def test_accuracy_test_uses_current_model_keys() -> None:
-    text = ACCURACY_TEST.read_text()
-    for model_key in (
-        "minimax-m3-fp8",
-        "qwen3.8-flash-next",
-    ):
-        assert model_key in text
-    for old_key in ("minimax_m3", "kimi_k3", "qwen3_8_27b"):
-        assert f'"{old_key}"' not in text
 
 
 def test_no_other_model_test_files_remain() -> None:

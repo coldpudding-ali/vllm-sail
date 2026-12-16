@@ -1,12 +1,13 @@
 schema_version: ppu-test-policy/v1
 model_id: MiniMaxAI/MiniMax-M3.1-Flash
-recipe: tests/ppu/recipes/MiniMaxAI/MiniMax-M3.1-Flash.yaml
+recipe: recipes/models/MiniMaxAI/MiniMax-M3.1-Flash.yaml
 hardware: zhenwu_m890
 tiers:
   fast_sanity:
     pr_default: false
     dummy_weights: true
-    layer_override: auto
+    # DSpark consumes five target hidden states from across the full model.
+    layer_override: null
     fallback_full_layers: true
     cache: enabled
     preset: decode

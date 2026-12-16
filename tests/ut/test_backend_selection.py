@@ -223,6 +223,10 @@ def _int8_backends(
         monkeypatch,
         "vllm_sail.utils.deep_gemm",
         is_deep_gemm_supported=lambda: deep_gemm_available,
+        # The int8 selector gained the two V900 probes; both test chips are
+        # pre-1.7 generations, so the doubles keep the legacy ordering.
+        is_ppu_17=lambda: False,
+        dg_has_renamed_entries=lambda: False,
     )
     namespace = {
         "Int8MoeBackend": _Int8MoeBackend,

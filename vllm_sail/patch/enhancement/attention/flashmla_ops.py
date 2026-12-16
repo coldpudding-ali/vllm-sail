@@ -101,6 +101,29 @@ _ALIAS_REMOVE_WHEN = (
 )
 
 
+def _ppu_sparse_fp8_args(args, kwargs):
+    """Declare encoding using the caller's FP8 contract; leave explicit INT8 and dense paths unchanged."""
+    # PPU MODIFICATION: begin
+    cache = kwargs.get("k_cache", args[1] if len(args) > 1 else None)
+    fp8 = kwargs.get("is_fp8_kvcache", args[9] if len(args) > 9 else False)
+    indices = kwargs.get("indices", args[10] if len(args) > 10 else None)
+    if (
+        fp8
+        and indices is not None
+        and cache is not None
+        and cache.dtype == torch.uint8
+        and cache.shape[-1] in (656, 584, 528)
+    ):
+        # PR87/90 dispatches by dtype. Reinterpret encoded bytes only; extra inherits the main-cache encoding.
+        cache = cache.view(torch.float8_e4m3fn)
+        if len(args) > 1:
+            args = (args[0], cache, *args[2:])
+        else:
+            kwargs["k_cache"] = cache
+    return args, kwargs
+    # PPU MODIFICATION: end
+
+
 def _ppu_flashmla_available() -> bool:
     import importlib.util
 
@@ -257,6 +280,9 @@ def flash_mla_with_kvcache(*args, **kwargs):
     if current_platform.is_ppu():
         from flash_mla import flash_mla_with_kvcache as _ppu_impl
 
+        # PPU MODIFICATION: begin
+        args, kwargs = _ppu_sparse_fp8_args(args, kwargs)
+        # PPU MODIFICATION: end
         pushed = _fm_fmha_nvtx_push(kwargs)
         try:
             return _ppu_impl(*args, **kwargs)

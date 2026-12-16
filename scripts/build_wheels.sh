@@ -20,7 +20,8 @@ Options:
 Environment:
   PPU_SDK            SDK directory (default: /usr/local/PPU_SDK)
   HGCC               Compiler path (default: $PPU_SDK/bin/hgcc)
-  PYTORCH_SAIL_ARCH  Targets (default: ppu_15;ppu_10)
+  PYTORCH_SAIL_ARCH  Targets (default: ppu_15;ppu_10, plus ppu_17
+                   when the installed hgcc supports it)
   BUILD_JOBS         Parallel jobs (default: memory-aware, at most 16)
   VLLM_REPOSITORY    Git URL or local mirror for upstream vLLM
   ARTIFACT_DIR       Output directory, overridden by --output-dir

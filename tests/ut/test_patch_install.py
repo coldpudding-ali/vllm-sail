@@ -10,11 +10,42 @@ the patches took effect. This module is that assertion for us.
 
 from __future__ import annotations
 
+import hashlib
+import importlib
+import json
+import re
 import sys
+from pathlib import Path
 
 import pytest
 
 import vllm_sail.patch as patch_pkg
+
+_INTEGER_KV_PATCH_TARGETS = (
+    ("vllm.models.deepseek_v41.attention", "DeepseekV4SWACache.bind_kv_cache"),
+    (
+        "vllm.models.deepseek_v41.attention",
+        "DeepseekV4Attention._fused_qnorm_rope_kv_insert",
+    ),
+    ("vllm.models.deepseek_v41.attention", "DeepseekV4Attention.forward_kv"),
+    ("vllm.models.deepseek_v41.nvidia.dspark", "_insert_context_kv"),
+)
+
+
+@pytest.fixture(scope="module")
+def patch_baseline():
+    path = Path(__file__).resolve().parents[2] / "tools/patch_baseline.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("module_name,attribute_path", _INTEGER_KV_PATCH_TARGETS)
+def test_integer_kv_patch_targets_have_baselines(
+    patch_baseline, module_name, attribute_path
+) -> None:
+    """Keep all integer-KV replacements in the CPU-checked drift baseline."""
+    target = f"{module_name}.{attribute_path}"
+    assert target in patch_baseline, target
+    assert re.fullmatch(r"[0-9a-f]{64}", patch_baseline[target]), target
 
 
 def test_importing_the_package_has_no_side_effects() -> None:
@@ -132,6 +163,44 @@ def test_patches_actually_land(installed_patches) -> None:
     assert getattr(import_utils.has_cutedsl, PATCH_MARKER, None) is not None
     assert getattr(import_utils.has_humming, PATCH_MARKER, None) is not None
     assert getattr(CustomOp.dispatch_forward, PATCH_MARKER, None) is not None
+
+
+@pytest.mark.requires_runtime
+@pytest.mark.parametrize("module_name,attribute_path", _INTEGER_KV_PATCH_TARGETS)
+def test_integer_kv_patches_actually_land(
+    installed_patches, patch_baseline, module_name, attribute_path
+) -> None:
+    """Verify live replacements and their pinned upstream source fingerprints."""
+    from vllm_sail.patch.utils import PATCH_MARKER
+
+    target = f"{module_name}.{attribute_path}"
+    records = [record for record in installed_patches if record.target == target]
+    assert len(records) == 1, target
+    record = records[0]
+    assert record.original_source is not None, target
+    assert (
+        hashlib.sha256(record.original_source.encode("utf-8")).hexdigest()
+        == patch_baseline[target]
+    ), target
+
+    replacement = importlib.import_module(module_name)
+    for attribute in attribute_path.split("."):
+        replacement = getattr(replacement, attribute)
+    originals = getattr(replacement, PATCH_MARKER, {})
+    assert target in originals, target
+    assert originals[target] is not None, target
+
+
+@pytest.mark.requires_runtime
+def test_mega_gate_uses_upstream_wrapper(installed_patches) -> None:
+    """MegaGate routing must use the upstream wrapper without a SAIL override."""
+    from vllm.utils import deep_gemm
+
+    assert deep_gemm.bf16_mega_gate.__module__ == "vllm.utils.deep_gemm"
+    assert not any(
+        record.target == "vllm.utils.deep_gemm.bf16_mega_gate"
+        for record in installed_patches
+    )
 
 
 @pytest.mark.requires_runtime

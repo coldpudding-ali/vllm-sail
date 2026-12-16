@@ -62,6 +62,11 @@
         "test_ids": ["gdn-prefill"]
       },
       {
+        "id": "hy4-flash-python",
+        "paths": ["vllm_sail/patch/enhancement/models/hy_v4_flash.py"],
+        "test_ids": ["hy4-flash"]
+      },
+      {
         "id": "kda-python",
         "paths": ["vllm_sail/attention/pla_kda.py", "vllm_sail/patch/enhancement/attention/kda.py"],
         "test_ids": ["kda"]
@@ -80,6 +85,43 @@
         "id": "mxfp8-emulation-python",
         "paths": ["vllm_sail/model_executor/kernels/linear/mxfp8.py"],
         "test_ids": ["mxfp8-emulation"]
+      },
+      {
+        "id": "step5-stable-topk-python",
+        "paths": [
+          "vllm_sail/models/step5/ops/selector_decode.py",
+          "vllm_sail/models/step5/ops/selector_v2.py"
+        ],
+        "test_ids": ["step5-stable-topk"]
+      },
+      {
+        "id": "step5-prefill-score-v2-python",
+        "paths": [
+          "vllm_sail/models/step5/ops/score_pipeline.py",
+          "vllm_sail/models/step5/ops/sparse_attention_opt.py"
+        ],
+        "test_ids": ["step5-prefill-score-v2"]
+      },
+      {
+        "id": "step5-decode-score-v2-python",
+        "paths": [
+          "vllm_sail/models/step5/ops/soft_fp8.py",
+          "vllm_sail/models/step5/ops/sparse_attention_opt.py"
+        ],
+        "test_ids": ["step5-decode-score-v2"]
+      },
+      {
+        "id": "step5-swa-decode-python",
+        "paths": [
+          "vllm_sail/models/step5/ops/swa_decode.py",
+          "vllm_sail/patch/performance/step5_swa_decode.py"
+        ],
+        "test_ids": ["step5-swa-decode"]
+      },
+      {
+        "id": "step5-uniform-router-python",
+        "paths": ["vllm_sail/registry/simulated_router.py", "vllm_sail/patch/_upstream/simulated_router_graphs.py", "vllm_sail/patch/enhancement/simulated_router_graphs.py"],
+        "test_ids": ["step5-uniform-router"]
       }
     ]
   },
@@ -95,6 +137,7 @@
     {"id": "fork-quantization", "test": "tests/e2e/test_fork_quantization.py", "boards": ["ppu10", "ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {"test_fused_norm_matches_native_then_quantize": ["ppu15"]}},
     {"id": "gdn-decode", "test": "tests/e2e/gdn/test_gdn_pla_decode.py", "boards": ["ppu10", "ppu15"], "requires": ["pla", "pla.decode", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
     {"id": "gdn-prefill", "test": "tests/e2e/gdn/test_gdn_pla_prefill.py", "boards": ["ppu10", "ppu15"], "requires": ["pla", "pla.prefill.flashqla", "pla.prefill.flashqla.ops", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
+    {"id": "hy4-flash", "test": "tests/e2e/test_hy_v4_flash.py", "boards": ["ppu15"], "requires": ["deep_gemm", "flash_mla", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
     {"id": "kda", "test": "tests/e2e/gdn/test_kda.py", "boards": ["ppu10", "ppu15"], "requires": ["pla", "pla.decode.kda", "pla.prefill.flashkdapro", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
     {"id": "indexer-int8-cache", "test": "tests/e2e/test_indexer_int8_cache.py", "boards": ["ppu10", "ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
     {"id": "kimi-mla", "test": "tests/e2e/tier_b/test_kimi_k3.py", "boards": ["ppu10", "ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
@@ -107,7 +150,50 @@
     {"id": "numeric-flash-attn", "test": "tests/e2e/kernels/test_flash_attn_numeric.py", "boards": ["ppu10", "ppu15"], "requires": ["flash_attn", "flash_attn_3", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {"test_fp8_operands_with_descales_match_dequantised_golden": ["ppu15"]}},
     {"id": "numeric-flash-mla", "test": "tests/e2e/kernels/test_flash_mla_numeric.py", "boards": ["ppu10", "ppu15"], "requires": ["flash_mla", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {"test_packed_mla_cache_gather_matches_golden": ["ppu10"], "test_packed_mla_cache_rope_half_round_trips_exactly": ["ppu10"], "test_packed_mla_cache_routes_to_the_ppu_op": ["ppu10"]}},
     {"id": "numeric-pla", "test": "tests/e2e/kernels/test_pla_numeric.py", "boards": ["ppu10", "ppu15"], "requires": ["pla", "pla.decode", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
-    {"id": "norm-quant", "test": "tests/e2e/tier_b/test_norm_quant.py", "boards": ["ppu10", "ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}}
+    {"id": "norm-quant", "test": "tests/e2e/tier_b/test_norm_quant.py", "boards": ["ppu10", "ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
+    {"id": "step5-dsa-sm80", "test": "tests/e2e/kernels/test_step5_dsa_sm80.py", "boards": ["ppu10"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
+    {"id": "step5-dsa-optimizations", "test": "tests/e2e/kernels/test_step5_dsa_optimizations.py", "boards": ["ppu10", "ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {
+      "test_sm80_direct_v1_preserves_oracle_metadata_graph_and_tail": ["ppu10"],
+      "test_sm80_grouped_prefill_preserves_scores_selection_and_graph": ["ppu10"],
+      "test_sm80_grouped_prefill_real_outer_groups_chunks_and_budget": ["ppu10"],
+      "test_sm80_prefill_query_tiles_preserve_selection_order_causality_and_graph": ["ppu10"],
+      "test_sm80_selector_wrapper_matches_cpu_and_replays": ["ppu10"],
+      "test_sm80_selector_packed_keeps_page_mapping": ["ppu10"],
+      "test_direct_fp8_decode_schedule": ["ppu15"],
+      "test_native_paired_decode": ["ppu15"]
+    }},
+    {"id": "step5-decode-split-prep", "test": "tests/e2e/kernels/test_step5_decode_split_prep.py", "boards": ["ppu10", "ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {
+      "test_split_matches_joint": ["ppu15"],
+      "test_split_graph_replay_with_csa": ["ppu15"],
+      "test_large_shape_keeps_joint": ["ppu15"],
+      "test_sm80_split_exact_outputs_cache_and_graph": ["ppu10"]
+    }},
+    {"id": "step5-fp8-prefill", "test": "tests/e2e/kernels/test_step5_fp8_prefill.py", "boards": ["ppu10", "ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {
+      "test_fp8_prefill_paged_kv": ["ppu15"],
+      "test_fp8_prefill_schedule_shapes_and_replay": ["ppu15"]
+    }},
+    {"id": "step5-fused-router", "test": "tests/e2e/kernels/test_step5_fused_router.py", "boards": ["ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
+    {"id": "step5-indexer-norm-rope", "test": "tests/e2e/kernels/test_step5_indexer_norm_rope.py", "boards": ["ppu10", "ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {
+      "test_v023_per_token_indexer": ["ppu15"],
+      "test_sm80_per_token_preserves_bytes_through_public_entry": ["ppu10"]
+    }},
+    {"id": "step5-masked-mxfp4", "test": "tests/e2e/kernels/test_step5_masked_mxfp4.py", "boards": ["ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
+    {"id": "step5-qknorm-rope-cache", "test": "tests/e2e/kernels/test_step5_qknorm_rope_cache.py", "boards": ["ppu10", "ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
+    {"id": "step5-router-topk", "test": "tests/e2e/kernels/test_step5_router_topk.py", "boards": ["ppu10", "ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {
+      "test_independent_sigmoid_topk": ["ppu15"],
+      "test_sm80_independent_topk_contract": ["ppu10"],
+      "test_sm80_topk_degenerate_probabilities": ["ppu10"]
+    }},
+    {"id": "step5-pp-intermediates", "test": "tests/e2e/test_step5_pp_intermediates.py", "boards": ["ppu10", "ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
+    {"id": "step5-static-experts", "test": "tests/e2e/test_step5_static_experts.py", "boards": ["ppu10", "ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {
+      "test_ppu_remap_matches_torch_without_intermediate_aten_ops": ["ppu15"],
+      "test_ppu_remap_replay_reads_new_ids_and_masks_out_of_range": ["ppu15"]
+    }},
+    {"id": "step5-stable-topk", "test": "tests/e2e/kernels/test_step5_stable_topk.py", "boards": ["ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
+    {"id": "step5-prefill-score-v2", "test": "tests/e2e/kernels/test_step5_prefill_score_v2.py", "boards": ["ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
+    {"id": "step5-decode-score-v2", "test": "tests/e2e/kernels/test_step5_decode_score_v2.py", "boards": ["ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
+    {"id": "step5-swa-decode", "test": "tests/e2e/kernels/test_step5_swa_decode.py", "boards": ["ppu15"], "requires": ["flash_attn_3", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
+    {"id": "step5-uniform-router", "test": "tests/e2e/kernels/test_step5_uniform_native.py", "boards": ["ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}}
   ],
   "execution_profiles": {
     "ppu10": {"runner_group": "8-ppu-m890p", "node_selector": {"board-type": "OAM-810E"}, "nproc_per_node": 1, "group_count": 1},

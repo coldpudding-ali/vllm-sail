@@ -15,7 +15,7 @@ if str(ROOT) not in sys.path:
 
 from vllm_sail import envs  # noqa: E402
 
-DEFAULT_OUTPUT = ROOT / "docs" / "user_guide" / "environment_variables.md"
+DEFAULT_OUTPUT = ROOT / "docs" / "user_guide" / "environment_variables.generated.md"
 REGENERATE_COMMAND = "python tools/render_env_docs.py"
 CHECK_COMMAND = "python tools/render_env_docs.py --check"
 
@@ -29,6 +29,8 @@ def _cell(value: str) -> str:
 def _format_default(spec: envs.EnvSpec) -> str:
     if spec.default_display is not None:
         return spec.default_display
+    if callable(spec.default):
+        raise ValueError(f"{spec.name} requires a static default_display")
     if spec.kind == "bool":
         return "`1`" if spec.default else "`0`"
     if spec.default is None:
@@ -120,7 +122,7 @@ def main(argv: list[str] | None = None) -> int:
         default=str(DEFAULT_OUTPUT),
         help=(
             "output markdown path, or '-' for stdout "
-            "(default: docs/user_guide/environment_variables.md)"
+            "(default: docs/user_guide/environment_variables.generated.md)"
         ),
     )
     parser.add_argument(

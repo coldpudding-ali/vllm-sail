@@ -1,0 +1,85 @@
+schema_version: ppu-serving/v1
+ppu:
+  framework: vllm
+  visibility: public
+  upstream_schema: vllm-project/recipes@b08ad738
+  assets:
+    model: hy4-flash-fp8
+    tokenizer: hy4-flash-fp8
+  hf_model_id: Tencent-Hunyuan/Hy4-flash-FP8
+  golden_model_key: hy4_flash_fp8
+  served_name: hy4-flash
+  topology:
+    kind: single_node
+    nodes: 1
+    devices_per_node: 8
+  default_features:
+    - tool_calling
+    - reasoning
+    - spec_decoding
+  external_env: []
+model:
+  model_id: Tencent-Hunyuan/Hy4-flash-FP8
+  base_args:
+    - --trust-remote-code
+    - --tensor-parallel-size
+    - "8"
+    - --gpu-memory-utilization
+    - "0.9"
+    - --moe-backend
+    - ppu_deep_gemm
+    - --limit-mm-per-prompt
+    - '{"image":2,"video":0}'
+    - --engram-config
+    - '{"cpu_offload":true}'
+  base_env:
+    VLLM_ENGINE_READY_TIMEOUT_S: "1800"
+features:
+  tool_calling:
+    args:
+      - --enable-auto-tool-choice
+      - --tool-call-parser
+      - hy_v4
+  reasoning:
+    args:
+      - --reasoning-parser
+      - hy_v4
+  spec_decoding:
+    default_mode: dfly
+    modes:
+      dfly:
+        args:
+          - --speculative-config
+          - '{"method":"dfly","num_speculative_tokens":5}'
+variants:
+  default:
+    sources:
+      huggingface: Tencent-Hunyuan/Hy4-flash-FP8
+      modelscope: Tencent-Hunyuan/Hy4-flash-FP8
+    precision: fp8
+    hardware: zhenwu_m890
+    extra_args: []
+    extra_env: {}
+presets:
+  prefill:
+    select:
+      features:
+        spec_decoding: false
+    args: []
+  decode:
+    select:
+      features:
+        spec_decoding: true
+    args: []
+notes: >-
+  Single-node Zhenwu M890 TP8 with native mixed FP8/BF16 weights and CPU-offloaded
+  Engram. The default Python frontend enables automatic tool choice;
+  VLLM_USE_RUST_FRONTEND=1 is optional in the execution environment.
+  Rust unified parsing requires matching hy_v4 tool and reasoning parsers.
+  The baseline and decode preset enable checkpoint-native DFly with five draft
+  tokens; prefill disables speculation. Serving dtype, context length, KV dtype,
+  batch limits, prefix caching and graph execution retain framework defaults.
+  Text benchmarks were verified with Rust before automatic tool choice was enabled;
+  Python frontend tool requests, image accuracy, full-context requests, other
+  topologies and performance speedup are unverified.
+  CI promotion requires runner checkpoint availability and a reviewed accuracy golden.

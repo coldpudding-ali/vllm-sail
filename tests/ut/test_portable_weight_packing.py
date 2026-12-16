@@ -343,7 +343,12 @@ def test_real_wna16_ppu_conversion_preserves_expert_weights_scales_and_padding(
     cls = function(
         "vllm_sail/model_executor/layers/fused_moe/experts/" + filename,
         class_name,
-        {"mk": NS(FusedMoEExpertsModular=base)},
+        {
+            "mk": NS(FusedMoEExpertsModular=base),
+            "prepare_ppu_fp8_weights": lambda *args: pytest.fail(
+                "WNA16 must not prepare FP8 weights"
+            ),
+        },
     )
     owner = object.__new__(cls)
     owner.quant_config = NS(use_mxfp4_w4a16=False, use_int4_w4a16=True)

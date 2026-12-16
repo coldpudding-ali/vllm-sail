@@ -240,9 +240,13 @@ def _should_use_fp8_linear(weight_shape=(128, 256)) -> bool:
 
 def _should_use_bf16_linear(chip: str, *, bias: bool, n: int = 64) -> bool:
     platform = platform_double(chip)
-    x = types.SimpleNamespace(dtype="bf16", is_contiguous=lambda: True)
+    x = types.SimpleNamespace(dtype="bf16", is_cuda=True, is_contiguous=lambda: True)
     weight = types.SimpleNamespace(
-        dtype="bf16", dim=lambda: 2, shape=(n, 16), is_contiguous=lambda: True
+        dtype="bf16",
+        is_cuda=True,
+        dim=lambda: 2,
+        shape=(n, 16),
+        is_contiguous=lambda: True,
     )
     fn = extract(
         "vllm_sail/utils/deep_gemm.py",
@@ -250,6 +254,9 @@ def _should_use_bf16_linear(chip: str, *, bias: bool, n: int = 64) -> bool:
         {
             "ppu_envs": ppu_envs,
             "torch": _TORCH,
+            # The extracted gate reads the module-level V900 probe bool;
+            # both test chips are pre-1.7, so the double is False.
+            "_IS_PPU_17": False,
             "_BF16_DENSE_DEEPGEMM_AVAILABLE": True,
             "_BF16_DENSE_ANY_N": platform.has_device_capability((8, 9)),
         },

@@ -9,6 +9,13 @@ on:
         required: false
         default: glm-5.3,deepseek-v4-flash
         type: string
+      hardware:
+        description: Hardware target
+        type: choice
+        options:
+          - zhenwu_m890
+          - zhenwu_810e
+        default: zhenwu_m890
 
 permissions:
   contents: read
@@ -39,3 +46,4 @@ jobs:
       wheel_source_sha: ${{ github.sha }}
       build_run_id: ${{ github.run_id }}
       models: ${{ inputs.models }}
+      hardware: ${{ inputs.hardware }}

@@ -9,18 +9,19 @@
 /tests/ppu/AUTHORING.md                                  @Yunzshi310 @zhuyonghong5117
 
 # Model recipes (model owners + framework lead backup; >=2 write+ maintainers per rule).
-/tests/ppu/recipes/deepseek-ai/DeepSeek-V4.1-Flash.yaml  @HAORANLiang @molu-ws @Yhorm233
-/tests/ppu/recipes/deepseek-ai/DeepSeek-V4-Pro.yaml      @alicesuki @molu-ws
-/tests/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml    @alicesuki @molu-ws
-/tests/ppu/recipes/Qwen/Qwen3.8-Flash-Next.yaml          @molu-ws @kaiw-95
-/tests/ppu/recipes/Qwen/Qwen3.8-2.4T-A95B.yaml           @molu-ws @kaiw-95
-/tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml                 @molu-ws @kaiw-95
-/tests/ppu/recipes/Qwen/Qwen3.5-397B-A17B.yaml           @molu-ws @kaiw-95 @panxua-ali
-/tests/ppu/recipes/zai-org/GLM-5.3-Flash.yaml            @linkewy @molu-ws
-/tests/ppu/recipes/zai-org/GLM-5.3.yaml                  @linkewy @xujiantaoxjt-cyber
-/tests/ppu/recipes/MiniMaxAI/MiniMax-M3.1-Flash.yaml     @coldpudding-ali @molu-ws
-/tests/ppu/recipes/MiniMaxAI/MiniMax-M3.yaml             @coldpudding-ali @molu-ws
-/tests/ppu/recipes/moonshotai/Kimi-K3.1.yaml             @xuehengz @molu-ws
-/tests/ppu/recipes/moonshotai/Kimi-K3.yaml               @xuehengz @molu-ws
-/tests/ppu/recipes/moonshotai/Kimi-K2.6.yaml             @xuehengz @molu-ws
-/tests/ppu/recipes/stepfun-ai/Step-5-Preview.yaml        @JoeQiyb @molu-ws
+/recipes/models/deepseek-ai/DeepSeek-V4.1-Flash.yaml  @HAORANLiang @molu-ws @Yhorm233
+/recipes/models/deepseek-ai/DeepSeek-V4-Pro.yaml      @alicesuki @molu-ws
+/recipes/models/deepseek-ai/DeepSeek-V4-Flash.yaml    @alicesuki @molu-ws
+/recipes/models/Qwen/Qwen3.8-Flash-Next.yaml          @molu-ws @kaiw-95
+/recipes/models/Qwen/Qwen3.8-2.4T-A95B.yaml           @molu-ws @kaiw-95
+/recipes/models/Qwen/Qwen3.8-27B.yaml                 @molu-ws @kaiw-95
+/recipes/models/Qwen/Qwen3.5-397B-A17B.yaml           @molu-ws @kaiw-95 @panxua-ali
+/recipes/models/Qwen/Qwen4-35B-A3B.yaml               @molu-ws @kaiw-95 @panxua-ali
+/recipes/models/zai-org/GLM-5.3-Flash.yaml            @linkewy @molu-ws
+/recipes/models/zai-org/GLM-5.3.yaml                  @linkewy @xujiantaoxjt-cyber
+/recipes/models/MiniMaxAI/MiniMax-M3.1-Flash.yaml     @coldpudding-ali @molu-ws
+/recipes/models/MiniMaxAI/MiniMax-M3.yaml             @coldpudding-ali @molu-ws
+/recipes/models/moonshotai/Kimi-K3.1-Pro.yaml         @xuehengz @molu-ws
+/recipes/models/moonshotai/Kimi-K3.yaml               @xuehengz @molu-ws
+/recipes/models/moonshotai/Kimi-K2.6.yaml             @xuehengz @molu-ws
+/recipes/models/stepfun-ai/Step-5-Preview.yaml        @JoeQiyb @molu-ws

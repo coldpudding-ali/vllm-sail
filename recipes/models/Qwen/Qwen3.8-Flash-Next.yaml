@@ -1,0 +1,210 @@
+schema_version: ppu-serving/v1
+meta:
+  title: Qwen3.8-Flash-Next
+  provider: Qwen
+  architecture: moe
+  tasks:
+    - text
+ppu:
+  framework: vllm
+  visibility: public
+  upstream_schema: vllm-project/recipes@b08ad738
+  assets:
+    model: qwen3.8-flash-next-mxfp4
+    tokenizer: qwen3.8-flash-next-mxfp4
+  hf_model_id: T-HEAD/Qwen3.8-Flash-Next-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
+  golden_model_key: qwen3.8-flash-next
+  served_name: Qwen3.8-Flash-Next
+  topology:
+    kind: single_node
+    nodes: 1
+    devices_per_node: 4
+  default_features:
+    - tool_calling
+    - reasoning
+    - spec_decoding
+  external_env:
+    - HGGC_EMBEDDED_COPY_THRESHOLD
+model:
+  model_id: Qwen/Qwen3.8-Flash-Next
+  base_args:
+    - --tensor-parallel-size
+    - "4"
+    - --gpu-memory-utilization
+    - "0.95"
+    - --max-num-seqs
+    - "256"
+    - --max-model-len
+    - "16384"
+    - --trust-remote-code
+    - --moe-backend
+    - ppu-deep-gemm
+    - --distributed-timeout-seconds
+    - "3600"
+    - --cpu-distributed-timeout-seconds
+    - "3600"
+  base_env:
+    VLLM_ENGINE_READY_TIMEOUT_S: "6000"
+features:
+  tool_calling:
+    args:
+      - --enable-auto-tool-choice
+      - --tool-call-parser
+      - qwen3_xml
+  reasoning:
+    args:
+      - --reasoning-parser
+      - qwen3
+  spec_decoding:
+    default_mode: mtp
+    modes:
+      mtp:
+        args:
+          - --speculative-config
+          - '{"method": "mtp", "num_speculative_tokens": 3}'
+variants:
+  default:
+    label: MXFP4-FP8
+    sources:
+      modelscope: T-HEAD/Qwen3.8-Flash-Next-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
+    precision: mxfp4
+    hardware: zhenwu_m890
+    assets:
+      model: qwen3.8-flash-next-mxfp4
+      tokenizer: qwen3.8-flash-next-mxfp4
+    hf_model_id: T-HEAD/Qwen3.8-Flash-Next-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
+    golden_model_key: qwen3.8-flash-next
+    served_name: Qwen3.8-Flash-Next
+    extra_args: []
+    extra_env: {}
+  bf16:
+    label: BF16
+    sources:
+      huggingface: Qwen/Qwen3.8-Flash-Next
+      modelscope: Qwen/Qwen3.8-Flash-Next
+    precision: bf16
+    hardware: zhenwu_m890
+    topology:
+      kind: single_node
+      nodes: 1
+      devices_per_node: 4
+    assets:
+      model: qwen3.8-flash-next-bf16
+      tokenizer: qwen3.8-flash-next-bf16
+    hf_model_id: Qwen/Qwen3.8-Flash-Next
+    allow_shared_fields:
+      - hf_model_id
+    golden_model_key: qwen3.8-flash-next-bf16
+    served_name: qwen3.8-flash-next-bf16
+    extra_args: []
+    extra_env: {}
+  fp8:
+    label: FP8-Channelwise
+    sources:
+      modelscope: T-HEAD/Qwen3.8-Flash-Next-Quant-W-FP8-PerChannel-A-FP8-PerToken
+    precision: fp8
+    hardware: zhenwu_m890
+    topology:
+      kind: single_node
+      nodes: 1
+      devices_per_node: 4
+    assets:
+      model: qwen3.8-flash-next-fp8
+      tokenizer: qwen3.8-flash-next-fp8
+    hf_model_id: T-HEAD/Qwen3.8-Flash-Next-Quant-W-FP8-PerChannel-A-FP8-PerToken
+    golden_model_key: qwen3.8-flash-next-fp8
+    served_name: qwen3.8-flash-next-fp8
+    extra_args: []
+    extra_env: {}
+  w8a8_int8:
+    label: W8A8-INT8
+    sources:
+      modelscope: T-HEAD/Qwen3.8-Flash-Next-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken
+    precision: w8a8_int8
+    hardware: zhenwu_810e
+    topology:
+      kind: single_node
+      nodes: 1
+      devices_per_node: 8
+    assets:
+      model: qwen3.8-flash-next-w8a8-int8
+      tokenizer: qwen3.8-flash-next-w8a8-int8
+    hf_model_id: T-HEAD/Qwen3.8-Flash-Next-W8A8-INT8
+    golden_model_key: qwen3.8-flash-next-w8a8-int8
+    served_name: qwen3.8-flash-next-w8a8-int8
+    extra_args:
+      - --tensor-parallel-size
+      - "8"
+    extra_env: {}
+  bf16_810e:
+    label: BF16
+    sources:
+      huggingface: Qwen/Qwen3.8-Flash-Next
+      modelscope: Qwen/Qwen3.8-Flash-Next
+    precision: bf16
+    hardware: zhenwu_810e
+    topology:
+      kind: single_node
+      nodes: 1
+      devices_per_node: 8
+    assets:
+      model: qwen3.8-flash-next-bf16-810e
+      tokenizer: qwen3.8-flash-next-bf16-810e
+    hf_model_id: Qwen/Qwen3.8-Flash-Next
+    allow_shared_fields:
+      - hf_model_id
+    golden_model_key: qwen3.8-flash-next-bf16-810e
+    served_name: qwen3.8-flash-next-bf16-810e
+    extra_args:
+      - --tensor-parallel-size
+      - "8"
+      - --moe-backend
+      - auto
+    extra_env: {}
+hardware_overrides:
+  zhenwu_m890:
+    extra_args: []
+    extra_env: {}
+presets:
+  prefill:
+    select:
+      features:
+        spec_decoding: false
+    args: []
+  decode:
+    select:
+      features:
+        spec_decoding: true
+    args: []
+  dp_ep_low_latency:
+    hardware: zhenwu_m890
+    topology:
+      kind: single_node
+      nodes: 1
+      devices_per_node: 8
+    remove_args:
+      - --tensor-parallel-size
+      - --max-num-seqs
+    args:
+      - --data-parallel-size
+      - "8"
+      - --enable-expert-parallel
+      - --all2all-backend
+      - deepep_low_latency
+      - --engram-config
+      - '{"cpu_offload": true, "embedding_across_dp": true}'
+      - --gpu-memory-utilization
+      - "0.9"
+    env:
+      VLLM_PLE_CPU_OFFLOAD: "1"
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+      VLLM_ENGINE_READY_TIMEOUT_S: "6000"
+notes: >-
+  Default baseline matches the qwen3.8-flash-next-tp4 catalog entry (TP4 on 4
+  Zhenwu M890 cards with qwen3_xml tool-call and qwen3 reasoning parsers, MTP
+  speculative decoding with 3 draft tokens, and the ppu-deep-gemm MoE
+  backend). Static catalog entries add M890 BF16/FP8, Zhenwu 810E W8A8
+  INT8/BF16 (TP8), and prefill/decode slots. Prefix caching is injected by the
+  executor from the test policy. Preset dp_ep_low_latency matches
+  qwen3.8-flash-next-dp-ep on 8 Zhenwu M890 cards with DP8 and expert
+  parallelism.

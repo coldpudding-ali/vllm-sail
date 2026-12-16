@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Real ShardQ producer preserves cache geometry and renumbers compact queries and positions."""
 
-import ast
 from types import SimpleNamespace as NS
 
 import pytest
@@ -52,49 +51,41 @@ class Values:
 @pytest.fixture
 def row_shard_case():
     def make(compress_ratio, shard, upstream_source_root):
+        from typing import NamedTuple
+
         import numpy as np
 
-        from tests.support.source import definition, function
+        from tests.support.source import function
 
         compressed_calls, shard_calls = [], []
         table, slot_mapping, compressed_slots = object(), object(), object()
         config = NS(
-            attention_config=NS(sparse_mla_shard_q_min_tokens=4),
+            attention_config=NS(sparse_mla_shard_q_min_tokens=4, hisparse_config=None),
+            compilation_config=NS(),
             speculative_config=None,
             model_config=NS(hf_text_config=NS(index_topk=8)),
         )
         shard_path = upstream_source_root / "vllm/v1/attention/ops/shardq.py"
         shard_namespace = {
+            "__name__": __name__,
+            "NamedTuple": NamedTuple,
             "np": np,
             "get_tp_group": lambda: NS(world_size=2, rank_in_group=0),
             "split_decodes_and_prefills": lambda *args, **kwargs: (0, 1, 0, 8),
         }
-        shard_namespace["zigzag_split"] = function(
-            shard_path, "zigzag_split", shard_namespace
+        function(
+            upstream_source_root / "vllm/v1/attention/backend.py",
+            "max_decode_query_len",
+            shard_namespace,
         )
-        local_ids = function(shard_path, "ShardQSplit.local_token_ids", shard_namespace)
-        split_node = definition(shard_path, "ShardQSplit")
-        assert [
-            field.target.id
-            for field in split_node.body
-            if isinstance(field, ast.AnnAssign)
-        ] == [
+        for name in ("zigzag_split", "can_use_sequence_parallel_shardq", "ShardQSplit"):
+            function(shard_path, name, shard_namespace)
+        assert shard_namespace["ShardQSplit"]._fields == (
             "num_decode_tokens",
             "token_ids",
             "num_tokens_per_rank",
-        ]
-
-        class Split:
-            def __init__(self, num_decode_tokens, token_ids, num_tokens_per_rank):
-                self.num_decode_tokens = num_decode_tokens
-                self.token_ids, self.num_tokens_per_rank = (
-                    token_ids,
-                    num_tokens_per_rank,
-                )
-
-            local_token_ids = property(local_ids)
-
-        shard_namespace["ShardQSplit"] = Split
+            "sequence_parallel",
+        )
         build_split = function(shard_path, "build_shardq_split", shard_namespace)
         common = NS(
             num_reqs=1,
@@ -126,6 +117,7 @@ def row_shard_case():
             vllm_config=config,
             tp_size=2,
             use_shardq=shard,
+            use_sp_shardq=False,
             fused_mqa_topk_eligible=False,
             device="cpu",
             _prefill_split_seq_lens=lambda value: value,
@@ -145,7 +137,7 @@ def row_shard_case():
 
         def split(*args):
             shard_calls.append(args)
-            assert args == (common, config)
+            assert args == (common, config, False)
             return build_split(*args)
 
         def searchsorted(sorted_values, values, right=False, out_int32=False, out=None):

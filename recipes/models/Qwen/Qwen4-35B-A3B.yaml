@@ -1,0 +1,93 @@
+schema_version: ppu-serving/v1
+ppu:
+  framework: vllm
+  visibility: public
+  upstream_schema: vllm-project/recipes@b08ad738
+  assets:
+    model: qwen4-35b-a3b-fp8
+    tokenizer: qwen4-35b-a3b-fp8
+  hf_model_id: Qwen/Qwen4-35B-A3B-FP8
+  golden_model_key: qwen4_35b_a3b_fp8
+  served_name: qwen4-35b-a3b-fp8
+  topology:
+    kind: single_node
+    nodes: 1
+    devices_per_node: 1
+  default_features:
+    - tool_calling
+    - reasoning
+model:
+  model_id: Qwen/Qwen4-35B-A3B
+  base_args:
+    - --trust-remote-code
+    - --tensor-parallel-size
+    - "1"
+    - --pipeline-parallel-size
+    - "1"
+    - --max-model-len
+    - "32768"
+    - --max-num-seqs
+    - "256"
+  base_env:
+    VLLM_ENGINE_READY_TIMEOUT_S: "3600"
+features:
+  tool_calling:
+    args:
+      - --enable-auto-tool-choice
+      - --tool-call-parser
+      - qwen3_coder
+  reasoning:
+    args:
+      - --reasoning-parser
+      - qwen3
+  spec_decoding:
+    default_mode: mtp
+    modes:
+      mtp:
+        args:
+          - --speculative-config
+          - '{"method": "mtp", "num_speculative_tokens": 3}'
+variants:
+  default:
+    sources:
+      huggingface: Qwen/Qwen4-35B-A3B-FP8
+    precision: fp8
+    hardware: zhenwu_m890
+    assets:
+      model: qwen4-35b-a3b-fp8
+      tokenizer: qwen4-35b-a3b-fp8
+    hf_model_id: Qwen/Qwen4-35B-A3B-FP8
+    golden_model_key: qwen4_35b_a3b_fp8
+    served_name: qwen4-35b-a3b-fp8
+    extra_args: []
+    extra_env: {}
+  bf16_810e:
+    sources:
+      huggingface: Qwen/Qwen4-35B-A3B
+    precision: bf16
+    hardware: zhenwu_810e
+    topology:
+      kind: single_node
+      nodes: 1
+      devices_per_node: 2
+    assets:
+      model: qwen4-35b-a3b-810e-bf16
+      tokenizer: qwen4-35b-a3b-810e-bf16
+    hf_model_id: Qwen/Qwen4-35B-A3B
+    golden_model_key: qwen4_35b_a3b_bf16_tp2
+    served_name: qwen4-35b-a3b-810e-bf16
+    extra_args:
+      - --tensor-parallel-size
+      - "2"
+    extra_env: {}
+presets:
+  prefill:
+    select:
+      features:
+        spec_decoding: false
+    args: []
+  decode:
+    select:
+      features:
+        spec_decoding: true
+    args: []

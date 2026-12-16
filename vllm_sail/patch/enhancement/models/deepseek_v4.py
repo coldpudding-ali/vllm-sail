@@ -3,8 +3,8 @@
 
 from __future__ import annotations
 
+import contextlib
 import sys
-from copy import copy
 
 import torch
 from vllm.models.deepseek_v4.nvidia.flashmla import (
@@ -18,31 +18,6 @@ from vllm_sail.models.deepseek_v4.flashmla import (
 from vllm_sail.patch.utils import PATCH_MARKER, patch
 
 _SELECTOR_TARGET = "vllm.models.deepseek_v4.nvidia.model._select_dsv4_attn_cls"
-_MOE_INIT_TARGET = "vllm.models.deepseek_v4.nvidia.model.DeepseekV4MoE.__init__"
-
-
-@patch(
-    "vllm.models.deepseek_v4.nvidia.model",
-    "DeepseekV4MoE.__init__",
-    reason="Admit Zhenwu 810E W8A8 experts to the PPU INT8 MegaMoE backend.",
-    remove_when="vLLM delegates the routed weight-format admission to MegaMoE backends.",
-)
-def _deepseek_v4_moe_init(self, vllm_config, *args, **kwargs):
-    from vllm_sail.models.deepseek_v41.config import uses_int8_w8a8
-
-    original = getattr(_deepseek_v4_moe_init, PATCH_MARKER)[_MOE_INIT_TARGET]
-    if (
-        current_platform.is_ppu()
-        and vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
-        and uses_int8_w8a8(vllm_config)
-    ):
-        # Keep the real checkpoint metadata for weight loading. Upstream's
-        # inline constructor gate uses only this temporary config copy.
-        vllm_config = copy(vllm_config)
-        vllm_config.model_config = copy(vllm_config.model_config)
-        vllm_config.model_config.hf_config = copy(vllm_config.model_config.hf_config)
-        vllm_config.model_config.hf_config.expert_dtype = "fp4"
-    return original(self, vllm_config, *args, **kwargs)
 
 
 @patch(
@@ -253,7 +228,9 @@ def compress_norm_rope_store_triton(
         from vllm_sail.models.deepseek_v4.ops.cache import compress_mla_rope_store_fp8
 
         if fp8_scale is not None:
-            raise NotImplementedError("810E packed MLA does not support a plain FP8 KV scale")
+            raise NotImplementedError(
+                "810E packed MLA does not support a plain FP8 KV scale"
+            )
         implementation = compress_mla_rope_store_fp8
     return implementation(
         state_cache,
@@ -278,7 +255,11 @@ def compress_norm_rope_store_triton(
         quant_block,
         token_stride,
         scale_dim,
-        **({"fp8_scale": fp8_scale} if fp8_scale is not None and head_dim != 128 else {}),
+        **(
+            {"fp8_scale": fp8_scale}
+            if fp8_scale is not None and head_dim != 128
+            else {}
+        ),
     )
 
 
@@ -310,3 +291,79 @@ def _rebind_indexer_aliases():
 
 
 _rebind_indexer_aliases()
+
+
+# ---------------------------------------------------------------------------
+# INT8 MegaMoE admission: the upstream MoE constructor only accepts fp4 experts
+# ---------------------------------------------------------------------------
+
+_MOE_INIT_TARGET = "vllm.models.deepseek_v4.nvidia.model.DeepseekV4MoE.__init__"
+_MISSING = object()
+
+
+@contextlib.contextmanager
+def _expert_dtype_override(vllm_config, expert_dtype: str):
+    """Temporarily spell ``expert_dtype`` the way the upstream gate reads it.
+
+    The constructor reads ``expert_dtype`` inline, so it has to see ``fp4``
+    to proceed. Every config is restored afterwards: weight loading and the
+    quantization config still resolve the real precision from it.
+    ``hf_text_config`` and ``hf_config`` are usually the same object, so
+    dedupe by identity -- vLLM configs define ``__eq__`` without ``__hash__``
+    and cannot go into a set.
+    """
+    model_config = getattr(vllm_config, "model_config", None)
+    unique: dict[int, object] = {}
+    for candidate in (
+        getattr(model_config, "hf_text_config", None),
+        getattr(model_config, "hf_config", None),
+    ):
+        if candidate is not None:
+            unique.setdefault(id(candidate), candidate)
+    saved = [
+        (config, getattr(config, "expert_dtype", _MISSING))
+        for config in unique.values()
+    ]
+    for config, _ in saved:
+        config.expert_dtype = expert_dtype
+    try:
+        yield
+    finally:
+        for config, previous in saved:
+            if previous is _MISSING:
+                delattr(config, "expert_dtype")
+            else:
+                config.expert_dtype = previous
+
+
+@patch(
+    "vllm.models.deepseek_v4.nvidia.model",
+    "DeepseekV4MoE.__init__",
+    reason=(
+        "The upstream constructor rejects MegaMoE unless ``expert_dtype`` is "
+        "'fp4'. The Zhenwu-810E INT8 kernel runs the same dispatch, GEMM and "
+        "combine on INT8 experts, so the gate must accept them; the check is "
+        "inline and has no hook to override."
+    ),
+    remove_when=(
+        "vLLM accepts INT8 routed experts for MegaMoE, or lets the selected "
+        "expert backend validate ``expert_dtype`` itself."
+    ),
+)
+def _deepseek_v4_moe_init(self, vllm_config, *args, **kwargs):
+    original = getattr(_deepseek_v4_moe_init, PATCH_MARKER)[_MOE_INIT_TARGET]
+    if (
+        not current_platform.is_ppu()
+        or vllm_config.kernel_config.moe_backend != "deep_gemm_mega_moe"
+    ):
+        return original(self, vllm_config, *args, **kwargs)
+
+    from vllm_sail.utils.deep_gemm_mega import (
+        mma_type_for_expert_dtype,
+        resolve_expert_dtype,
+    )
+
+    if mma_type_for_expert_dtype(resolve_expert_dtype(vllm_config)) != "int8xint8":
+        return original(self, vllm_config, *args, **kwargs)
+    with _expert_dtype_override(vllm_config, "fp4"):
+        return original(self, vllm_config, *args, **kwargs)

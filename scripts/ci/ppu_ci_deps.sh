@@ -1,10 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # Use the image's dependency set when pip can satisfy the request offline.
+ppu_ci_pip_install_online() {
+    if python -m pip install "$@"; then
+        return
+    fi
+    if [[ -n "${http_proxy:-}${https_proxy:-}${HTTP_PROXY:-}${HTTPS_PROXY:-}" ]]; then
+        env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
+            python -m pip install "$@"
+        return
+    fi
+    return 1
+}
+
 ppu_ci_install_if_missing() {
     if python -m pip install --dry-run --no-index "$@" >/dev/null 2>&1; then
         return
     fi
-    python -m pip install "$@"
+    ppu_ci_pip_install_online "$@"
 }
 
 ppu_ci_install_wheel_dependency() {

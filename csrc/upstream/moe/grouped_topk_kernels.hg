@@ -522,7 +522,7 @@ __global__ void grouped_topk_fused_kernel(
   ptr_u = (ptr_u + 15) & ~static_cast<uintptr_t>(15);  // align to 16B
   T* s_group_scores = reinterpret_cast<T*>(ptr_u);
 
-#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900))
+#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)) && VLLM_SAIL_PDL_AVAILABLE
   hggcGridDependencySynchronize();  // I think all prolog can be put before
                                     // acqbulk because it's ptr arithmetic
 #endif
@@ -570,7 +570,7 @@ __global__ void grouped_topk_fused_kernel(
                            ? 0.0f
                            : 1.0f / static_cast<float>(topk_i32);
     }
-#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900))
+#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)) && VLLM_SAIL_PDL_AVAILABLE
     hggcTriggerProgrammaticLaunchCompletion();
 #endif
     return;
@@ -632,7 +632,7 @@ __global__ void grouped_topk_fused_kernel(
         is_padding && is_padding[token_id] ? 0.0f : lane_unbiased * scale;
   }
 
-#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900))
+#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)) && VLLM_SAIL_PDL_AVAILABLE
   hggcTriggerProgrammaticLaunchCompletion();
 #endif
 }
@@ -646,7 +646,7 @@ __global__ void grouped_topk_fused_small_expert_count_kernel(
     int64_t const topkGroup, int64_t const topk, int64_t const numExperts,
     int64_t const numExpertsPerGroup, bool const renormalize,
     double const routedScalingFactor) {
-#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900))
+#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)) && VLLM_SAIL_PDL_AVAILABLE
   hggcGridDependencySynchronize();
 #endif
   // declare shared memory structure
@@ -849,7 +849,7 @@ __global__ void grouped_topk_fused_small_expert_count_kernel(
     }
   }
 
-#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900))
+#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)) && VLLM_SAIL_PDL_AVAILABLE
   hggcTriggerProgrammaticLaunchCompletion();
 #endif
 }
@@ -953,7 +953,7 @@ __global__ void __launch_bounds__(BlockDim)
   static_assert(NumChunks <= 64);
   static_assert(MaxNumTopExperts <= WARP_SIZE);
 
-#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)
+#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE
   if (enable_pdl) {
     hggcGridDependencySynchronize();
   }
@@ -1070,7 +1070,7 @@ __global__ void __launch_bounds__(BlockDim)
                   routed_scaling_factor, is_padding);
   }
 
-#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)
+#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE
   if (enable_pdl) {
     hggcTriggerProgrammaticLaunchCompletion();
   }
@@ -1116,7 +1116,7 @@ __global__ void __launch_bounds__(WarpTopKLaunchConfig<MaxNumExperts>::BlockDim)
   static_assert(NumChunks <= 64);
   static_assert(MaxNumTopExperts <= WARP_SIZE);
 
-#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)
+#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE
   if (enable_pdl) {
     hggcGridDependencySynchronize();
   }
@@ -1176,7 +1176,7 @@ __global__ void __launch_bounds__(WarpTopKLaunchConfig<MaxNumExperts>::BlockDim)
                   routed_scaling_factor, is_padding);
   }
 
-#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)
+#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE
   if (enable_pdl) {
     hggcTriggerProgrammaticLaunchCompletion();
   }
@@ -1301,7 +1301,7 @@ void invokeNoAuxTc(T* scores, float* topk_values, IdxT* topk_indices,
   config.stream = stream;
   hggcLaunchAttribute attrs[1];
   attrs[0].id = hggcLaunchAttributeProgrammaticStreamSerialization;
-  attrs[0].val.programmaticStreamSerializationAllowed = enable_pdl;
+  attrs[0].val.programmaticStreamSerializationAllowed = enable_pdl ? VLLM_SAIL_PDL_HOST_ALLOWED : 0;
   config.numAttrs = 1;
   config.attrs = attrs;
   if (n_group == 1 && topk_group == 1 &&

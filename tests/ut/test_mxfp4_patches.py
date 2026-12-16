@@ -738,31 +738,59 @@ def test_oracle_round_up_sizes_32_on_ppu_backends(
 
 
 @pytest.mark.parametrize("separated", [False, True])
-def test_weight_conversion_preserves_upstream_layout_choice(separated):
-    """Non-PPU backends must receive the caller's AITER layout selection."""
+@pytest.mark.parametrize("legacy", [False, True])
+def test_weight_conversion_preserves_upstream_layout_choice(separated, legacy):
+    """Delegation preserves both the layout and the upstream activation inputs."""
     calls = []
     expected = object()
+    quant_key, requested_key = object(), object()
 
-    def upstream(*args, **kwargs):
-        calls.append((args, kwargs))
+    def current(*args, activation_quant_key, requested_activation_key, **kwargs):
+        calls.append((activation_quant_key, requested_activation_key, kwargs))
+        return expected
+
+    def previous(*args, activation_key, **kwargs):
+        calls.append((activation_key, None, kwargs))
         return expected
 
     convert = function(
         MODULE_PATH,
         "install._convert_weight",
-        dict(_ppu_backends=lambda _: (), _upstream_convert_weight=upstream),
+        dict(
+            _ppu_backends=lambda _: (),
+            _upstream_convert_weight=previous if legacy else current,
+        ),
     )
     tensors = tuple(object() for _ in range(5))
     activation = object()
+    activation_kwargs = (
+        {"activation_key": quant_key}
+        if legacy
+        else {
+            "activation_quant_key": quant_key,
+            "requested_activation_key": requested_key,
+        }
+    )
     assert (
-        convert("AITER", *tensors, activation=activation, use_separated_a4w4=separated)
+        convert(
+            "AITER",
+            *tensors,
+            activation=activation,
+            use_separated_a4w4=separated,
+            **activation_kwargs,
+        )
         is expected
     )
-    assert calls[0][1] == {
-        "activation": activation,
-        "use_separated_a4w4": separated,
-        "activation_key": None,
-    }
+    assert calls == [
+        (
+            quant_key,
+            None if legacy else requested_key,
+            {
+                "activation": activation,
+                "use_separated_a4w4": separated,
+            },
+        )
+    ]
 
 
 @pytest.mark.parametrize(
@@ -801,10 +829,7 @@ def test_deepseek_v4_mxfp4_selector_preserves_activation_mode(
 
 
 @pytest.mark.upstream_source
-@pytest.mark.parametrize("name", ["_use_k3_situ_aiter", "_use_k3_situ_int4_gfx942"])
-def test_rocm_requant_does_not_select_aiter_on_ppu(
-    upstream_source_root, monkeypatch, name
-):
+def test_rocm_requant_does_not_select_aiter_on_ppu(upstream_source_root, monkeypatch):
     """PPU's CUDA-compatible identity must not trigger ROCm-specific weight shuffling."""
     platforms = ModuleType("vllm.platforms")
     platforms.current_platform = SimpleNamespace(is_rocm=lambda: False)
@@ -812,7 +837,7 @@ def test_rocm_requant_does_not_select_aiter_on_ppu(
     monkeypatch.setitem(sys.modules, "vllm._aiter_ops", None)
     select = function(
         upstream_source_root / "vllm/model_executor/layers/quantization/mxfp4.py",
-        name,
+        "_use_k3_situ_aiter",
         {},
     )
     assert select(SimpleNamespace()) is False

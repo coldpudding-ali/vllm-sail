@@ -1,6 +1,6 @@
 schema_version: ppu-test-policy/v1
 model_id: stepfun-ai/Step-5-Preview
-recipe: tests/ppu/recipes/stepfun-ai/Step-5-Preview.yaml
+recipe: recipes/models/stepfun-ai/Step-5-Preview.yaml
 hardware: zhenwu_m890
 accuracy_gate:
   method: golden_band

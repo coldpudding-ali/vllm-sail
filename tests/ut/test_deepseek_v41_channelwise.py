@@ -156,7 +156,10 @@ def test_fp8_linear_preserves_native_route_without_software_gemm(ppu, cap, bias)
     apply = function(
         "vllm_sail/model_executor/kernels/linear/scaled_mm/ppu.py",
         "PPUCutlassFP8ScaledMMLinearKernel.apply_scaled_mm",
-        {"ops": SimpleNamespace(cutlass_scaled_mm=native)},
+        # The extracted method gained a V900-only branch keyed on
+        # current_platform; the same chip double used above keeps non-1.7
+        # chips on the unchanged cutlass path.
+        {"ops": SimpleNamespace(cutlass_scaled_mm=native), "current_platform": platform},
     )
     a, b, as_, bs = (object() for _ in range(4))
     bias_tensor = object() if bias else None

@@ -4,10 +4,13 @@
 from contextvars import ContextVar
 
 import torch
+
 from vllm.forward_context import get_forward_context
+
 from vllm.platforms import current_platform
 
 from vllm_sail.patch.utils import PATCH_MARKER, patch
+from vllm_sail.registry.simulated_router import uniform_simulation_enabled
 
 _GRAPH_WARMUP = ContextVar("ppu_dsv4_graph_warmup", default=False)
 _MANAGER = "vllm.v1.worker.gpu.cudagraph_utils"
@@ -25,8 +28,15 @@ _REMOVE_WHEN = (
 @patch(
     _MANAGER,
     "CudaGraphManager.capture",
-    reason="V2 runner graph warmup must initialize the omitted V4 query path too.",
-    remove_when=_REMOVE_WHEN,
+    reason=(
+        "V2 runner graph warmup must initialize the omitted V4 query path "
+        "and register the uniform simulation RNG on every captured graph."
+    ),
+    remove_when=(
+        "Upstream graph warmup exercises the V4 indexer query projection and "
+        "quantization even when all short-context candidates are selected. "
+        "Upstream also exposes a pre-capture RNG registration hook."
+    ),
 )
 def capture(self, *args, **kwargs):
     original = getattr(capture, PATCH_MARKER)[_MANAGER_TARGET]
@@ -36,9 +46,18 @@ def capture(self, *args, **kwargs):
 def _run_graph_warmup(original, self, args, kwargs):
     if not current_platform.is_ppu():
         return original(self, *args, **kwargs)
+    run_capture = original
+    if uniform_simulation_enabled():
+        from vllm.v1.worker.gpu import cudagraph_utils
+
+        from vllm_sail.patch._upstream import simulated_router_graphs
+        from vllm_sail.patch.bodies import bind_body
+
+        body = bind_body(simulated_router_graphs.capture.__wrapped__, cudagraph_utils)
+        run_capture = torch.inference_mode()(body)
     token = _GRAPH_WARMUP.set(True)
     try:
-        return original(self, *args, **kwargs)
+        return run_capture(self, *args, **kwargs)
     finally:
         _GRAPH_WARMUP.reset(token)
 

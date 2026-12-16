@@ -1,0 +1,641 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise the reuse gate without importing torch, vLLM, or a device plugin."""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from scripts.ci import ppu_upstream_reuse as reuse
+
+K = "tests/upstream_reuse/modules/kv_cache.json"
+P = "tests/upstream_reuse/modules/prefix_caching.json"
+S = "tests/upstream_reuse/modules/spec_decode.json"
+A = "tests/test_one.py"
+B = "tests/test_two.py"
+C = "tests/test_three.py"
+
+
+def generate(root, name, cpu, ppu=(), important=True, **extra):
+    path = root / reuse.MODULES / (name + ".json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(dict(cpu=cpu, ppu=ppu, important=important, **extra)))
+    return path
+
+
+def ppu(*files, nodes=1, cards=1):
+    return {"nodes": nodes, "cards_per_node": cards, "files": files}
+
+
+@pytest.mark.parametrize(
+    ("scope", "paths", "expected", "removed"),
+    [
+        ("pr", ["vllm_sail/platform.py"], ["spec_decode"], []),
+        ("pr", [K, "setup.py"], ["kv_cache", "spec_decode"], []),
+        ("pr", [K, "tests/upstream_reuse/README.md"], ["kv_cache", "spec_decode"], []),
+        (
+            "pr",
+            [K, P, "scripts/ci/ppu_reuse_runner.py"],
+            ["kv_cache", "prefix_caching", "spec_decode"],
+            [],
+        ),
+        (
+            "pr",
+            [".github/workflows/_ppu-upstream-reuse.yaml"],
+            ["kv_cache", "prefix_caching", "spec_decode"],
+            [],
+        ),
+        (
+            "pr",
+            ["scripts/ci/ppu_image_stack.py"],
+            ["kv_cache", "prefix_caching", "spec_decode"],
+            [],
+        ),
+        (
+            "pr",
+            [".github/vllm-main-verified.commit"],
+            ["kv_cache", "prefix_caching", "spec_decode"],
+            [],
+        ),
+        ("changed", [K], ["kv_cache"], []),
+        ("changed", [P], ["prefix_caching"], []),
+        ("changed", [S], ["spec_decode"], []),
+        ("changed", [K, P], ["kv_cache", "prefix_caching"], []),
+        ("changed", [K.replace("kv_cache", "old"), K], ["kv_cache"], ["old"]),
+        ("changed", [K.replace("kv_cache", "old")], [], ["old"]),
+        ("all", [], ["kv_cache", "prefix_caching", "spec_decode"], []),
+    ],
+)
+def test_selection(scope, paths, expected, removed):
+    modules = {
+        "spec_decode": (True, []),
+        "kv_cache": (False, []),
+        "prefix_caching": (False, []),
+    }
+    assert reuse.selection(modules, scope, paths) == (expected, removed)
+
+
+@pytest.mark.parametrize("changed", [[], [K, "setup.py"], ["non_module.json"]])
+def test_bad_shortcut(changed):
+    with pytest.raises(ValueError):
+        reuse.selection({}, "changed", changed)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "",
+        "/tests/test_no.py",
+        "tests/a/../test_no.py",
+        "tests/**/test_*.py",
+        "tests/test_a.py::test_case",
+        "tests/a.py",
+        "tests//test_a.py",
+        "tests/test_a.py -k ok",
+        2,
+    ],
+)
+def test_whole_file_only(tmp_path, path):
+    generate(tmp_path, "a", [path])
+    with pytest.raises(ValueError, match="whole pytest"):
+        reuse.load_modules(tmp_path, None)
+
+
+def test_files_must_exist_and_be_unique(tmp_path):
+    generate(tmp_path, "a", [A])
+    with pytest.raises(ValueError, match="Missing"):
+        reuse.load_modules(tmp_path, tmp_path)
+    (tmp_path / A).symlink_to(tmp_path / reuse.MODULES / "a.json")
+    with pytest.raises(ValueError, match="symlink"):
+        reuse.load_modules(tmp_path, tmp_path)
+    generate(tmp_path, "b", [], [ppu(A)])
+    with pytest.raises(ValueError, match="Duplicate"):
+        reuse.load_modules(tmp_path, None)
+
+
+@pytest.mark.parametrize(
+    "cpu,groups,extra",
+    [
+        ([], [], {}),
+        ([A], [ppu(A)], {}),
+        ([], [ppu(B, nodes=0)], {}),
+        ([], [ppu(B, cards=True)], {}),
+        ([], [ppu(B, cards=9)], {}),
+        ([], [ppu()], {}),
+        ([A], [], {"metadata": {B: {"seconds": 3}}}),
+        ([A], [], {"metadata": {A: {"keywords": "only_one"}}}),
+        ([A], [], {"metadata": {A: {"allowed_skips": {"": 1}}}}),
+        ([A], [], {"metadata": {A: {"allowed_skips": {"Skipped": 1}}}}),
+        ([A], [], {"metadata": {A: {"config_fixtures": ["../other"]}}}),
+        ([A], [], {"important": False}),
+    ],
+)
+def test_invalid_module(tmp_path, cpu, groups, extra):
+    generate(tmp_path, "a", cpu, groups, **extra)
+    with pytest.raises(ValueError):
+        reuse.load_modules(tmp_path, None)
+
+
+def test_lpt_and_resources(tmp_path):
+    generate(
+        tmp_path,
+        "a",
+        [A, B, C],
+        [
+            ppu("tests/test_gpu.py"),
+            ppu("tests/test_multi.py", cards=4),
+            ppu("tests/test_dist.py", nodes=2, cards=2),
+        ],
+        metadata={B: {"seconds": 5}, C: {"seconds": 3}},
+    )
+    modules = reuse.load_modules(tmp_path, None)
+    plan = reuse.make_plan(modules, ["a"])
+    assert plan == reuse.make_plan(modules, ["a"])
+    shards = plan["shards"]
+    assert [[f["path"] for f in s["files"]] for s in shards[:2]] == [[B], [C, A]]
+    assert [(s["nodes"], s["cards_per_node"]) for s in shards[2:]] == [
+        (1, 1),
+        (1, 4),
+        (2, 2),
+    ]
+    assert len({s["id"] for s in shards}) == 5
+
+
+@pytest.fixture
+def mini(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for key in (
+        "EXPECTED_VLLM_COMMIT",
+        "EXPECTED_SAIL_COMMIT",
+        "TESTED_SAIL_COMMIT",
+        "GITHUB_STEP_SUMMARY",
+        "REUSE_CARDS",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    return ["--source", str(tmp_path), "--upstream", str(tmp_path)]
+
+
+def test_real_pytest_workers_and_summary(mini):
+    generate(Path.cwd(), "a", [A, B, C], metadata={A: {"allowed_skips": {"known": 1}}})
+    Path(A).write_text(
+        "import pytest, sys\ndef test_a(): sys.x = 1\ndef test_s(): pytest.skip('known')\n"
+    )
+    Path(B).write_text("import sys\ndef test_b(): assert not hasattr(sys, 'x')\n")
+    Path(C).write_text("def test_c(): pass\n")
+    reuse.main(["plan", *mini, "--github-output", "outputs"])
+    assert "has_cpu=true" in Path("outputs").read_text()
+    assert "has_ppu=false" in Path("outputs").read_text()
+    reuse.main(["run", *mini, "--shard", "cpu", "--results", "data"])
+    reuse.main(["summarize", "--results", "data"])
+    module = reuse.read_json(Path("summary.json"))["modules"]["a"]
+    assert (module["files"], module["passed"], module["skipped"]) == (3, 3, 1)
+    assert len(list(Path("data").glob("*.xml"))) == 3
+    missing = Path("data/report-cpu-1.json")
+    missing.unlink()
+    with pytest.raises(SystemExit, match="1"):
+        reuse.main(["summarize", "--results", "data"])
+    assert "Missing shard" in Path("summary.json").read_text()
+
+
+@pytest.mark.parametrize(
+    "code,expected",
+    [
+        ("def test_fail(): assert False", "failed"),
+        ("def test_skip(): import pytest; pytest.skip('all')", "failed"),
+        (
+            "def test_fail(): import pytest; pytest.skip('unknown')\ndef test_ok(): pass",
+            "failed",
+        ),
+        ("def test_abort(): import os; os.kill(os.getpid(), 9)", "crash"),
+        ("def test_hang(): import time; time.sleep(30)", "timeout"),
+        ("def test_collection_error(:", "failed"),
+        ("# empty", "failed"),
+    ],
+)
+def test_real_failure_and_continuation(mini, code, expected):
+    generate(Path.cwd(), "a", [A, B])
+    Path(A).write_text(code + "\n")
+    Path(B).write_text("def test_ok(): pass\n")
+    reuse.main(["plan", *mini, "--cpu-shards", "1"])
+    deadline = "2" if expected == "timeout" else "30"
+    with pytest.raises(SystemExit, match="1"):
+        reuse.main(
+            ["run", *mini, "--timeout", deadline, "--shard", "cpu", "--results", "data"]
+        )
+    rows = reuse.read_json(Path("data/report-cpu-0.json"))["files"]
+    assert [r["status"] for r in rows] == [expected, "passed"]
+    for row in rows:
+        assert (Path("data") / row["log"]).is_file()
+        assert (Path("data") / row["junit"][0]).is_file()
+    with pytest.raises(SystemExit, match="1"):
+        reuse.main(["summarize", "--results", "data"])
+
+
+def test_distributed_receipts_match_plan(mini):
+    generate(Path.cwd(), "a", [], [ppu(A, nodes=2, cards=2)])
+    Path(A).write_text("def test_it(): pass\n")
+    reuse.main(["plan", *mini])
+    plan = reuse.read_json(Path("plan.json"))
+    rank = dict(passed=1, failed=0, skips={}, errors=0, collected=1, deselected=0)
+    row = dict(
+        path=A,
+        ranks=[dict(rank, rank=i) for i in range(4)],
+        status="passed",
+        exit_code=0,
+        seconds=5,
+    )
+    report = dict(
+        id="ppu-0",
+        plan_id=reuse.fingerprint(plan),
+        files=[row],
+        dispatched=10,
+        runtime_started=13,
+        started=15,
+        finished=20,
+        nodes=2,
+        cards_per_node=2,
+    )
+    path = Path("report-ppu-0.json")
+
+    def check():
+        path.write_text(json.dumps(report))
+        return reuse.summarize(plan, Path.cwd())
+
+    assert check()["modules"]["a"]["passed"] == 1
+    assert check()["resources"]["ppu-0"]["queue_s"] == 3
+    report.update(planned=2, runner_started=5)
+    Path("cluster-hours.txt").write_text("0.023")
+    usage = check()["resources"]["ppu-0"]
+    assert usage["queue_s"] == 6
+    assert usage["prepare_s"] == 7
+    assert usage["occupied_card_hours"] == 0.023
+    report["cards_per_node"] = 1
+    with pytest.raises(ValueError, match="Resource mismatch"):
+        check()
+    report["cards_per_node"] = 2
+    row["ranks"].pop()
+    assert "Missing rank" in check()["errors"][0]
+    row["ranks"].append(dict(rank, rank=2))
+    assert "duplicate" in check()["errors"][0]
+    row["ranks"][-1] = dict(rank, rank=3, passed=0, skipped=1)
+    assert check()["errors"]
+    report["files"].append(row)
+    with pytest.raises(ValueError, match="duplicate file"):
+        check()
+    report["plan_id"] = "outdated"
+    with pytest.raises(ValueError, match="stale shard"):
+        check()
+
+
+def test_only_deletions_are_allowed_to_have_no_jobs(tmp_path):
+    with pytest.raises(ValueError, match="No upstream"):
+        reuse.make_plan({}, [])
+    report = reuse.summarize(reuse.make_plan({}, [], ["retired"]), tmp_path)
+    assert report == {
+        "modules": {},
+        "removed": ["retired"],
+        "errors": [],
+        "resources": {},
+    }
+
+
+def test_local_module_matching_resource_shape_and_junit_evidence(mini, monkeypatch):
+    generate(Path.cwd(), "example", [A], [ppu(B, cards=2)])
+    Path(A).write_text("def test_works(): pass\n")
+    Path(B).write_text("def test_other_device(): assert False\n")
+    monkeypatch.setenv("TESTED_SAIL_COMMIT", "a" * 40)
+    cli = ["run", *mini, "--module", "example", "--results", "data"]
+    monkeypatch.setenv("REUSE_CARDS", "1")
+    with pytest.raises(SystemExit, match="2"):
+        reuse.main(cli)
+    monkeypatch.setenv("REUSE_CARDS", "0")
+    reuse.main(cli)
+    check = ["summarize", "--plan", "data/local-plan.json", "--results", "data"]
+    reuse.main(check)
+    assert reuse.read_json(Path("summary.json"))["modules"]["example"]["passed"] == 1
+    next(Path("data").glob("*.xml")).unlink()
+    with pytest.raises(SystemExit, match="1"):
+        reuse.main(check)
+
+
+def test_wrong_device_or_commit_stops_before_launch(mini, monkeypatch):
+    generate(Path.cwd(), "a", [], [ppu(A, cards=2)])
+    Path(A).write_text("def test_pass(): pass\n")
+    reuse.main(["plan", *mini])
+    run = ["run", *mini, "--shard", "ppu-0", "--results", "data"]
+    for key, value in [
+        ("REUSE_CARDS", "1"),
+        ("EXPECTED_VLLM_COMMIT", "1" * 40),
+        ("EXPECTED_SAIL_COMMIT", "2" * 40),
+        ("TESTED_SAIL_COMMIT", "3" * 40),
+    ]:
+        with monkeypatch.context() as ctx:
+            ctx.setenv(key, value)
+            with pytest.raises(SystemExit, match="2"):
+                reuse.main(run)
+    assert not Path("data").exists()
+
+
+def test_failed_peer_interrupts_a_blocked_launcher(tmp_path):
+    with pytest.raises(ChildProcessError, match="Another node failed"):
+        reuse.runner._launch(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            os.environ.copy(),
+            tmp_path,
+            tmp_path / "worker.log",
+            10,
+            lambda: True,
+        )
+
+
+@pytest.mark.parametrize("count,reason", [(2, "known"), (1, "not reviewed")])
+def test_allowed_skips_are_reason_and_count_limited(count, reason):
+    file = {"allowed_skips": {"known": 1}}
+    counters = dict(
+        collected=count + 1,
+        passed=1,
+        failed=0,
+        errors=0,
+        deselected=0,
+        skips={reason: count},
+    )
+    with pytest.raises(ValueError, match="Unexpected skip"):
+        reuse.runner.validate_counts(file, counters)
+
+
+def test_pr_budget_includes_wait_and_summary(mini, monkeypatch):
+    generate(Path.cwd(), "a", [A])
+    Path(A).write_text("def test_ok(): pass\n")
+    reuse.main(["plan", *mini])
+    reuse.main(["run", *mini, "--shard", "cpu", "--results", "data"])
+    args = ["summarize", "--results", "data", "--ready-epoch", "1", "--budget", "1800"]
+    monkeypatch.setattr(reuse.time, "time", lambda: 1801)
+    reuse.main(args)
+    monkeypatch.setattr(reuse.time, "time", lambda: 1802)
+    with pytest.raises(SystemExit, match="1"):
+        reuse.main(args)
+    assert "exceeded" in Path("summary.json").read_text()
+
+
+def test_retry_budget_tracks_executed_shards_not_summary(mini, monkeypatch):
+    generate(Path.cwd(), "a", [A], [ppu(B)])
+    for path in (A, B):
+        Path(path).write_text("def test_ok(): pass\n")
+    reuse.main(["plan", *mini])
+    args = [
+        "summarize",
+        "--results",
+        "data",
+        "--ready-epoch",
+        "100",
+        "--budget",
+        "1800",
+    ]
+
+    def shard(name, attempt, start, finished):
+        folder = Path("data", name)
+        if not folder.exists():
+            reuse.main(["run", *mini, "--shard", name, "--results", str(folder)])
+        report = folder / f"report-{name}.json"
+        info = reuse.read_json(report)
+        info.update(
+            planned=150,
+            dispatched=150,
+            runtime_started=start + 100,
+            started=start + 120,
+            finished=finished,
+        )
+        report.write_text(json.dumps(info))
+        (folder / "attempt.json").write_text(
+            json.dumps({"attempt": attempt, "budget_start": start})
+        )
+
+    def check(attempt, now, ok):
+        monkeypatch.setattr(reuse.time, "time", lambda: now)
+        cmd = [*args, "--run-attempt", str(attempt)]
+        if ok:
+            reuse.main(cmd)
+        else:
+            with pytest.raises(SystemExit, match="1"):
+                reuse.main(cmd)
+        return reuse.read_json(Path("summary.json"))
+
+    shard("cpu-0", 1, 100, 950)
+    shard("ppu-1", 1, 100, 1895)
+    assert check(1, 1900, True)["budget_elapsed_s"] == 1800
+    assert "exceeded" in check(1, 1905, False)["errors"][0]
+    # A retry of just the summary inherits the old deadline and both timings.
+    retry = check(2, 3730, False)
+    assert retry["wheel_to_tests_s"] == {"CPU": 850, "PPU": 1795}
+    assert retry["budget_elapsed_s"] == 3630
+
+    # Only a rerun of a shard starts a new execution window.
+    shard("ppu-1", 2, 3700, 4000)
+    retry = check(2, 4060, True)
+    assert retry["elapsed_s"] == 3960
+    assert retry["budget_elapsed_s"] == 360
+    assert retry["wheel_to_tests_s"] == {"CPU": 850, "PPU": 3900}
+    assert retry["resources"]["ppu-1"]["queue_s"] == 100
+    assert "exceeded" in check(3, 5501, False)["errors"][0]
+
+    # A newer execution cannot rescue a shard that exceeded its own budget.
+    shard("cpu-0", 1, 100, 1901)
+    assert "cpu-0" in check(2, 4060, False)["errors"][0]
+    shard("cpu-0", 1, 100, 950)
+    shard("ppu-1", 3, 3900, 4050)
+    assert "ppu-1" in check(2, 4060, False)["errors"][0]
+    Path("data/ppu-1/attempt.json").unlink()
+    assert "ppu-1" in check(2, 4060, False)["errors"][0]
+
+
+def test_checked_in_inventories_parse_on_bare_cpu():
+    modules = reuse.load_modules(reuse.ROOT, None)
+    selected, removed = reuse.selection(modules, "pr", ["vllm_sail/platform.py"])
+    assert selected and not removed
+    assert all(modules[name][0] for name in selected)
+
+
+def test_distributed_gather_includes_remote_xml_counts_and_logs(tmp_path):
+    class Store(dict):
+        set = dict.__setitem__
+        delete_key = dict.__delitem__
+
+    worker, primary = tmp_path / "worker", tmp_path / "primary"
+    worker.mkdir()
+    primary.mkdir()
+    store = Store()
+    (worker / "ppu-0-0.log").write_text("a" * 150000 + "failure")
+    for rank in [2, 3]:
+        for ext in ["json", "xml"]:
+            (worker / f"ppu-0-0-{rank}.{ext}").write_text(f"rank {rank}")
+    gather = reuse.runner._transfer_evidence
+    gather(store, worker / "ppu-0-0", 1, 2, send=True)
+    name = gather(store, primary / "ppu-0-0", 1, 2, send=False)
+    assert not store
+    assert (primary / name).read_text().endswith("failure")
+    assert (primary / name).stat().st_size == 128 * 1024
+    assert (primary / "ppu-0-0-2.json").read_text() == "rank 2"
+    assert (primary / "ppu-0-0-3.xml").read_text() == "rank 3"
+
+
+@pytest.mark.parametrize("cards", [0, 2])
+def test_gate_checks_device_and_wheel_identity(tmp_path, cards):
+    plan = dict(source_sha="a" * 40, wheel_source_sha="b" * 40, upstream_sha="c" * 40)
+    shard = dict(id="example", cards_per_node=cards)
+    identity = dict(
+        tested_sha=plan["source_sha"],
+        wheel_source_sha=plan["wheel_source_sha"],
+        upstream_sha=plan["upstream_sha"],
+        device_count=cards,
+        is_ppu=bool(cards),
+        cuda_available=bool(cards),
+        devices=[dict(name="ZW-M890P", capability=[8, 9])] * cards,
+    )
+    path = tmp_path / "runtime-identity.json"
+    with pytest.raises(ValueError, match="Missing"):
+        reuse.verify_identity(plan, shard, tmp_path)
+    path.write_text(json.dumps(identity))
+    reuse.verify_identity(plan, shard, tmp_path)
+    for changed in [
+        dict(tested_sha=plan["wheel_source_sha"]),
+        dict(wheel_source_sha=plan["source_sha"]),
+        dict(upstream_sha=plan["source_sha"]),
+        dict(device_count=1),
+        dict(is_ppu=not bool(cards)),
+        dict(cuda_available=not bool(cards)),
+        dict(devices=[dict(name="other", capability=[8, 9])] * max(cards, 1)),
+    ]:
+        path.write_text(json.dumps({**identity, **changed}))
+        with pytest.raises(ValueError, match="identity mismatch"):
+            reuse.verify_identity(plan, shard, tmp_path)
+
+
+def test_changed_only_plan_rechecks_even_unchanged_manifests(mini):
+    generate(Path.cwd(), "spec_decode", [A])
+    cache = generate(Path.cwd(), "kv_cache", [B], important=False)
+    for path in [A, B]:
+        Path(path).touch()
+
+    def plan(changed):
+        reuse.main(
+            ["plan", *mini, "--scope", "changed", "--changes", json.dumps(changed)]
+        )
+        return reuse.read_json(Path("plan.json"))
+
+    assert plan([K])["modules"] == ["kv_cache"]
+    cache.rename(P)
+    renamed = plan([K, P])
+    assert renamed["modules"] == ["prefix_caching"]
+    assert renamed["removed"] == ["kv_cache"]
+    Path(P).unlink()
+    deleted = plan([P])
+    assert not deleted["modules"] and not deleted["shards"]
+    assert deleted["removed"] == ["prefix_caching"]
+    Path(A).unlink()
+    with pytest.raises(SystemExit, match="2"):
+        plan([P])
+
+
+def test_duplicate_json_keys_do_not_overwrite_the_inventory(tmp_path):
+    path = generate(tmp_path, "example", [A])
+    path.write_text('{"important":true,"cpu":[],"cpu":["tests/test_a.py"],"ppu":[]}')
+    with pytest.raises(ValueError, match="Duplicate JSON key"):
+        reuse.load_modules(tmp_path, None)
+
+
+def test_timeout_stops_descendants_in_the_same_process_group(tmp_path):
+    child = """
+import signal, time
+from pathlib import Path
+def stopped(*args):
+    Path('stopped').touch()
+    raise SystemExit(0)
+signal.signal(signal.SIGTERM, stopped)
+Path("ready").touch()
+time.sleep(10)
+"""
+    parent = f"""
+import subprocess, sys
+subprocess.run([sys.executable,"-c",{child!r}])
+"""
+    with pytest.raises(subprocess.TimeoutExpired):
+        reuse.runner._launch(
+            [sys.executable, "-c", parent],
+            os.environ.copy(),
+            tmp_path,
+            tmp_path / "process.log",
+            3,
+        )
+    assert (tmp_path / "ready").is_file()
+    assert (tmp_path / "stopped").is_file()
+
+
+def test_expired_global_budget_does_not_start_a_test(mini):
+    generate(Path.cwd(), "example", [A])
+    Path(A).write_text("def test_ok(): pass\n")
+    reuse.main(["plan", *mini])
+    with pytest.raises(SystemExit, match="2"):
+        reuse.main(
+            ["run", *mini, "--shard", "cpu", "--results", "data", "--deadline", "1"]
+        )
+    assert not list(Path("data").glob("*.log"))
+    with pytest.raises(SystemExit, match="1"):
+        reuse.main(["summarize", "--results", "data"])
+
+
+def test_offline_directory_is_scoped_to_one_file(mini):
+    repo = "example/weights-free"
+    fixture = Path("tests/upstream_reuse/config_fixtures") / repo
+    fixture.mkdir(parents=True)
+    (fixture / "config.json").write_text('{"model_type":"fixture"}')
+    generate(Path.cwd(), "a", [A, B], metadata={A: {"config_fixtures": [repo]}})
+    Path(A).write_text(
+        "import json, os, pathlib\ndef test_config():\n"
+        "  local = pathlib.Path('example/weights-free/config.json')\n"
+        "  assert json.loads(local.read_text())['model_type']=='fixture'\n"
+        "  assert 'example/weights-free' in json.loads(pathlib.Path(os.environ['VLLM_MODEL_REDIRECT_PATH']).read_text())\n"
+    )
+    Path(B).write_text(
+        "import os, pathlib\ndef test_no_config():\n"
+        "  assert not pathlib.Path('example/weights-free').exists()\n"
+        "  assert 'VLLM_MODEL_REDIRECT_PATH' not in os.environ\n"
+    )
+    reuse.main(["plan", *mini, "--cpu-shards", "1"])
+    reuse.main(["run", *mini, "--shard", "cpu", "--results", "data"])
+    reuse.main(["summarize", "--results", "data"])
+    assert reuse.read_json(Path("summary.json"))["modules"]["a"]["passed"] == 2
+
+
+def test_unnamed_skips_are_scoped_to_reviewed_source_location(mini):
+    Path(A).parent.mkdir()
+    Path(A).write_text(
+        "import pytest\ndef test_ok(): pass\ndef test_reason(): pytest.skip()\n"
+    )
+    generate(
+        Path.cwd(), "a", [A], metadata={A: {"allowed_skips": {f"{A}:3: Skipped": 1}}}
+    )
+    reuse.main(["plan", *mini])
+    reuse.main(["run", *mini, "--shard", "cpu", "--results", "valid"])
+    reuse.main(["summarize", "--results", "valid"])
+    Path(A).write_text("\n" + Path(A).read_text())
+    with pytest.raises(SystemExit, match="1"):
+        reuse.main(["run", *mini, "--shard", "cpu", "--results", "unexpected"])
+
+
+def test_module_skip_preserves_junit_counts_and_fails_the_gate(mini):
+    generate(Path.cwd(), "a", [A])
+    Path(A).write_text(
+        "import pytest\npytest.skip('unavailable platform', allow_module_level=True)\n"
+    )
+    reuse.main(["plan", *mini])
+    with pytest.raises(SystemExit, match="1"):
+        reuse.main(["run", *mini, "--shard", "cpu", "--results", "empty"])
+    row = reuse.read_json(Path("empty/report-cpu-0.json"))["files"][0]
+    assert row["status"] == "failed"
+    assert row["ranks"][0]["collected"] == 0
+    assert row["ranks"][0]["skips"] == {"collection skipped": 1}
+    with pytest.raises(SystemExit, match="1"):
+        reuse.main(["summarize", "--results", "empty"])

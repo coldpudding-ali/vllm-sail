@@ -71,8 +71,13 @@ def test_indexer_boundary_delegates_updated_upstream_policy(upstream_source_root
         "vllm::ppu_sparse_attn_indexer_kpool",
     ]
     if case in ("default", "deepep-ht"):
-        assert "vllm::ppu_sparse_attn_indexer" in config.splitting_ops
-        assert "vllm::qwen4_exp_qsa_prepare_with_output" in config.splitting_ops
+        assert {
+            *attention_ops,
+            "vllm::ppu_sparse_attn_indexer",
+            "vllm::ppu_sparse_attn_indexer_kpool",
+            "vllm::unified_kv_cache_update",
+            "vllm::unified_mla_kv_cache_update",
+        } == set(config.splitting_ops)
     elif case == "custom":
         assert config.splitting_ops == ["custom::op"]
     else:

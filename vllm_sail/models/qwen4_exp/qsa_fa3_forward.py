@@ -53,10 +53,10 @@ class QSAFA3Workspace:
     own one-token batch, so FA3 reads each row's usable length from ``seqused_k``
     instead of one shared length for the whole step.
 
-    One workspace is shared by every QSA layer in the process -- ~67 MB at 8192
-    tokens, against ~800 MB if each of the model's dozen layers kept its own.
+    One workspace is shared by every QSA layer in the process.
     """
 
+    logical_indices: torch.Tensor
     page_table: torch.Tensor
     seqused_k: torch.Tensor
     cu_seqlens_q: torch.Tensor
@@ -116,6 +116,9 @@ def make_qsa_fa3_workspace(
 ) -> QSAFA3Workspace:
     """Allocate a workspace of an explicit size; ``reserve`` uses the config's."""
     workspace = QSAFA3Workspace(
+        logical_indices=torch.empty(
+            max_tokens, selection_width, dtype=torch.int32, device=device
+        ),
         page_table=torch.empty(
             max_tokens, 1, selection_width, dtype=torch.int32, device=device
         ),
@@ -137,7 +140,9 @@ def qsa_fa3_sparse_attention(
     query: torch.Tensor,
     kv_cache: torch.Tensor,
     *,
-    packed_indices: torch.Tensor,
+    block_indices: torch.Tensor,
+    positions: torch.Tensor,
+    compress_ratio: int,
     block_table: torch.Tensor,
     token_to_req: torch.Tensor,
     output: torch.Tensor,
@@ -152,9 +157,9 @@ def qsa_fa3_sparse_attention(
         query: ``(num_tokens, num_heads, head_size)`` bf16.
         kv_cache: ``(num_blocks, num_kv_heads, block_size, 2 * head_size)``, the
             owner's packed main cache. Split, not copied.
-        packed_indices: ``(num_tokens, selection_width + 1)`` int32, the owner's
-            top-k buffer slice. Request-relative and ``-1`` padded; the trailing
-            column is each row's valid-entry count and is dropped here.
+        block_indices: Selected compressed block IDs per query, padded with -1.
+        positions: Request-relative query positions.
+        compress_ratio: Number of tokens in each compressed block.
         block_table: ``(num_requests, max_blocks_per_request)`` int32.
         token_to_req: ``(num_tokens,)`` int32.
         output: ``(num_tokens, num_heads, head_size)`` bf16, written in place.
@@ -165,6 +170,8 @@ def qsa_fa3_sparse_attention(
         scale: softmax scale.
         workspace: shared scratch, at least ``num_tokens`` rows wide.
     """
+    from vllm.models.qwen4_exp.nvidia.qsa_hisparse import expand_qsa_block_indices
+
     from vllm_sail.attention.flash_attn._qsa import flash_attn_qsa_varlen_func
     from vllm_sail.models.qwen4_exp.ops.qsa_fa3 import qsa_fa3_prepare_page_table
     from vllm_sail.models.qwen4_exp.ops.qsa_gate import qsa_apply_output_gate
@@ -174,14 +181,8 @@ def qsa_fa3_sparse_attention(
         return
     assert num_tokens <= workspace.max_tokens, (num_tokens, workspace.max_tokens)
 
-    # Drop the trailing count column: it holds each row's valid-entry count,
-    # never a token index. The prepare pass recounts anyway, because it also
-    # rejects selections whose block-table slot has gone stale.
-    logical_indices = packed_indices[:, : packed_indices.shape[1] - 1]
-    assert logical_indices.shape[1] == workspace.selection_width, (
-        f"QSA selection width {logical_indices.shape[1]} does not match the FA3 "
-        f"workspace's {workspace.selection_width}"
-    )
+    logical_indices = workspace.logical_indices[:num_tokens]
+    expand_qsa_block_indices(block_indices, positions, compress_ratio, logical_indices)
 
     page_table, seqused_k, cu_seqlens_q = workspace.views(num_tokens)
     key_cache, value_cache = kv_cache.transpose(1, 2).split(head_size, dim=-1)

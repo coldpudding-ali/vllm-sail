@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -90,11 +91,20 @@ def gdn_provider(modules, monkeypatch, upstream_source_root):
         upstream_source_root
         / "vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py"
     )
+    max_mtp_tokens = next(
+        ast.literal_eval(node.value)
+        for node in ast.parse(path.read_text(encoding="utf-8")).body
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "MAX_FUSED_GDN_MTP_TOKENS"
+            for target in node.targets
+        )
+    )
     namespace = dict(
         torch=torch,
         current_platform=platform,
         FUSED_GDN_STATE_DTYPES=("fp32", "bf16"),
-        MAX_FUSED_GDN_MTP_TOKENS=8,
+        MAX_FUSED_GDN_MTP_TOKENS=max_mtp_tokens,
     )
 
     supports = function(path, "supports_fused_mtp_decode", namespace)
@@ -367,6 +377,52 @@ def test_auto_native_selection_updates_the_spec_decode_flag(
     layer = f.layer(None, f.config)
     assert layer.gdn_decode_kernel == "cuda"
     assert layer.enable_fused_gdn_spec_decode is speculative
+
+
+@pytest.mark.upstream_source
+@pytest.mark.parametrize(
+    "width,beta_scale,expected",
+    [
+        (9, 1.0, "native"),
+        (10, 1.0, "native"),
+        (16, 1.0, "native"),
+        (17, 1.0, "triton"),
+        (16, 2.0, "triton"),
+    ],
+)
+def test_verification_window_selects_the_model_layer_route(
+    gdn_provider, monkeypatch, width, beta_scale, expected
+):
+    f = gdn_provider
+    monkeypatch.setenv("VLLM_SAIL_USE_PLA", "0")
+    f.torch._C._dispatch_has_kernel_for_dispatch_key = lambda *a: True
+    layer = f.layer(None, f.config)
+    layer.beta_scale = beta_scale
+    layer.kv_cache = (None, NS(dtype="fp32"))
+    layer.prefix = "gdn"
+    metadata = NS(
+        spec_state_indices_tensor=NS(size=lambda dim: width),
+        spec_sequence_masks=object(),
+        num_prefills=0,
+        num_decodes=0,
+        num_spec_decodes=1,
+        num_actual_tokens=width,
+    )
+    calls = []
+    layer._forward_core_decode_spec_fused_norm = lambda **kw: calls.append("native")
+    layer._forward_core = lambda **kw: calls.append("triton")
+    layer._rms_norm_gated_cuda = lambda *a: calls.append("norm")
+    forward = function(
+        f.path,
+        "QwenGatedDeltaNetAttention._forward_core_fused_norm",
+        dict(
+            GDNAttentionMetadata=NS,
+            get_forward_context=lambda: NS(attn_metadata={layer.prefix: metadata}),
+        ),
+    )
+    buffer = [None] * width
+    forward(layer, None, None, None, buffer, buffer)
+    assert calls == (["native"] if expected == "native" else ["triton", "norm"])
 
 
 def _real_compile_cache_helpers(f, upstream_source_root, mega):

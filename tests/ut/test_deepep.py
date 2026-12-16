@@ -19,6 +19,24 @@ from tests.support.source import (
 )
 
 
+def test_deepep_v2_delegates_expanded_layout_to_installed_factory(modules):
+    from unittest.mock import Mock
+
+    platform = NS(is_ppu=lambda: True)
+    modules("vllm.platforms", current_platform=platform)
+    upstream = Mock()
+    modules(
+        "vllm.model_executor.layers.fused_moe.all2all_utils",
+        maybe_make_prepare_finalize=upstream,
+        maybe_roundup_layer_hidden_size=lambda *args: 0,
+    )
+    adapter = load_patch("vllm_sail/patch/enhancement/deepep.py")
+    moe = NS(use_deepep_v2_kernels=True)
+    dispatch = adapter.maybe_make_prepare_finalize
+    assert dispatch(moe, None, expert_input_alignment=128) is upstream.return_value
+    upstream.assert_called_once_with(moe, None, expert_input_alignment=128)
+
+
 @pytest.mark.upstream_source
 def test_prepare_finalize_consumer_inventory_matches_upstream(upstream_source_root):
     tree = ast.parse((ROOT / "vllm_sail/patch/enhancement/deepep.py").read_text())
@@ -85,16 +103,22 @@ def test_complete_factory_body_diff_is_limited_to_ppu_dispatch(upstream_source_r
             flags=re.DOTALL,
         )
     )
-    assert len(regions) == 2
+    assert len(regions) == 5
     original_dispatch = (
         "        use_fp8_dispatch = (\n"
         "            quant_config.quant_dtype == current_platform.fp8_dtype()\n"
         "            and quant_config.block_shape == DEEPEP_QUANT_BLOCK_SHAPE\n"
         "        )\n"
     )
-    for region, replacement in reversed(
-        list(zip(regions, [original_dispatch, ""], strict=False))
-    ):
+    # The chunked LL capacity falls back to upstream's per-rank token count.
+    replacements = [
+        "",
+        "            max_num_tokens_per_dp_rank=moe.max_num_tokens,\n",
+        original_dispatch,
+        "            max_tokens_per_rank=moe.max_num_tokens,\n",
+        "",
+    ]
+    for region, replacement in reversed(list(zip(regions, replacements, strict=True))):
         source = source[: region.start()] + replacement + source[region.end() :]
     local = ast.parse(source).body[0]
     upstream = definition(
@@ -103,6 +127,55 @@ def test_complete_factory_body_diff_is_limited_to_ppu_dispatch(upstream_source_r
     )
     local.name = upstream.name
     assert ast.dump(local) == ast.dump(upstream)
+
+
+@pytest.mark.upstream_source
+def test_deepep_v2_preserves_upstream_expansion_and_alignment(
+    modules, upstream_source_root
+):
+    platform = NS(is_ppu=lambda: True, fp8_dtype=lambda: "fp8")
+    modules("vllm.platforms", current_platform=platform)
+    provider = modules(
+        "vllm.model_executor.layers.fused_moe.all2all_utils",
+        current_platform=platform,
+        maybe_roundup_layer_hidden_size=lambda *args: 0,
+        get_current_vllm_config=lambda: NS(
+            kernel_config=NS(deepep_v2_do_expand=True, deepep_v2_do_cpu_sync=False)
+        ),
+        DeepEPV2PrepareAndFinalize=lambda **kwargs: NS(**kwargs),
+    )
+    function(
+        upstream_source_root / "vllm/model_executor/layers/fused_moe/all2all_utils.py",
+        "maybe_make_prepare_finalize",
+        provider.__dict__,
+    )
+    adapter = load_patch("vllm_sail/patch/enhancement/deepep.py")
+    handle = object()
+    manager = NS(dp_world_size=2, world_size=2, rank=0, get_handle=lambda args: handle)
+    moe = NS(
+        use_deepep_ht_kernels=False,
+        use_deepep_ll_kernels=False,
+        use_deepep_v2_kernels=True,
+        moe_parallel_config=NS(
+            use_passthrough_all2all=False, use_all2all_kernels=True, sp_size=1
+        ),
+        dp_size=2,
+        num_local_experts=8,
+        num_experts=16,
+        experts_per_token=4,
+        max_num_tokens=32,
+        hidden_dim=256,
+    )
+    result = adapter.maybe_make_prepare_finalize(
+        moe=moe,
+        quant_config=NS(quant_dtype="fp8", is_block_quantized=True),
+        all2all_manager=manager,
+        expert_input_alignment=128,
+    )
+    assert result.buffer is handle
+    assert result.use_fp8_dispatch and result.do_expand
+    assert not result.do_cpu_sync
+    assert result.expert_alignment == 128
 
 
 @pytest.mark.upstream_source
@@ -294,9 +367,10 @@ def test_real_shared_oracle_factory_observes_installed_ppu_rebinding(
         consumer.maybe_make_prepare_finalize is patch_module.maybe_make_prepare_finalize
     )
     config = NS(
+        use_deepep_v2_kernels=False,
         moe_parallel_config=NS(
             use_passthrough_all2all=False, use_all2all_kernels=False, dp_size=1
-        )
+        ),
     )
 
     class Experts:
