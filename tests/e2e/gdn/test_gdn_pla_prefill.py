@@ -761,12 +761,14 @@ def test_prefill_pla_output_layout() -> None:
     # view. Exercise that actual consumer and preserve untouched cache slots.
     from vllm.model_executor.layers.mamba.ops.scatter_states import scatter_states
 
-    cache = torch.zeros((3, HV, DV, DK), device=DEVICE, dtype=torch.float32)
-    slots = torch.tensor([2, 0], device=DEVICE, dtype=torch.int32)
+    # Slot 0 is the reserved null block. Scatter into two real slots out of
+    # order and leave one ordinary slot untouched as well.
+    cache = torch.zeros((4, HV, DV, DK), device=DEVICE, dtype=torch.float32)
+    slots = torch.tensor([3, 1], device=DEVICE, dtype=torch.int32)
     scatter_states(cache, pla_state, slots)
     torch.cuda.synchronize()
     torch.testing.assert_close(cache[slots.long()], pla_state, rtol=0, atol=0)
-    assert torch.count_nonzero(cache[1]).item() == 0
+    assert torch.count_nonzero(cache[::2]).item() == 0
 
 
 def test_prefill_pla_core_attn_out_buffer() -> None:

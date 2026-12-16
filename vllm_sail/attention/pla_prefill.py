@@ -87,7 +87,21 @@ def _resolve_sail_cuda_pla_prefill() -> None:
             )
             return
 
-        _chunk_fwd_fn = chunk_gated_delta_rule_fwd
+        from functools import partial
+        from inspect import signature
+
+        # PLA 1.2 defaults to updating an indexed state pool and returns an
+        # empty tensor even when output_final_state=True. vLLM supplies dense
+        # state and needs the returned state for writeback. Bind this once.
+        try:
+            params = signature(chunk_gated_delta_rule_fwd).parameters
+        except (TypeError, ValueError):
+            # Older native callables may not expose a Python signature.
+            params = {}
+        if "is_inference" in params:
+            _chunk_fwd_fn = partial(chunk_gated_delta_rule_fwd, is_inference=False)
+        else:
+            _chunk_fwd_fn = chunk_gated_delta_rule_fwd
         _supported_head_configs = SUPPORTED_HEAD_CONFIGS
         _resolved = True
         logger.info_once(
