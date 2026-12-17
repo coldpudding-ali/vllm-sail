@@ -12,6 +12,8 @@ ppu:
   assets:
     model: minimax-m3-fp8
     tokenizer: minimax-m3-fp8
+    draft_model: minimax-m3-eagle3
+  draft_hf_model_id: Inferact/MiniMax-M3-EAGLE3
   hf_model_id: T-HEAD/MiniMax-M3-Quant-W-FP8-PerChannel-A-FP8-PerToken
   golden_model_key: minimax-m3-fp8
   served_name: MiniMax-M3-Quant-W-FP8-PerChannel-A-FP8-PerToken
@@ -24,6 +26,7 @@ ppu:
     - reasoning
   external_env:
     - HGGC_EMBEDDED_COPY_THRESHOLD
+    - MC_TE_FILTERS
 model:
   model_id: MiniMaxAI/MiniMax-M3
   base_args:
@@ -51,6 +54,13 @@ features:
     args:
       - --reasoning-parser
       - minimax_m3
+  spec_decoding:
+    default_mode: eagle3
+    modes:
+      eagle3:
+        args:
+          - --speculative-config
+          - '{"method":"eagle3","num_speculative_tokens":3,"attention_backend":"FLASH_ATTN"}'
 variants:
   default:
     label: FP8-Channelwise
@@ -153,21 +163,35 @@ variants:
       - auto
       - --gpu-memory-utilization
       - "0.95"
-    extra_env:
-      VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS: "0"
-      VLLM_SAIL_MINIMAX_M3_MSA: "0"
-hardware_overrides:
-  zhenwu_m890:
-    extra_args: []
     extra_env: {}
 presets:
   prefill:
-    args: []
+    variant_overrides:
+      default: &m890_prefill
+        remove_args:
+          - --distributed-timeout-seconds
+          - --cpu-distributed-timeout-seconds
+      mxfp4_fp8: *m890_prefill
+      # Keep the reviewed 810E accuracy configuration separate from TP8 serving.
+      w8a8_int8:
+        env:
+          VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS: "0"
+          VLLM_SAIL_MINIMAX_M3_MSA: "0"
+  tp8:
+    variants: [w8a8_int8]
+    doc_section: prefill
+    args:
+      - --gpu-memory-utilization
+      - "0.9"
+    remove_args: &int8_defaults
+      - --kv-cache-dtype
+      - --distributed-timeout-seconds
+      - --cpu-distributed-timeout-seconds
   decode:
-    hardware: zhenwu_m890
+    variants: [default, mxfp4_fp8, bf16, w8a8_int8]
     remove_args:
       - --tensor-parallel-size
-    args:
+    args: &dp8_ep
       - --data-parallel-size
       - "8"
       - --enable-expert-parallel
@@ -175,30 +199,123 @@ presets:
       - deepep_low_latency
       - --max-model-len
       - auto
-    env:
-      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
-      VLLM_ENGINE_READY_TIMEOUT_S: "60000"
-      VLLM_PROCESS_GROUP_TIMEOUT_M: "60"
+    hardware_overrides:
+      zhenwu_m890:
+        env: &decode_env
+          HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+          VLLM_ENGINE_READY_TIMEOUT_S: "60000"
+          VLLM_PROCESS_GROUP_TIMEOUT_M: "60"
+      zhenwu_810e:
+        topology:
+          kind: single_node
+          nodes: 1
+          devices_per_node: 16
+        remove_args: *int8_defaults
+        args:
+          - --data-parallel-size
+          - "16"
+          - --gpu-memory-utilization
+          - "0.9"
+          - --limit-mm-per-prompt
+          - '{"image":0,"video":0,"audio":0}'
+        env:
+          VLLM_ENGINE_READY_TIMEOUT_S: "6000"
+          VLLM_PROCESS_GROUP_TIMEOUT_M: "60"
+    variant_overrides:
+      default: &eagle3
+        select:
+          features:
+            spec_decoding: eagle3
+        json_args:
+          --speculative-config:
+            model: "{draft_model}"
+      mxfp4_fp8: *eagle3
+      w8a8_int8: *eagle3
   dp_ep_low_latency:
     hardware: zhenwu_m890
     remove_args:
       - --tensor-parallel-size
+    args: *dp8_ep
+    env: *decode_env
+  pd_prefill:
+    pd_router:
+      kind: vllm_router
+      policy: round_robin
+      kv_connector: mooncake
+      extra_args:
+        - --worker-startup-timeout-secs
+        - "7200"
+        - --request-timeout-secs
+        - "3600"
+    variants: &pd_variants [default, mxfp4_fp8, w8a8_int8]
+    topology:
+      kind: pd_disagg
+      nodes: 1
+      devices_per_node: 8
+      role: prefill
+    <<: *eagle3
     args:
-      - --data-parallel-size
-      - "8"
-      - --enable-expert-parallel
-      - --all2all-backend
-      - deepep_low_latency
       - --max-model-len
       - auto
+      - --kv-transfer-config
+      - '{"kv_connector":"MooncakeConnector","kv_role":"kv_producer","kv_connector_extra_config":{"device_name":"{ib_devices}"}}'
     env:
-      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
-      VLLM_ENGINE_READY_TIMEOUT_S: "60000"
-      VLLM_PROCESS_GROUP_TIMEOUT_M: "60"
+      <<: &pd_env
+        <<: *decode_env
+        VLLM_HOST_IP: "{kv_ip}"
+      VLLM_MOONCAKE_BOOTSTRAP_PORT: "{kv_port}"
+      VLLM_DISAGGREGATION_MODE: prefill
+    hardware_overrides:
+      zhenwu_m890:
+        args:
+          - --enable-chunked-prefill
+        env: &m890_rdma
+          MC_TE_FILTERS: "{ib_devices}"
+      zhenwu_810e:
+        remove_args:
+          - --kv-cache-dtype
+        args: &tp8_ep
+          - --gpu-memory-utilization
+          - "0.9"
+          - --data-parallel-size
+          - "1"
+          - --enable-expert-parallel
+          - --all2all-backend
+          - deepep_low_latency
+  pd_decode:
+    variants: *pd_variants
+    topology:
+      kind: pd_disagg
+      nodes: 1
+      devices_per_node: 8
+      role: decode
+    <<: *eagle3
+    args:
+      - --max-model-len
+      - auto
+      - --kv-transfer-config
+      - '{"kv_connector":"MooncakeConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"device_name":"{ib_devices}"}}'
+    env:
+      <<: *pd_env
+      VLLM_DISAGGREGATION_MODE: decode
+    hardware_overrides:
+      zhenwu_m890:
+        remove_args:
+          - --distributed-timeout-seconds
+          - --cpu-distributed-timeout-seconds
+        args: *tp8_ep
+        json_args:
+          --compilation-config:
+            cudagraph_mode: FULL_DECODE_ONLY
+        env: *m890_rdma
+      zhenwu_810e:
+        remove_args:
+          - --kv-cache-dtype
+        args: *tp8_ep
 notes: >-
-  Default serving configuration aligns with the P0 single-node 8-card Zhenwu M890
-  performance baseline (TP8, FP8 KV cache, block size 128, and MiniMax M3
-  tool-call/reasoning parsers). Variants cover M890 FP8 (default), MXFP4-FP8,
-  and BF16 alongside Zhenwu 810E BF16 (TP16) and W8A8 INT8 (TP8); preset
-  dp_ep_low_latency matches the P0 8-card DP+EP decode layout. Prefix caching is
-  controlled by the test policy.
+  Use prefill on Zhenwu M890 (FP8 or MXFP4-FP8) and tp8 on Zhenwu 810E
+  (W8A8 INT8). The 810E prefill preset retains the accuracy baseline.
+  Quantized decode uses EAGLE3 with DP8 on M890 and DP16 on 810E.
+  Both Mooncake roles use TP8 and EAGLE3. Map minimax-m3-eagle3 to a local
+  draft checkpoint for offline serving. The M890 dp_ep_low_latency preset
+  keeps the non-speculative DP8 path for CI.

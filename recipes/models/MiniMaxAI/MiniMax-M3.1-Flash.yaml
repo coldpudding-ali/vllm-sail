@@ -24,6 +24,7 @@ ppu:
     - reasoning
   external_env:
     - HGGC_EMBEDDED_COPY_THRESHOLD
+    - MC_TE_FILTERS
 model:
   model_id: MiniMaxAI/MiniMax-M3.1-Flash
   base_args:
@@ -59,7 +60,7 @@ features:
       dspark:
         args:
           - --speculative-config
-          - '{"method": "dspark", "num_speculative_tokens": 7, "draft_sample_method": "probabilistic", "rejection_sample_method": "block"}'
+          - '{"method":"dspark","num_speculative_tokens":7,"attention_backend":"FLASH_ATTN","kv_cache_dtype":"fp8","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
 variants:
   default:
     label: FP8-Channelwise
@@ -98,38 +99,113 @@ variants:
       - --kv-cache-dtype
       - bfloat16
     extra_env: {}
-hardware_overrides:
-  zhenwu_m890:
-    extra_args: []
-    extra_env: {}
 presets:
   prefill:
-    select:
-      features:
-        spec_decoding: false
-    args: []
-  decode:
+    hardware_overrides:
+      zhenwu_m890:
+        remove_args:
+          - --enable-expert-parallel
+          - --moe-backend
+        args: &tp8_prefill
+          - --max-model-len
+          - auto
+          - --max-num-batched-tokens
+          - "32768"
+        env: &timeouts
+          VLLM_ENGINE_READY_TIMEOUT_S: "60000"
+          VLLM_PROCESS_GROUP_TIMEOUT_M: "60"
+  # The 810E prefill slot is pinned to the reviewed 16K accuracy baseline.
+  tp8:
+    variants: [w8a8_int8]
+    doc_section: prefill
+    remove_args:
+      - --distributed-timeout-seconds
+      - --cpu-distributed-timeout-seconds
+    args: *tp8_prefill
+  decode: &dp8_decode
     remove_args:
       - --tensor-parallel-size
       - --moe-backend
     select:
       features:
-        spec_decoding: true
+        spec_decoding: dspark
     args:
+      - --max-model-len
+      - auto
       - --data-parallel-size
       - "8"
       - --enable-expert-parallel
       - --all2all-backend
       - deepep_low_latency
-      - --max-num-batched-tokens
-      - "1024"
-    env:
+    env: &decode_env
+      <<: *timeouts
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
-      VLLM_ENGINE_READY_TIMEOUT_S: "7200"
-      VLLM_PROCESS_GROUP_TIMEOUT_M: "60"
+    variant_overrides:
+      w8a8_int8:
+        args:
+          - --gpu-memory-utilization
+          - "0.95"
+        json_args:
+          --speculative-config:
+            kv_cache_dtype: bfloat16
+  pd_prefill:
+    <<: *dp8_decode
+    pd_router:
+      kind: vllm_router
+      policy: round_robin
+      kv_connector: mooncake
+      extra_args:
+        - --worker-startup-timeout-secs
+        - "7200"
+        - --request-timeout-secs
+        - "3600"
+    topology:
+      kind: pd_disagg
+      nodes: 1
+      devices_per_node: 8
+      role: prefill
+    json_args:
+      --kv-transfer-config:
+        kv_connector: MooncakeConnector
+        kv_role: kv_producer
+        kv_connector_extra_config:
+          device_name: "{ib_devices}"
+    env:
+      <<: *timeouts
+      VLLM_HOST_IP: "{kv_ip}"
+      VLLM_MOONCAKE_BOOTSTRAP_PORT: "{kv_port}"
+      VLLM_DISAGGREGATION_MODE: prefill
+    hardware_overrides: &pd_hardware
+      zhenwu_m890:
+        args: &pd_args
+          - --disable-hybrid-kv-cache-manager
+        env:
+          MC_TE_FILTERS: "{ib_devices}"
+      zhenwu_810e:
+        args: *pd_args
+        env:
+          HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+  pd_decode:
+    <<: *dp8_decode
+    topology:
+      kind: pd_disagg
+      nodes: 1
+      devices_per_node: 8
+      role: decode
+    json_args:
+      --kv-transfer-config:
+        kv_connector: MooncakeConnector
+        kv_role: kv_consumer
+        kv_connector_extra_config:
+          device_name: "{ib_devices}"
+    env:
+      <<: *decode_env
+      VLLM_HOST_IP: "{kv_ip}"
+      VLLM_DISAGGREGATION_MODE: decode
+    hardware_overrides: *pd_hardware
 notes: >-
-  Default serving configuration aligns with the single-node 8-card Zhenwu M890
-  FP8 baseline (TP8 + EP8 with DeepGEMM MegaMoE, FP8 KV cache, block size 128,
-  16K context window, and MiniMax M3 tool-call/reasoning parsers). Static catalog
-  entries add standard prefill/decode slots and the 8-card Zhenwu 810E w8a8_int8
-  variant. Prefix caching is controlled by the test policy.
+  For TP8 prefill with a 32768-token batch budget, use prefill on Zhenwu M890
+  (FP8) and tp8 on Zhenwu 810E (W8A8 INT8). The M890 baseline retains
+  TP8 + EP8 with DeepGEMM MegaMoE. The 810E prefill preset retains the 16K
+  accuracy baseline. Decode and both Mooncake roles use DP8 + EP with DSpark
+  and matching target and draft KV cache types.
