@@ -535,7 +535,7 @@ def test_first_executed_layer_refreshes_plan_once_per_batch(
     )
 
     def prepare():
-        state.plan = object()
+        state.plan = (None, None, state.rows, {"_fwd_plan": NS()}, None)
         state.prepared = True
 
     state.prepare = Mock(side_effect=prepare)
@@ -595,4 +595,5 @@ def test_first_executed_layer_refreshes_plan_once_per_batch(
             assert args[3] is state.plan and state.plan is not md.sail_plan
             assert kwargs["kv_indices"] is state.indices
             if not indexer:
+                assert state.plan[3]["_fwd_plan"].sm_scale == impl.scale
                 assert kwargs["kv_block_indexes"] is topk[: state.tokens]

@@ -275,12 +275,13 @@ class MiniMaxM3SparseSailMSAImpl(MiniMaxM3SparseImpl):
             return output  # profiling run; caches unbound
         main_md = attn_metadata[layer.layer_name]  # type: ignore[attr-defined]
         assert isinstance(main_md, MiniMaxM3SparseSailMSAMetadata)
-        assert main_md.sail_plan is not None
         assert main_md.sail_kv_indices is not None
 
         state = main_md.sail_graph_state
         if state is not None and not state.prepared:
             state.prepare()
+        plan = main_md.sail_plan if state is None else state.plan
+        assert plan is not None
         num_tokens = main_md.num_actual_tokens
         topk = layer.topk_indices_buffer  # type: ignore[attr-defined]
         assert topk is not None
@@ -314,7 +315,7 @@ class MiniMaxM3SparseSailMSAImpl(MiniMaxM3SparseImpl):
         sm_scale = self.scale * q_scale
         # MSA #21 caches sm_scale with the CSR workspace on its first use.
         # Layers share the workspace but can have different FP8 query scales.
-        for subplan in main_md.sail_plan[3:]:
+        for subplan in plan[3:]:
             if subplan is not None and (cached := subplan.get("_fwd_plan")) is not None:
                 cached.sm_scale = sm_scale
 
@@ -322,7 +323,7 @@ class MiniMaxM3SparseSailMSAImpl(MiniMaxM3SparseImpl):
             q,
             k_cache,
             v_cache,
-            main_md.sail_plan if state is None else state.plan,
+            plan,
             kv_indices=main_md.sail_kv_indices,
             kv_block_indexes=topk[:num_tokens],
             out=out,
