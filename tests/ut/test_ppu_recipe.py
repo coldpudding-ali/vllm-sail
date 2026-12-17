@@ -837,10 +837,17 @@ def test_minimax_quantized_serving_presets(model, variant) -> None:
     def resolve(preset):
         return ppu_recipe.resolve_recipe(recipe, variant=variant, preset=preset)
 
-    prefill = _flag_values(resolve("tp8" if int8 else "prefill")["flags"])
+    prefill_config = resolve("tp8" if int8 else "prefill")
+    prefill = _flag_values(prefill_config["flags"])
     assert prefill["--tensor-parallel-size"] == "8"
-    assert "--enable-expert-parallel" not in prefill
-    assert "--moe-backend" not in prefill
+    if flash and not int8:
+        assert "--enable-expert-parallel" in prefill
+        assert prefill["--moe-backend"] == "deep_gemm_mega_moe"
+        assert prefill_config["server_env"]["VLLM_ENGINE_READY_TIMEOUT_S"] == "3600"
+        assert prefill_config["server_env"]["VLLM_PROCESS_GROUP_TIMEOUT_M"] == "60"
+    else:
+        assert "--enable-expert-parallel" not in prefill
+        assert "--moe-backend" not in prefill
     assert "--speculative-config" not in prefill
     if flash:
         assert prefill["--max-model-len"] == "auto"
@@ -859,6 +866,8 @@ def test_minimax_quantized_serving_presets(model, variant) -> None:
         spec = json.loads(flags["--speculative-config"])
         assert spec["attention_backend"] == "FLASH_ATTN"
         if flash:
+            assert env["VLLM_ENGINE_READY_TIMEOUT_S"] == "60000"
+            assert env["VLLM_PROCESS_GROUP_TIMEOUT_M"] == "60"
             assert spec["method"] == "dspark"
             assert spec["num_speculative_tokens"] == 7
             dtype = "bfloat16" if int8 else "fp8"

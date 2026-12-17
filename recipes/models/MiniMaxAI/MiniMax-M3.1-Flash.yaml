@@ -103,16 +103,13 @@ presets:
   prefill:
     hardware_overrides:
       zhenwu_m890:
-        remove_args:
-          - --enable-expert-parallel
-          - --moe-backend
         args: &tp8_prefill
           - --max-model-len
           - auto
           - --max-num-batched-tokens
           - "32768"
-        env: &timeouts
-          VLLM_ENGINE_READY_TIMEOUT_S: "60000"
+        env:
+          VLLM_ENGINE_READY_TIMEOUT_S: "3600"
           VLLM_PROCESS_GROUP_TIMEOUT_M: "60"
   # The 810E prefill slot is pinned to the reviewed 16K accuracy baseline.
   tp8:
@@ -138,7 +135,9 @@ presets:
       - --all2all-backend
       - deepep_low_latency
     env: &decode_env
-      <<: *timeouts
+      <<: &dp8_timeouts
+        VLLM_ENGINE_READY_TIMEOUT_S: "60000"
+        VLLM_PROCESS_GROUP_TIMEOUT_M: "60"
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
     variant_overrides:
       w8a8_int8:
@@ -171,7 +170,7 @@ presets:
         kv_connector_extra_config:
           device_name: "{ib_devices}"
     env:
-      <<: *timeouts
+      <<: *dp8_timeouts
       VLLM_HOST_IP: "{kv_ip}"
       VLLM_MOONCAKE_BOOTSTRAP_PORT: "{kv_port}"
       VLLM_DISAGGREGATION_MODE: prefill
@@ -205,7 +204,8 @@ presets:
     hardware_overrides: *pd_hardware
 notes: >-
   For TP8 prefill with a 32768-token batch budget, use prefill on Zhenwu M890
-  (FP8) and tp8 on Zhenwu 810E (W8A8 INT8). The M890 baseline retains
-  TP8 + EP8 with DeepGEMM MegaMoE. The 810E prefill preset retains the 16K
+  (FP8) and tp8 on Zhenwu 810E (W8A8 INT8). Both the M890 baseline and
+  standalone prefill use TP8 + EP8 with DeepGEMM MegaMoE. The M890 prefill
+  preset sizes the context automatically. The 810E prefill preset retains the 16K
   accuracy baseline. Decode and both Mooncake roles use DP8 + EP with DSpark
   and matching target and draft KV cache types.
