@@ -15,30 +15,42 @@ def test_final_capacity_refits_auto_context(
     upstream_source_root, auto, measured, expected
 ):
     calls = []
-    workers = [NS(kv_cache_groups=[16]), NS(kv_cache_groups=[])]
-    scheduler = NS(num_blocks=10, kv_cache_groups=[32])
+    scheduler = NS(
+        num_blocks=10,
+        kv_cache_groups=[32],
+        pipeline_stages=[
+            NS(layers={"layer0"}, bytes_per_block=16),
+            NS(layers=set(), bytes_per_block=0),
+        ],
+        stage_groups=lambda layers: [16] if "layer0" in layers else [],
+    )
     config = NS(
         cache_config=NS(), model_config=NS(original_max_model_len=-1 if auto else 1000)
     )
-    finalize = function(
-        upstream_source_root / "vllm/v1/core/kv_cache_planning.py",
-        "finalize_extensible_kv_cache",
-        {
-            "get_kv_cache_config_builder": lambda cfg: "builder",
-            "_pool_bytes_per_block_from_builder": lambda b, cfg, groups: groups[0],
-            "_auto_fit_max_model_len": lambda *a, **kw: calls.append((a, kw)),
-            "shrink_kv_cache_configs": lambda *a: calls.append(a),
-            "update_kv_cache_capacity": lambda *a: calls.append(a),
-        },
-    )
-    assert (
-        finalize(config, workers, scheduler, [NS(num_kv_blocks=v) for v in measured])
-        == expected
-    )
+    planner = upstream_source_root / "vllm/v1/core/kv_cache_planning.py"
+    namespace = {
+        "get_kv_cache_config_builder": lambda cfg: "builder",
+        "_auto_fit_max_model_len": lambda *a: calls.append(("fit", *a)),
+        "_check_enough_kv_cache_memory": lambda *a: calls.append(("check", *a)),
+        "update_kv_cache_capacity": lambda *a: calls.append(("update", *a)),
+    }
+    function(planner, "_fit_and_check_kv_cache_memory", namespace)
+    finalize = function(planner, "finalize_extensible_kv_cache", namespace)
+    times = [NS(num_kv_blocks=v) for v in measured]
+    assert finalize(config, scheduler, times) == expected
+    available = (expected - 1) * 16
     if auto:
         assert calls.pop(0) == (
-            ("builder", config, [[16], []], [(expected - 1) * 16, 0]),
-            {"after_warmup": True},
+            "fit",
+            "builder",
+            config,
+            [[16], []],
+            [available, 0],
+            True,
         )
-    assert calls == [(config, [*workers, scheduler], expected), (config, scheduler)]
+    assert calls == [
+        ("check", "builder", config, [16], available, True),
+        ("update", config, scheduler),
+    ]
+    assert scheduler.num_blocks == expected
     assert config.cache_config.num_gpu_blocks == expected

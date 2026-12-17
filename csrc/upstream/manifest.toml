@@ -18,7 +18,7 @@ schema = 1
 
 # The exact upstream vLLM ref the corpus is translated from. Bumping this means
 # re-running tools/port_upstream_kernels.py and reviewing the diff.
-upstream_ref = "974bded893a932e06b62e25f64b61b079d642c52"
+upstream_ref = "86057816a993ee69884bd171e6dc5def9497b5ac"
 
 # Compiled tiers, in the order CMake receives them. `x` must never appear here.
 # Must stay above [tiers]: a bare key after a table header belongs to that table.
@@ -620,11 +620,10 @@ hazards = []
 ops = ["ngram_compute_n_gram_ids"]
 
 [[entry]]
-path = "csrc/quantization/gptq/q_gemm.cu"
+path = "csrc/quantization/gptq/shuffle.cu"
 tier = "b"
-hazards = ["cublas"]
-ops = ["gptq_gemm", "gptq_shuffle"]
-notes = "The only tier-a/b file that calls cuBLAS from its own body rather than inheriting the include from torch_utils.h."
+hazards = []
+ops = ["gptq_shuffle"]
 
 [[entry]]
 path = "csrc/attention/merge_attn_states.cu"

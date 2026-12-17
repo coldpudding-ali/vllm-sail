@@ -69,6 +69,10 @@ def _cleanup_registry() -> Iterator[None]:
 class _Platform:
     ppu = True
 
+    @staticmethod
+    def is_rocm() -> bool:
+        return False
+
     @classmethod
     def is_ppu(cls) -> bool:
         return cls.ppu

@@ -197,6 +197,9 @@ def make_wna16_moe_kernel(
     from vllm.model_executor.layers.fused_moe.experts.rdna3_moe import (
         Rdna3WNA16Experts,
     )
+    from vllm.model_executor.layers.fused_moe.experts.rdna_hybrid_w4a16_moe import (
+        RDNAHybridW4A16Experts,
+    )
     from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
         AiterInt4Experts,
     )
@@ -236,6 +239,7 @@ def make_wna16_moe_kernel(
         Rdna3WNA16Experts,
         Rdna3Int4Int8Experts,
         AiterInt4Experts,
+        RDNAHybridW4A16Experts,
     )
     if backend == WNA16MoEBackend.HUMMING:
         allowed_experts += tuple(backend_to_kernel_cls(WNA16MoEBackend.HUMMING))

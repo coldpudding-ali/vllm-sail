@@ -58,6 +58,7 @@ def _multi(*children):
 
 _STORE = _connector("MooncakeStoreConnector")
 _MOONCAKE = _connector("MooncakeConnector")
+_LMCACHE = _connector("LMCacheMPConnector")
 _NIXL = _connector("NixlConnector")
 _CPU_NIXL = _connector("NixlConnector", "cpu")
 _UNSUPPORTED = _connector("ExampleConnector")
@@ -68,6 +69,8 @@ _UNSUPPORTED = _connector("ExampleConnector")
     [
         pytest.param(_MOONCAKE, True, id="standalone-mooncake"),
         pytest.param(_STORE, True, id="standalone-store"),
+        pytest.param(_LMCACHE, True, id="standalone-lmcache"),
+        pytest.param(_multi(_MOONCAKE, _LMCACHE), True, id="mooncake-lmcache"),
         pytest.param(_NIXL, True, id="cuda-nixl"),
         pytest.param(_CPU_NIXL, False, id="cpu-nixl"),
         pytest.param(_UNSUPPORTED, False, id="unsupported"),

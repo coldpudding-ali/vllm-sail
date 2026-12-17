@@ -207,6 +207,35 @@ def test_real_expert_admission_uses_directional_format_relation(
 
 
 @pytest.mark.upstream_source
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize(
+    "variant,unified,expected",
+    [("MXFP4", False, True), ("MXFP4", True, False), ("MXFP4W4A8", False, False)],
+)
+def test_upstream_expert_bias_admission(
+    moe_source_boundary, batched, variant, unified, expected
+):
+    boundary = moe_source_boundary
+    fmt = "BatchedExperts" if batched else "Standard"
+    cls = boundary.experts[fmt]
+    module = "batched_deep_gemm_moe" if batched else "deep_gemm_moe"
+    cls._supports_expert_bias = staticmethod(
+        function(
+            f"vllm_sail/model_executor/layers/fused_moe/experts/{module}.py",
+            f"{cls.__name__}{variant}._supports_expert_bias",
+            {"is_ppu_17": lambda: unified, "dg_has_renamed_entries": lambda: unified},
+        )
+    )
+    config = boundary.config(fmt)
+    config.has_bias = True
+    supported, reason = cls.is_supported_config(
+        cls, config, None, None, config.activation_format
+    )
+    assert supported is expected
+    assert reason is None if expected else "expert bias" in reason
+
+
+@pytest.mark.upstream_source
 @pytest.mark.parametrize("case", _MOE_SOURCE_CASES)
 @pytest.mark.parametrize(
     "format_name", ["Standard", "BatchedExperts", "PaddedStandard"]
@@ -553,6 +582,7 @@ def test_wna16_bound_maker_uses_shared_format_guard_before_expert_construction(
         ("cpu_moe", "CPUExpertsInt4"),
         ("int4_emulation_moe", "Int4EmulationTritonExperts"),
         ("rdna3_moe", "Rdna3WNA16Experts"),
+        ("rdna_hybrid_w4a16_moe", "RDNAHybridW4A16Experts"),
         ("rdna3_int4_int8_moe", "Rdna3Int4Int8Experts"),
         ("rocm_aiter_moe", "AiterInt4Experts"),
         ("xpu_moe", "XPUExpertsWNA16"),

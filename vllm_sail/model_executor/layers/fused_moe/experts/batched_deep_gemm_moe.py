@@ -1107,7 +1107,7 @@ class PPUBatchedDeepGemmExperts(mk.FusedMoEExpertsModular):
         return True
 
     @staticmethod
-    def _supports_bias() -> bool:
+    def _supports_expert_bias() -> bool:
         return False
 
     def supports_expert_map(self) -> bool:
@@ -1521,7 +1521,7 @@ class PPUBatchedDeepGemmExpertsMXFP4(mk.FusedMoEExpertsModular):
         return (weight_key, activation_key) == (kMxfp4Static, kMxfp4Dynamic)
 
     @staticmethod
-    def _supports_bias() -> bool:
+    def _supports_expert_bias() -> bool:
         # The unified PPU 1.7 masked entry has no bias epilogue and the
         # wrapper raises on bias; reject biased MXFP4 at selection on
         # unified V900 so biased models (e.g. GPT-OSS) fall to a portable
@@ -1741,6 +1741,11 @@ class PPUBatchedDeepGemmExpertsMXFP4W4A8(PPUBatchedDeepGemmExpertsMXFP4):
         )
         self.w13_inv_scale = float(getattr(quant_config, "w13_inv_scale", 1.0))
         self.w2_inv_scale = float(getattr(quant_config, "w2_inv_scale", 1.0))
+
+    @staticmethod
+    def _supports_expert_bias() -> bool:
+        # Unlike the MXFP4 parent, neither masked W4A8 GEMM applies bias.
+        return False
 
     @staticmethod
     def _supports_current_device() -> bool:

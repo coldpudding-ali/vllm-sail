@@ -280,7 +280,7 @@ class PPUDeepGemmExperts(mk.FusedMoEExpertsModular):
         )
 
     @staticmethod
-    def _supports_bias() -> bool:
+    def _supports_expert_bias() -> bool:
         return False
 
     def supports_expert_map(self) -> bool:
@@ -864,7 +864,7 @@ class PPUDeepGemmExpertsMXFP4(mk.FusedMoEExpertsModular):
         return (weight_key, activation_key) in SUPPORTED_W_A
 
     @staticmethod
-    def _supports_bias() -> bool:
+    def _supports_expert_bias() -> bool:
         # The unified PPU 1.7 contiguous entry has no bias epilogue and the
         # wrapper raises on bias; reject biased MXFP4 at selection on unified
         # V900 so biased models (e.g. GPT-OSS) fall to a portable backend
@@ -1247,7 +1247,7 @@ class PPUDeepGemmExpertsMXFP4W4A8(mk.FusedMoEExpertsModular):
         )
 
     @staticmethod
-    def _supports_bias() -> bool:
+    def _supports_expert_bias() -> bool:
         return False
 
     def supports_expert_map(self) -> bool:

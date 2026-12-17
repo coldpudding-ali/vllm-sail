@@ -239,6 +239,7 @@ def test_qwen35_real_budget_blocks_flashinfer_and_preserves_norm_fallback(
                 kNvfp4Dynamic="nvfp4",
                 kFp8DynamicTokenSym="dynamic_fp8",
                 kFp8Dynamic128Sym="block_fp8",
+                kInt8DynamicTokenSym="dynamic_int8",
                 fused_allreduce_gemma_rms_norm_quant=compute,
                 tensor_model_parallel_all_reduce=allreduce,
                 gemma_add_rms_norm_quant=norm_quant,

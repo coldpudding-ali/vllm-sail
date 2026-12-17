@@ -65,38 +65,6 @@ def moe_problem_size(self, a1, w1, w2, topk_ids):
     return E, M, N, K, topk
 
 
-from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEExperts
-
-_upstream_supported = FusedMoEExperts.is_supported_config
-
-
-@patch(
-    "vllm.model_executor.layers.fused_moe.modular_kernel",
-    "FusedMoEExperts._supports_bias",
-    allow_missing=True,
-    reason="PPU expert classes declare whether their GEMM supports expert bias.",
-    remove_when="FusedMoEExperts exposes a bias capability method.",
-)
-@staticmethod
-def _supports_bias():
-    return True
-
-
-@patch(
-    "vllm.model_executor.layers.fused_moe.modular_kernel",
-    "FusedMoEExperts.is_supported_config",
-    reason="Explicit and automatic DeepGEMM selection must reject unsupported bias.",
-    remove_when="FusedMoEExperts checks its bias capability during configuration selection.",
-)
-def is_supported_config(cls, moe_config, weight_key, activation_key, activation_format):
-    supported, reason = _upstream_supported(
-        cls, moe_config, weight_key, activation_key, activation_format
-    )
-    if supported and moe_config.has_bias and not cls._supports_bias():
-        return False, "kernel does not support bias"
-    return supported, reason
-
-
 from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEKernel
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 

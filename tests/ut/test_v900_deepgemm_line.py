@@ -234,17 +234,18 @@ def test_v900_bf16_dense_preserves_device_and_shape_contract(
 
 
 # ---------------------------------------------------------------------------
-# Unified _supports_bias(): every DeepGEMM expert rejects bias on unified V900
+# Unified _supports_expert_bias(): every DeepGEMM expert rejects bias on unified V900
 # ---------------------------------------------------------------------------
 
-# (file, "Class._supports_bias", gated): gated impls depend on the two probes;
+# (file, "Class._supports_expert_bias", gated): gated impls depend on the two probes;
 # constant impls must reject bias on every platform combination.
 BIAS_IMPLS = [
-    (MOE, "PPUDeepGemmExperts._supports_bias", False),
-    (MOE, "PPUDeepGemmExpertsMXFP4._supports_bias", True),
-    (MOE, "PPUDeepGemmExpertsMXFP4W4A8._supports_bias", False),
-    (BATCHED, "PPUBatchedDeepGemmExperts._supports_bias", False),
-    (BATCHED, "PPUBatchedDeepGemmExpertsMXFP4._supports_bias", True),
+    (MOE, "PPUDeepGemmExperts._supports_expert_bias", False),
+    (MOE, "PPUDeepGemmExpertsMXFP4._supports_expert_bias", True),
+    (MOE, "PPUDeepGemmExpertsMXFP4W4A8._supports_expert_bias", False),
+    (BATCHED, "PPUBatchedDeepGemmExperts._supports_expert_bias", False),
+    (BATCHED, "PPUBatchedDeepGemmExpertsMXFP4._supports_expert_bias", True),
+    (BATCHED, "PPUBatchedDeepGemmExpertsMXFP4W4A8._supports_expert_bias", False),
 ]
 
 
@@ -252,7 +253,7 @@ BIAS_IMPLS = [
 @pytest.mark.parametrize(
     ("ppu17", "renamed"), [(True, True), (True, False), (False, True)]
 )
-def test_supports_bias_rejects_unified_v900(
+def test_supports_expert_bias_rejects_unified_v900(
     path: str, name: str, gated: bool, ppu17: bool, renamed: bool
 ) -> None:
     namespace = {

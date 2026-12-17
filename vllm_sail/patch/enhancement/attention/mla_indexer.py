@@ -137,6 +137,9 @@ def _ppu_paged_metadata(
         indices = None
     if metadata_extra is None:
         raise ValueError("SAIL paged DSA metadata requires indexer query head geometry")
+    # Upstream draft refresh passes schedule rows minus one. SAIL can use
+    # multiple rows per CU, so query the same active CU budget as the kernel.
+    num_sms = _ppu_deep_gemm.get_num_sms()
     schedule = _ppu_deep_gemm.get_paged_mqa_logits_metadata(
         context_lens, block_size, num_sms, metadata_extra, indices=indices
     )

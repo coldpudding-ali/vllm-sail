@@ -291,6 +291,7 @@ def test_humming_delegation_stages_canonical_parameters_and_preserves_loader_ali
     modules(
         "vllm.model_executor.layers.quantization.utils.humming",
         stage_moe_weights_for_humming=stage,
+        humming_moe_input_schema=lambda key: key,
         convert_to_humming_moe_kernel_format=convert,
     )
     oracle = (
@@ -311,6 +312,13 @@ def test_humming_delegation_stages_canonical_parameters_and_preserves_loader_ali
         )
         adapt = function(oracle, "convert_to_fp8_moe_kernel_format", {})
     else:
+        experts_cls = NS(
+            prepare_mxfp4_weights=function(
+                oracle.parent.parent / "experts/fused_humming_moe.py",
+                "HummingExpertsBase.prepare_mxfp4_weights",
+                {},
+            )
+        )
         original = function(
             oracle,
             "convert_weight_to_mxfp4_moe_kernel_format",
@@ -318,7 +326,6 @@ def test_humming_delegation_stages_canonical_parameters_and_preserves_loader_ali
                 "current_platform": NS(is_rocm=lambda: False),
                 "B12X_BACKENDS": (),
                 "Mxfp4MoeBackend": backend,
-                "_humming_input_schema": lambda key: key,
                 "_warn_on_humming_bf16_fallback": lambda layer, key: None,
             },
         )
@@ -335,7 +342,11 @@ def test_humming_delegation_stages_canonical_parameters_and_preserves_loader_ali
             result = adapt(experts_cls, layer, *canonical[:4], *inputs)
         else:
             result = adapt(
-                backend.HUMMING, layer, *canonical[:4], activation_key=activation
+                backend.HUMMING,
+                experts_cls,
+                layer,
+                *canonical[:4],
+                activation_quant_key=activation,
             )
             assert result[4:] == (None, None)
         for name in names:

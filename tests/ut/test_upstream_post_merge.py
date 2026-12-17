@@ -9260,7 +9260,6 @@ def test_canary_topic_pin_is_not_a_verified_control(tmp_path, canary_jobs):
     sha = _commit_repo_file(checkout, pin_path, proposed, "pin bump")
     (checkout / "scripts/ci").mkdir(parents=True)
     shutil.copy(post_merge.__file__, checkout / "scripts/ci")
-    shutil.copy(post_merge.DEFAULT_RELEASE_TAG_FILE, checkout / ".github")
     output = tmp_path / "output"
     env = {
         **os.environ,

@@ -600,14 +600,28 @@ def _resolve_gdn_prefill_backend(
         )
 
     if not current_platform.is_cuda():
-        # PPU MODIFICATION: begin
         return backend, "triton"
 
-    if current_platform.is_ppu():
-        if backend in ("pla", "auto") and _pla_prefill_supported(vllm_config):
-            return backend, "pla"
-        # PPU MODIFICATION: end
+    if envs.VLLM_BATCH_INVARIANT and backend not in ("auto", "triton", "flashinfer"):
+        # FLA and FlashInfer (without context parallelism) chunk each request on
+        # its own; CuteDSL is not covered.
+        logger.warning_once(
+            "VLLM_BATCH_INVARIANT=1 replaces the requested GDN prefill backend "
+            "'%s' with 'triton'.",
+            backend,
+        )
         return backend, "triton"
+
+    # PPU MODIFICATION: begin
+    if current_platform.is_ppu():
+        if (
+            not envs.VLLM_BATCH_INVARIANT
+            and backend in ("pla", "auto")
+            and _pla_prefill_supported(vllm_config)
+        ):
+            return backend, "pla"
+        return backend, "triton"
+    # PPU MODIFICATION: end
 
     supports_flashinfer = False
     supports_cutedsl = False

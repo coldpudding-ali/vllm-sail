@@ -2010,6 +2010,7 @@ def _marlin_boundary(modules, root, preloaded):
         capability=80,
         device_name="ppu",
         is_cuda=lambda: True,
+        is_cuda_alike=lambda: True,
         is_cpu=lambda: False,
         is_xpu=lambda: False,
         is_rocm=lambda: False,
@@ -2500,6 +2501,8 @@ def test_real_mp_constructor_and_weight_creation_preserve_non_marlin_selection(
             )
         },
     }
+    if awq:
+        function(path, "_partition_group_size", namespace)
     function(
         upstream_source_root
         / "vllm/model_executor/layers/quantization/utils/marlin_utils.py",
@@ -3010,6 +3013,7 @@ def _real_nvfp4_consumer_call(state, root, consumer, use_a16):
         key = key_type()
         key.dtype = object()
         provider.kInt8Static = object()
+        provider.kFp8StaticTensorSym = object()
         provider.QuantKey, provider.FP4_DTYPE = key_type, key.dtype
         function(path, "select_linear_kernel", provider.__dict__)
         provider.Shapes = lambda *args: args

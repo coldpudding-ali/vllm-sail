@@ -428,9 +428,7 @@ def test_mla_attention_spec_indexer_geometry_defaults_none(installed) -> None:
 
 @pytest.mark.requires_runtime
 @pytest.mark.parametrize("head_major", [False, True])
-def test_mla_attention_spec_merge_forwards_indexer_geometry(
-    installed, head_major
-) -> None:
+def test_mla_stage_projection_preserves_indexer_geometry(installed, head_major) -> None:
     from vllm.v1.kv_cache_interface import KVCacheGroup
 
     spec = _make_mla_spec(
@@ -441,8 +439,13 @@ def test_mla_attention_spec_merge_forwards_indexer_geometry(
         manager_config=None,
         block_size=spec.block_size,
     )
-    assert group.distinct_specs == (spec,)
-    assert group.kv_cache_specs["b"].indexer_q_head_dim == 128
+    assert set(group.kv_cache_specs.values()) == {spec}
+    stage = group.for_layers({"b"})
+    assert stage.layer_names == ["b"]
+    projected = stage.kv_cache_specs["b"]
+    assert (projected.indexer_n_head, projected.indexer_q_head_dim) == (64, 128)
+    assert projected.kv_head_major_slots is head_major
+    assert group.layer_names == ["a", "b"]
 
 
 @pytest.mark.requires_runtime
@@ -468,15 +471,16 @@ def test_mla_spec_dataclass_operations_preserve_indexer_geometry(installed, head
     from vllm.v1.kv_cache_interface import KVCacheGroup
 
     group = KVCacheGroup(
-        kv_cache_specs={"a": resized, "b": resized},
+        kv_cache_specs={"a": resized, "b": replace(resized)},
         manager_config=None,
         block_size=resized.block_size,
     )
-    (merged,) = group.distinct_specs
-    assert type(merged) is MLAAttentionSpec
-    assert (merged.indexer_n_head, merged.indexer_q_head_dim) == (64, 128)
+    (unique_spec,) = set(group.kv_cache_specs.values())
+    assert type(unique_spec) is MLAAttentionSpec
+    assert (unique_spec.indexer_n_head, unique_spec.indexer_q_head_dim) == (64, 128)
     assert all(
-        item.kv_head_major_slots is head_major for item in (same, resized, merged)
+        item.kv_head_major_slots is head_major
+        for item in (same, *group.kv_cache_specs.values())
     )
 
 

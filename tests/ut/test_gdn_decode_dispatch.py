@@ -120,6 +120,7 @@ def gdn_provider(modules, monkeypatch, upstream_source_root):
             self._fused_gdn_gated_rms_norm = None
             self.norm = NS(activation="silu")
             self.state_dtype = vllm_config.state_dtype
+            self.cache_config = NS(use_replayssm=False)
             self.speculative_config = vllm_config.speculative_config
             self.gdn_decode_kernel = env_module.VLLM_GDN_DECODE_KERNEL
             if self.gdn_decode_kernel == "cuda":
