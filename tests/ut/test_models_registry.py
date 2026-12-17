@@ -47,13 +47,24 @@ def fresh_models_package(monkeypatch: pytest.MonkeyPatch):
     return models_pkg
 
 
+class _RegistrationPlatform:
+    def __init__(self):
+        self.ppu = True
+
+    def is_ppu(self):
+        return self.ppu
+
+
 @pytest.fixture
 def fake_vllm(monkeypatch: pytest.MonkeyPatch) -> _RecordingRegistry:
     registry = _RecordingRegistry()
     module = types.ModuleType("vllm")
     module.__spec__ = importlib.util.spec_from_loader("vllm", loader=None)
     module.ModelRegistry = registry
+    platforms = types.ModuleType("vllm.platforms")
+    platforms.current_platform = _RegistrationPlatform()
     monkeypatch.setitem(sys.modules, "vllm", module)
+    monkeypatch.setitem(sys.modules, "vllm.platforms", platforms)
     return registry
 
 
@@ -68,6 +79,8 @@ EXPECTED_ARCHITECTURES = {
     "DeepseekV32MTPModel",
     "MiniMaxM3SparseForCausalLM",
     "MiniMaxM3SparseForConditionalGeneration",
+    "Inkling2ForConditionalGeneration",
+    "Inkling2LoopForConditionalGeneration",
 }
 
 
@@ -166,6 +179,43 @@ def test_register_model_registers_expected_architectures(
         registered["DSparkDraftModel"]
         == "vllm_sail.models.deepseek_v4.dspark:DSparkDeepseekV4ForCausalLM"
     )
+
+
+def test_inkling_overrides_do_not_replace_non_ppu_models(
+    fresh_models_package, fake_vllm
+):
+    sys.modules["vllm.platforms"].current_platform.ppu = False
+    originals = {
+        "Inkling2ForConditionalGeneration": "vllm.models.inkling2:Inkling2ForConditionalGeneration",
+        "Inkling2LoopForConditionalGeneration": "vllm.models.inkling2:Inkling2LoopForConditionalGeneration",
+    }
+    fake_vllm.models.update(originals)
+    models_pkg.register_model()
+    assert all(fake_vllm.models[arch] == target for arch, target in originals.items())
+    assert not set(originals).intersection(dict(fake_vllm.calls))
+
+
+def test_registration_before_ppu_predicates_preserves_native_inkling(
+    fresh_models_package, fake_vllm, monkeypatch
+):
+    monkeypatch.setattr(sys.modules["vllm.platforms"], "current_platform", object())
+    originals = {arch: f"native:{arch}" for arch in models_pkg._INKLING2_PPU_MODELS}
+    fake_vllm.models.update(originals)
+    models_pkg.register_model()
+    assert all(fake_vllm.models[arch] == target for arch, target in originals.items())
+    assert not set(originals).intersection(dict(fake_vllm.calls))
+
+
+def test_inkling_failure_restores_both_architecture_entries(
+    fresh_models_package, fake_vllm
+):
+    originals = {arch: f"existing:{arch}" for arch in models_pkg._INKLING2_PPU_MODELS}
+    fake_vllm.models.update(originals)
+    fake_vllm.fail_archs.add("Inkling2LoopForConditionalGeneration")
+    with pytest.raises(RuntimeError, match="restored the previous"):
+        models_pkg.register_model()
+    assert fake_vllm.models == originals
+    assert not models_pkg._registered
 
 
 def test_register_model_is_idempotent(
@@ -369,19 +419,29 @@ def real_registry():
 
 @pytest.mark.requires_runtime
 def test_registration_lands_in_real_registry(real_registry) -> None:
+    from vllm.platforms import current_platform
+
+    was_registered = models_pkg._registered
     models_pkg._registered = False
     previous = {arch: real_registry.models.get(arch) for arch in EXPECTED_ARCHITECTURES}
+    is_ppu = getattr(current_platform, "is_ppu", None)
+    expected = dict(models_pkg._PPU_MODELS)
+    if is_ppu is None or not is_ppu():
+        for arch in models_pkg._INKLING2_PPU_MODELS:
+            expected.pop(arch)
     try:
         models_pkg.register_model()
-        for arch, target in models_pkg._PPU_MODELS.items():
+        for arch, target in expected.items():
             module_name, class_name = target.split(":")
             registered = real_registry.models[arch]
             assert registered.module_name == module_name, arch
             assert registered.class_name == class_name, arch
+        for arch in models_pkg._INKLING2_PPU_MODELS.keys() - expected.keys():
+            assert real_registry.models.get(arch) is previous[arch]
     finally:
         for arch, old_model in previous.items():
             if old_model is None:
                 real_registry.models.pop(arch, None)
             else:
                 real_registry.models[arch] = old_model
-        models_pkg._registered = True
+        models_pkg._registered = was_registered

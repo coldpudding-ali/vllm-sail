@@ -55,8 +55,14 @@ def register() -> None:
         )
         from vllm_sail.models.deepseek_v4.quant_config import DeepseekV4FP8Config
         from vllm_sail.models.deepseek_v41.quant_config import DeepseekV41FP8Config
+        from vllm_sail.models.inkling2.quant_config import PPUInkling2MixedConfig
 
-        for config in (Fp8ToInt8Config, Fp8ToBf16Config, Bf16ToInt8Config):
+        for config in (
+            Fp8ToInt8Config,
+            Fp8ToBf16Config,
+            Bf16ToInt8Config,
+            PPUInkling2MixedConfig,
+        ):
             name = config.get_name()
             if name in QUANTIZATION_METHODS:
                 raise RuntimeError(f"Quantization method {name!r} already has an owner")

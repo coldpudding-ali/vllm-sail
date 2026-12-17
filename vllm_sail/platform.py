@@ -325,6 +325,13 @@ class PPUPlatform(NvmlCudaPlatform):
                 and quant_config.get_name() in ("mxfp4", "compressed-tensors")
             ):
                 mma_type = "fp4xfp4" if quant_config.get_name() == "mxfp4" else None
+            elif (
+                quant_config is not None
+                and quant_config.get_name() == "mxfp4"
+                and expert_dtype in ("fp4", "mxfp4")
+                and _is_glm_dsa_or_draft(vllm_config)
+            ):
+                mma_type = "fp4xfp4"
             elif step5_uses_int8_w8a8(vllm_config):
                 parallel = vllm_config.parallel_config
                 if parallel.enable_eplb or parallel.eplb_config.num_redundant_experts:
@@ -399,3 +406,15 @@ class PPUPlatform(NvmlCudaPlatform):
     def use_custom_allreduce(cls) -> bool:
         """PPU has no custom all-reduce kernel; use NCCL."""
         return False
+
+
+def _is_glm_dsa_or_draft(vllm_config):
+    """The GLM DSA draft shares its model type with other DeepSeek drafts."""
+    config = vllm_config.model_config.hf_text_config
+    model_type = getattr(config, "model_type", None)
+    if model_type == "glm_moe_dsa":
+        return True
+    if model_type != "deepseek_mtp":
+        return False
+    target = getattr(vllm_config.speculative_config, "target_model_config", None)
+    return target is not None and target.hf_text_config.model_type == "glm_moe_dsa"

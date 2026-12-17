@@ -2,10 +2,13 @@
 """Exercise the DeepseekV2MoE alias without importing a device runtime."""
 
 from types import SimpleNamespace as NS
+from unittest.mock import Mock
 
 import pytest
 
 from tests.support.modules import load_patch
+from tests.support.source import function
+from vllm_sail.utils.deep_gemm_mega import resolve_expert_dtype, step5_uses_int8_w8a8
 
 PATCH = "vllm_sail/patch/enhancement/models/glm_moe_dsa.py"
 RUNNER = "vllm_sail/models/glm_moe_dsa.py"
@@ -148,14 +151,19 @@ def runner(modules):
 
 @pytest.mark.parametrize("layer", [3, 78])
 @pytest.mark.parametrize("shared", [True, False])
-def test_dsa_uses_native_loader_prefix_and_scales_only_routing(runner, layer, shared):
+@pytest.mark.parametrize("method", ["compressed-tensors", "mxfp4"])
+def test_dsa_uses_native_loader_prefix_and_scales_only_routing(
+    runner, layer, shared, method
+):
     cls, kwargs, calls = runner
+    kwargs["quant_config"] = NS(get_name=lambda: method)
     if not shared:
         kwargs["shared_experts"] = None
     kwargs["prefix"] = f"model.layers.{layer}.mlp.experts"
     obj = cls(**kwargs)
     assert obj.experts is obj.routed_experts
     _, args, options = calls.pop()
+    assert args[-2] is kwargs["quant_config"]
     assert args[-1] == kwargs["prefix"]
     assert options == dict(
         ep_size=8, num_experts=256, experts_start_idx=160, external_shared=True
@@ -194,7 +202,7 @@ def test_shared_tp_reduction_excludes_routed_output(runner, sp):
     "key,value,match",
     [
         ("quant_config", None, "W8A8"),
-        ("quant_config", NS(get_name=lambda: "mxfp4"), "W8A8"),
+        ("quant_config", NS(get_name=lambda: "awq"), "W8A8"),
         ("gate", NS(e_score_correction_bias=None), "correction"),
         ("num_experts", 288, "geometry"),
         ("top_k", 4, "geometry"),
@@ -213,3 +221,66 @@ def test_dsa_rejects_incompatible_factory_arguments(runner, key, value, match):
     with pytest.raises(ValueError, match=match):
         cls(**kwargs)
     assert not calls
+
+
+@pytest.mark.parametrize(
+    "model,target,dtype,accepted",
+    [
+        ("glm_moe_dsa", None, "mxfp4", True),
+        ("glm_moe_dsa", None, "fp4", True),
+        ("deepseek_mtp", "glm_moe_dsa", "mxfp4", True),
+        ("glm_moe_dsa", None, "fp8", False),
+        ("deepseek_mtp", "deepseek_v32", "mxfp4", False),
+        ("deepseek_mtp", None, "mxfp4", False),
+        ("deepseek_v32", None, "mxfp4", False),
+    ],
+)
+def test_dsa_platform_mxfp4_scope(modules, model, target, dtype, accepted):
+    text = NS(
+        model_type=model,
+        expert_dtype=dtype,
+        hidden_size=6144,
+        moe_intermediate_size=2048,
+    )
+    config = NS(
+        kernel_config=NS(moe_backend=MEGA),
+        model_config=NS(hf_text_config=text),
+        parallel_config=NS(use_ubatching=False),
+        quant_config=NS(get_name=lambda: "mxfp4"),
+        compilation_config=NS(custom_ops=[]),
+        attention_config=NS(),
+        speculative_config=NS(
+            target_model_config=NS(hf_text_config=NS(model_type=target))
+        )
+        if target
+        else None,
+    )
+    check = Mock()
+    modules("vllm_sail.ops")
+    modules(
+        "torch",
+        device=lambda kind, index: (kind, index),
+        cuda=NS(current_device=lambda: 0),
+    )
+    modules(
+        "vllm_sail.utils.deep_gemm_mega",
+        check_mega_moe_supported=check,
+        resolve_expert_dtype=resolve_expert_dtype,
+        step5_uses_int8_w8a8=step5_uses_int8_w8a8,
+        mma_type_for_expert_dtype=Mock(
+            side_effect=AssertionError("unexpected fallback")
+        ),
+    )
+    source = "vllm_sail/platform.py"
+    namespace = {"logger": Mock(), "_retarget_dense_draft_backend": Mock()}
+    function(source, "_is_glm_dsa_or_draft", namespace)
+    apply_defaults = function(
+        source, "PPUPlatform.apply_config_platform_defaults", namespace
+    )
+    if accepted:
+        apply_defaults(None, config)
+        check.assert_called_once_with(("cuda", 0), 6144, 2048, "fp4xfp4")
+    else:
+        with pytest.raises(ValueError, match="expert_dtype"):
+            apply_defaults(None, config)
+        check.assert_not_called()

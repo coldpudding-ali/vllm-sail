@@ -92,8 +92,13 @@ models and frameworks:
 | --- | --- | --- | --- |
 | `prefill` | `single_node` or `multi_node` | Prefill-optimized layout (e.g., smaller TP width or multi-node TP × PP) | Single-node layouts must use local DP equal to global DP. Multi-node layouts use the launch rules below. |
 | `decode` | `single_node` (`nodes: 1`) | Decode-optimized single-node layout (e.g., TP8 with MTP / speculative decoding enabled) | None (effective local DP must equal global `--data-parallel-size`) |
+| `decode_ep` | `single_node` (`nodes: 1`) | Single-node TP+EP or DP+EP decode (e.g., GLM-5.3-Flash MegaMoE) | Enable `--enable-expert-parallel` and keep all ranks local. |
 | `decode_ep` | `multi_node_ep` (`nodes >= 2`) | Multi-node DP+EP decode layout (e.g., 4-node DP32+EP+MTP) | Must enable `--enable-expert-parallel`, wire `{master_addr}` in `--master-addr`, and wire `{node_rank}` in `--node-rank` (`--nnodes` must match `topology.nodes`; `{node_rank}` may additionally template `--data-parallel-rank` / `--data-parallel-start-rank`; for default internal-LB layouts where node 0 hosts the API server, launchers append `--headless` on non-zero node ranks, whereas `--data-parallel-hybrid-lb` runs an API server per node without `--headless` and `--data-parallel-external-lb` runs an API server per DP replica leader without `--headless`) |
 | `pd_prefill` + `pd_decode` | `pd_disagg` (paired roles `prefill` + `decode`) | Disaggregated prefill/decode pair using `--kv-transfer-config` | Must be declared as a pair covering identical `(variant, hardware)` targets with compatible `kv_connector` / transfer protocol and matching `kv_role` (`kv_producer` / `kv_consumer`); for `MooncakeConnector`, wire `{kv_ip}` via `VLLM_HOST_IP`, `{ib_devices}` via `kv_connector_extra_config.device_name`, and `{kv_port}` on `pd_prefill` via `VLLM_MOONCAKE_BOOTSTRAP_PORT` (embedded bootstrap) or `kv_connector_extra_config.bootstrap_server_address` (external bootstrap); `pd_decode` receives `remote_bootstrap_addr` per request from the PD proxy |
+
+Formal PPU PR preflight uses the base branch's trusted selector to read PR
+recipes. A new preset slot must land in the trusted selector before a recipe
+can use it.
 
 Specialized single-node slots already in use by existing recipes (`dp_ep_low_latency`,
 `prefill_long`, `eval_longctx`, `decode_nographs`, `tp8`) remain accepted for

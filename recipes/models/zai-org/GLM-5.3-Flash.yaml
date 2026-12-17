@@ -150,7 +150,38 @@ presets:
     env:
       VLLM_ENGINE_READY_TIMEOUT_S: "6000"
       VLLM_PROCESS_GROUP_TIMEOUT_M: "60"
+  decode_ep:
+    variants: [default, fp8, w8a8_int8]
+    doc_tier: optional
+    doc_label: EP + MegaMoE + MTP2
+    select:
+      features:
+        spec_decoding: true
+    args:
+      - --enable-expert-parallel
+      - --moe-backend
+      - deep_gemm_mega_moe
+    hardware_overrides:
+      zhenwu_m890:
+        topology:
+          kind: single_node
+          nodes: 1
+          devices_per_node: 8
+        remove_args:
+          - --tensor-parallel-size
+        args:
+          - --data-parallel-size
+          - "8"
+          - --all2all-backend
+          - deepep_low_latency
+          - --gpu-memory-utilization
+          - "0.95"
+        env:
+          VLLM_ENGINE_READY_TIMEOUT_S: "6000"
+          VLLM_PROCESS_GROUP_TIMEOUT_M: "60"
 notes: >-
   Default baseline preserves the 2-card Zhenwu M890 MXFP4 TP2 policy. Static
   catalog entries add M890 FP8 (TP4), Zhenwu 810E w8a8_int8 (TP16), standard
   prefill/decode slots with MTP speculative decoding, and single-node DP8+EP.
+  Select --preset decode_ep for DeepGEMM MegaMoE with MTP2 on Zhenwu
+  M890 (DP8+EP8, default or fp8) or Zhenwu 810E (TP16+EP16, w8a8_int8).

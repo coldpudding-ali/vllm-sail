@@ -67,6 +67,15 @@ _REQUIRED_PPU_MODELS: dict[str, str] = {
     "DeepseekV32MTPModel": "vllm.model_executor.models.deepseek_mtp:DeepSeekMTP",
 }
 
+_INKLING2_PPU_MODELS: dict[str, str] = {
+    "Inkling2ForConditionalGeneration": (
+        "vllm_sail.models.inkling2.model:PPUInkling2ForConditionalGeneration"
+    ),
+    "Inkling2LoopForConditionalGeneration": (
+        "vllm_sail.models.inkling2.model:PPUInkling2LoopForConditionalGeneration"
+    ),
+}
+
 #: Optional overrides may fail independently without disabling DeepSeek V4.
 _OPTIONAL_PPU_MODELS: dict[str, str] = {
     "MiniMaxM3SparseForCausalLM": (
@@ -78,7 +87,11 @@ _OPTIONAL_PPU_MODELS: dict[str, str] = {
 }
 
 #: Complete inventory used by tests and documentation tooling.
-_PPU_MODELS = {**_REQUIRED_PPU_MODELS, **_OPTIONAL_PPU_MODELS}
+_PPU_MODELS = {
+    **_REQUIRED_PPU_MODELS,
+    **_OPTIONAL_PPU_MODELS,
+    **_INKLING2_PPU_MODELS,
+}
 
 _registered = False
 
@@ -96,6 +109,14 @@ def register_model() -> None:
             "vLLM unavailable; cannot register required PPU models"
         ) from exc
 
+    from vllm.platforms import current_platform
+
+    required_models = dict(_REQUIRED_PPU_MODELS)
+    # Public registration can precede the PPU predicate patches.
+    is_ppu = getattr(current_platform, "is_ppu", None)
+    if is_ppu is not None and is_ppu():
+        required_models.update(_INKLING2_PPU_MODELS)
+
     registry_models = getattr(ModelRegistry, "models", None)
     if not isinstance(registry_models, dict):
         raise RuntimeError(
@@ -104,11 +125,9 @@ def register_model() -> None:
         )
 
     missing = object()
-    previous = {
-        arch: registry_models.get(arch, missing) for arch in _REQUIRED_PPU_MODELS
-    }
+    previous = {arch: registry_models.get(arch, missing) for arch in required_models}
     try:
-        for arch, target in _REQUIRED_PPU_MODELS.items():
+        for arch, target in required_models.items():
             ModelRegistry.register_model(arch, target)
             logger.info("Registered required PPU model %s -> %s", arch, target)
     except Exception as exc:

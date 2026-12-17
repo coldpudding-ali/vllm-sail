@@ -91,6 +91,27 @@ variants:
       - --tensor-parallel-size
       - "8"
     extra_env: {}
+  # GLM DSA MegaMoE requires compressed-tensors W8A8 experts.
+  fp8_channel:
+    label: W8A8-FP8
+    sources:
+      modelscope: T-HEAD/GLM-5.3-Quant-W-FP8-PerChannel-A-FP8-PerToken
+    precision: fp8_channel
+    hardware: zhenwu_m890
+    topology:
+      kind: single_node
+      nodes: 1
+      devices_per_node: 8
+    assets:
+      model: glm-5.3-fp8-channel
+      tokenizer: glm-5.3-fp8-channel
+    hf_model_id: T-HEAD/GLM-5.3-Quant-W-FP8-PerChannel-A-FP8-PerToken
+    golden_model_key: glm_5_3_fp8_channel
+    served_name: glm-5.3-fp8-channel
+    extra_args:
+      - --tensor-parallel-size
+      - "8"
+    extra_env: {}
 hardware_overrides:
   zhenwu_m890:
     extra_args: []
@@ -117,6 +138,27 @@ presets:
       features:
         spec_decoding: true
     args: []
+  dp_ep_low_latency:
+    variants: [fp8_channel]
+    doc_tier: optional
+    doc_label: DP8 + EP8 + MegaMoE + MTP2
+    remove_args:
+      - --tensor-parallel-size
+    select:
+      features:
+        spec_decoding: true
+    args:
+      - --data-parallel-size
+      - "8"
+      - --enable-expert-parallel
+      - --all2all-backend
+      - deepep_low_latency
+      - --moe-backend
+      - deep_gemm_mega_moe
+    env:
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+      VLLM_ENGINE_READY_TIMEOUT_S: "6000"
+      VLLM_PROCESS_GROUP_TIMEOUT_M: "60"
   decode_ep:
     hardware: zhenwu_m890
     topology:
@@ -210,7 +252,9 @@ notes: >-
   Hugging Face Hub access; upstream native fp8 zai-org/GLM-5.3 is publicly
   accessible), covering prefill (TP4/TP8 without MTP), single-node decode (TP8
   with MTP), 4-node DP32+EP decode_ep, and paired Mooncake
-  pd_prefill/pd_decode disaggregation presets. Tool-call and reasoning parsers
+  pd_prefill/pd_decode disaggregation presets. For single-node DP8+EP8 with
+  DeepGEMM MegaMoE and MTP2, select --variant fp8_channel --preset dp_ep_low_latency
+  with the T-HEAD channelwise FP8 checkpoint. Tool-call and reasoning parsers
   are unified on glm47, memory utilization is cleaned to 0.9 (with 0.95
   hardware override ready for Zhenwu 810E once public INT8 checkpoints are
   released), and prefix caching is policy-owned.

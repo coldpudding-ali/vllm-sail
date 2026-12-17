@@ -1,0 +1,60 @@
+schema_version: ppu-serving/v1
+meta:
+  title: Inkling 2 Mini
+  provider: Thinking Machines
+  architecture: moe
+  context_length: 1048576
+  tasks:
+    - text
+ppu:
+  framework: vllm
+  visibility: public
+  assets:
+    model: inkling2-mini-mxfp4-fp8
+    tokenizer: inkling2-mini-mxfp4-fp8
+  served_name: inkling2-m890
+  topology:
+    kind: single_node
+    nodes: 1
+    devices_per_node: 1
+model:
+  model_id: thinkingmachines/Inkling-2-Mini
+  base_args:
+    - --tensor-parallel-size
+    - "1"
+    - --tokenizer-mode
+    - inkling
+    - --reasoning-parser
+    - inkling
+    - --moe-backend
+    - ppu_deep_gemm
+variants:
+  default:
+    label: Mixed MXFP4-FP8 (W4A4)
+    precision: mxfp4_fp8
+    hardware: zhenwu_m890
+    doc_tier: ci_only
+  w4a16:
+    label: Mixed MXFP4-FP8 (W4A16)
+    precision: mxfp4_fp8
+    hardware: zhenwu_m890
+    doc_tier: ci_only
+    allow_shared_fields:
+      - assets
+      - hf_model_id
+      - golden_model_key
+      - served_name
+    extra_args:
+      - --moe-backend
+      - ppu_deep_gemm_w4a16
+notes: >-
+  These asset-map-only variants are omitted from the default public download
+  bundle until a compatible published export is available. Both require an
+  assets map binding inkling2-mini-mxfp4-fp8 to the mixed export: MXFP4 experts
+  in layers 0-19, channel-wise FP8 experts
+  in layers 20-23, and BF16 attention dense weights. The public model ID
+  identifies the original model, not a compatible mixed export; its
+  modelopt NVFP4/MXFP8 checkpoint is not supported by this adapter and no
+  conversion is performed at launch. W4A16 changes only the MXFP4 expert
+  activations to BF16; FP8 experts remain W8A8. No speculative decoding,
+  pipeline parallelism, LoRA, or multimodal qualification is advertised.
