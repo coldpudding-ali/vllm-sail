@@ -45,6 +45,7 @@ from vllm_sail.models.minimax_m3_msa.gating import (
     SailMSASelection,
     decide_from_config,
     decide_from_current_config,
+    sparse_plan_uniform_override,
 )
 
 logger = init_logger(__name__)
@@ -104,6 +105,12 @@ class MiniMaxM3SparseSailMSAMetadataBuilder(MiniMaxM3SparseMetadataBuilder):
         self.use_fp8_kv = self.selection.attend_fp8
         self._ops = require_sail_msa_ops()
         self._plans = PlanWorkspacePool()
+        # CSR opts into dynamic shared memory. Older runtimes may only
+        # expose the default per-block limit.
+        props = torch.cuda.get_device_properties(device)
+        self._smem_limit = getattr(
+            props, "shared_memory_per_block_optin", 0
+        ) or getattr(props, "shared_memory_per_block", 0)
 
     def build(
         self,
@@ -120,11 +127,12 @@ class MiniMaxM3SparseSailMSAMetadataBuilder(MiniMaxM3SparseMetadataBuilder):
         qsl_cpu = common_attn_metadata.query_start_loc_cpu[: num_reqs + 1]
         qo_lens = (qsl_cpu[1:] - qsl_cpu[:-1]).to(torch.int32)
         kv_lens = seq_lens[:num_reqs].cpu().to(torch.int32)
+        max_qo_len = max(int(qo_lens.max()), 1)
 
         device = plan_device(seq_lens)
         workspace = self._plans.get(
             num_tokens=int(qo_lens.sum()),
-            max_qo_len=max(int(qo_lens.max()), 1),
+            max_qo_len=max_qo_len,
             num_qo_heads=self.num_q_heads,
             num_kv_heads=self.num_kv_heads,
             kv_block_num=self.topk_blocks,
@@ -142,6 +150,9 @@ class MiniMaxM3SparseSailMSAMetadataBuilder(MiniMaxM3SparseMetadataBuilder):
             output_maxscore=False,
             causal=True,
             use_fp8_kvcache=self.use_fp8_kv,
+            qo_len_uniform_override=sparse_plan_uniform_override(
+                qo_lens, kv_lens, max_qo_len=max_qo_len, smem_limit=self._smem_limit
+            ),
             # Sparse rows attend at most topk_blocks pages, so one KV pass per
             # row needs no split; this also keeps the plan workspace minimal.
             num_kv_splits=1,

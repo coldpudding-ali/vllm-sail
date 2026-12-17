@@ -72,6 +72,30 @@ def kv_cache_is_fp8(cache_dtype: str | None) -> bool:
     return (cache_dtype or "").lower() in _FP8_KV_DTYPES
 
 
+def sparse_plan_uniform_override(
+    qo_lens: torch.Tensor,
+    kv_lens: torch.Tensor,
+    *,
+    max_qo_len: int,
+    smem_limit: int,
+) -> bool | None:
+    """Keep MSA's auto route unless the batch would overflow CSR shared memory."""
+    if max_qo_len <= 32:  # MSA already selects legacy for short queries.
+        return None
+
+    # MSA-for-sail 7feba71, build_k2q_csr.cu::launch_pipeline. Each warp
+    # packs two counters per int32. Shared prefixes count once per request.
+    rows = sum((length + PAGE_SIZE - 1) // PAGE_SIZE for length in kv_lens.tolist())
+    per_warp = 4 * ((rows + 1) // 2)
+    warps = 4
+    while warps > 1 and 2 * warps * per_warp > 228 * 1024:
+        warps //= 2
+    if warps * per_warp <= smem_limit:
+        return None
+    # Either boolean selects legacy. MSA checks it against the actual lengths.
+    return int(qo_lens.min()) == max_qo_len
+
+
 def is_minimax_m3(vllm_config) -> bool:
     """Whether ``vllm_config`` serves a MiniMax M3 target or draft model."""
     model_config = getattr(vllm_config, "model_config", None)

@@ -103,6 +103,50 @@ def harness(
     sys.modules.pop(_MODULE, None)
 
 
+@pytest.mark.parametrize(
+    ("queries", "expected"),
+    [
+        pytest.param([40] * 192, True, id="shared-prefix"),
+        pytest.param([1] * 191 + [33], False, id="mixed-prefill"),
+        pytest.param([32] * 192, None, id="short-queries"),
+        pytest.param([1] * 192, None, id="decode"),
+    ],
+)
+def test_sparse_plan_shared_prefix(harness: _Harness, queries, expected) -> None:
+    # 1,023 full cached pages plus one partial page per request. The CSR
+    # histogram needs 384 KiB even though all requests share the prefix.
+    override = harness.module.sparse_plan_uniform_override(
+        types.SimpleNamespace(min=lambda: min(queries)),
+        types.SimpleNamespace(tolist=lambda: [130_944 + q for q in queries]),
+        max_qo_len=max(queries),
+        smem_limit=256 * 1024,
+    )
+    assert override is expected
+
+
+@pytest.mark.parametrize(
+    ("kv_lens", "limit", "expected"),
+    [
+        pytest.param([100_000], 256 * 1024, None, id="single-long-prefill"),
+        pytest.param([131_072] * 128, 256 * 1024, None, id="exact-fit"),
+        # Round each request up separately. Rounding the sum would fit.
+        pytest.param([130_984] * 128 + [40], 256 * 1024, True, id="one-extra-page"),
+        # 8,192 pages fit with one warp, but MSA launches four (64 KiB).
+        pytest.param([131_072] * 8, 48 * 1024, True, id="four-warps"),
+    ],
+)
+def test_sparse_plan_shared_memory_limit(
+    harness: _Harness, kv_lens, limit, expected
+) -> None:
+    override = harness.module.sparse_plan_uniform_override(
+        types.SimpleNamespace(min=lambda: 40),
+        types.SimpleNamespace(tolist=lambda: kv_lens),
+        max_qo_len=40,
+        smem_limit=limit,
+    )
+    assert override is expected
+
+
 def test_890p_fp8_defaults_select_fp8_trio(harness: _Harness) -> None:
     if harness.capability != (8, 9):
         pytest.skip("890P-only default")
