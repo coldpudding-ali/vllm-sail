@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Dependency-free normalization for PPU V4.1 mixed-precision exports."""
+"""Dependency-free normalization for PPU DeepSeek V4 and V4.1 exports."""
 
 import re
 
@@ -61,10 +61,14 @@ def normalize_expert_dtype(vllm_config):
     for model in configs:
         for attr in ("hf_config", "hf_text_config"):
             hf = getattr(model, attr, None)
-            if getattr(hf, "model_type", None) not in (
-                "deepseek_v41",
-                "deepseek_v41_text",
-            ):
+            model_type = getattr(hf, "model_type", None)
+            # Several model families share deepseek_mtp. Match the V4
+            # architecture used by DeepseekV4FP8Config for the draft.
+            if model_type == "deepseek_mtp":
+                architectures = getattr(hf, "architectures", None) or ()
+                if "DeepSeekV4MTPModel" not in architectures:
+                    continue
+            elif model_type not in ("deepseek_v4", "deepseek_v41", "deepseek_v41_text"):
                 continue
             quant = getattr(hf, "quantization_config", None) or {}
             if quant.get("quant_method") == "mxfp4" and quant.get(
