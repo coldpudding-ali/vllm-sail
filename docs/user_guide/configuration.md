@@ -575,13 +575,15 @@ CUDA graphs to `PIECEWISE`. Use `VLLM_SAIL_MINIMAX_M3_MSA_INDEXER_TRITON=1` or
 Triton; see
 [MiniMax M3 SAIL MSA variables](https://github.com/vllm-project/vllm-sail/wiki/Runtime-Environment-Variables#minimax-m3-sail-msa).
 
-CSR prefill reads vLLM's interleaved paged K/V cache directly. If the batch
-exceeds the device's per-block shared memory limit for CSR, vLLM SAIL uses
-the legacy MSA planner for that step. Shared prefix pages count once per
-request toward this limit. Use an MSA wheel
-built with [MSA-for-sail #21](https://github.com/t-head/MSA-for-sail/pull/21)
-or later. With an older CSR wheel, set
+Use MSA-for-sail
+[`0.1.1+v0.1.2`](https://github.com/t-head/MSA-for-sail/blob/371e7032f375fb0baa068d4d8a1307c83a287510/CHANGELOG.md#L3-L10)
+or later for CSR prefill to read vLLM's interleaved paged K/V cache directly.
+With older versions, set
 `VLLM_SAIL_MINIMAX_M3_MSA_ATTEND_TRITON=1` to use Triton for sparse attention.
+
+If a batch exceeds the device's per-block shared memory limit for CSR,
+vLLM SAIL uses the legacy MSA planner for that step. Shared prefix pages
+count once per request toward this limit.
 
 ### Step-5 DSA
 
