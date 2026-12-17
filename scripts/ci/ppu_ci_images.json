@@ -1,4 +1,4 @@
 {
   "schema": 1,
-  "runtime_image": "download.t-head.cn/docker_test/vllm:v0.34.0-20261203-9958287"
+  "runtime_image": "download.t-head.cn/docker_test/vllm:latest-20261216-5457692-source"
 }
