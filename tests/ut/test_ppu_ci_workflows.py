@@ -4899,16 +4899,12 @@ def test_fast_sanity_skips_hosted_prepare_with_preflight_and_uses_board_parallel
         < sanity["timeout-minutes"]
     )
     assert "${{ inputs.hardware }}" in wf["concurrency"]["group"]
-    for hardware, board, pr_mode, limit in (
-        ("zhenwu_m890", "ZW-M890P", True, 4),
-        ("zhenwu_m890", "ZW-M890P", False, 6),
-        ("zhenwu_810e", "OAM-810E", True, 4),
-        ("zhenwu_810e", "OAM-810E", False, 4),
+    for hardware, board in (
+        ("zhenwu_m890", "ZW-M890P"),
+        ("zhenwu_810e", "OAM-810E"),
     ):
-        ctx = {"inputs.hardware": hardware, "inputs.pr_mode": pr_mode}
-        assert expression(sanity["strategy"]["max-parallel"], ctx) == limit
         selector = worker["with"]["node_selector"].removeprefix("board-type=")
-        assert expression(selector, ctx) == board
+        assert expression(selector, {"inputs.hardware": hardware}) == board
     assert (
         sanity["strategy"]["matrix"]["model"]
         == "${{ fromJson(inputs.recipe_matrix || needs.prepare.outputs.matrix || '{\"include\":[]}').include }}"

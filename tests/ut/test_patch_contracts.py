@@ -779,6 +779,15 @@ def test_every_unresolved_installation_has_a_feature_contract():
             "module_name",
             "name",
         ),
+        # Loaded consumer aliases of the ShareGPT fixed input_len patch; the
+        # install targets and every rebound alias are asserted in
+        # test_sharegpt_input_len.py.
+        (
+            "patch/enhancement/sharegpt_input_len.py",
+            "_rebind_consumer_aliases",
+            "module_name",
+            "symbol",
+        ),
         # Supply the unsupported CuTeDSL export without importing its optional
         # dependencies. test_minimax_m3_ops.py exercises the package export.
         ("patch/enhancement/models/minimax_m3_ops.py", "install"),

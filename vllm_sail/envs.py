@@ -50,6 +50,8 @@ if TYPE_CHECKING:
     VLLM_SAIL_FORCE_MOE_WNA16_CUDA: bool = False
     VLLM_SAIL_ENABLE_MOE_MARLIN: bool = False
     VLLM_SAIL_MEGA_MOE_MMA_TYPE: str = "fp8xfp4"
+    VLLM_SAIL_DISABLE_MEGA_GATE: bool = False
+    VLLM_SAIL_MEGA_GATE_VERBOSE: bool = True
     VLLM_SAIL_STEP5_MEGA_MOE_OVERLAP: bool = True
     VLLM_SAIL_STEP5_TP_DENSE_FFN: bool = False
     VLLM_SAIL_MEGA_MOE_ULTRA_EP: bool = False
@@ -643,6 +645,18 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
             "Activation precision for DeepGEMM MegaMoE MXFP4 routed experts "
             "(`fp4xfp4`=W4A4, `fp8xfp4`=W4A8, `bf16xfp4`=W4A16)."
         ),
+    ),
+    _bool_spec(
+        "VLLM_SAIL_DISABLE_MEGA_GATE",
+        section="Qwen4Exp",
+        default=False,
+        description="Use the standard softmax top-k router for Qwen4Exp MegaMoE.",
+    ),
+    _bool_spec(
+        "VLLM_SAIL_MEGA_GATE_VERBOSE",
+        section="Qwen4Exp",
+        default=True,
+        description="Log the MegaGate or fallback router selected for Qwen4Exp MegaMoE.",
     ),
     # Disable the PPU Mega mHC kernel so the upstream TileLang mHC path takes
     # over. The A/B baseline for bisecting mHC regressions: the two paths

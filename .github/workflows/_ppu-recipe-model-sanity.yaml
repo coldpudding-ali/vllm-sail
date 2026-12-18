@@ -271,7 +271,7 @@ jobs:
     timeout-minutes: ${{ inputs.selected_matrix != '' && 370 || 350 }}
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: ${{ inputs.hardware == 'zhenwu_810e' && 2 || (inputs.light_perf && 8 || 6) }}
       matrix:
         model: ${{ fromJson(needs.prepare.outputs.matrix).include }}
     defaults:

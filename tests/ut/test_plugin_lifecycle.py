@@ -57,6 +57,36 @@ def test_platform_hook_bootstraps_empty_vllm_before_flash_attention(
     assert events == ["native", "flash"]
 
 
+def test_platform_hook_arms_bench_cli_patch_installation(monkeypatch) -> None:
+    """Bench client commands must install patches before parsing args."""
+    events: list[str] = []
+    bench_main = _module("vllm.entrypoints.cli.benchmark.main")
+
+    class BenchmarkSubcommand:
+        def subparser_init(self, subparsers):
+            events.append("subparser_init")
+            return "parser"
+
+    bench_main.BenchmarkSubcommand = BenchmarkSubcommand
+    monkeypatch.setitem(sys.modules, bench_main.__name__, bench_main)
+    monkeypatch.setattr(sys, "argv", ["vllm", "bench", "serve"])
+    monkeypatch.setattr(vllm_sail, "_SHIMS_INSTALLED", True)
+    monkeypatch.setattr(vllm_sail, "_BENCH_CLI_HOOK_INSTALLED", False)
+
+    import vllm_sail.patch as patch_pkg
+    from vllm_sail.patch.utils import PATCH_REGISTRY
+
+    count = len(PATCH_REGISTRY)
+    monkeypatch.setattr(patch_pkg, "install", lambda: events.append("patch"))
+    try:
+        assert vllm_sail.register() == "vllm_sail.platform.PPUPlatform"
+        assert BenchmarkSubcommand().subparser_init("subparsers") == "parser"
+        assert events == ["patch", "subparser_init"]
+        assert vllm_sail.register() == "vllm_sail.platform.PPUPlatform"
+    finally:
+        del PATCH_REGISTRY[count:]
+
+
 @pytest.fixture
 def general_hook(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     for name in dir(envs):
