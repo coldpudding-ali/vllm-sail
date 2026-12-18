@@ -167,11 +167,6 @@ variants:
 presets:
   prefill:
     variant_overrides:
-      default: &m890_prefill
-        remove_args:
-          - --distributed-timeout-seconds
-          - --cpu-distributed-timeout-seconds
-      mxfp4_fp8: *m890_prefill
       # Keep the reviewed 810E accuracy configuration separate from TP8 serving.
       w8a8_int8:
         env:
@@ -185,8 +180,6 @@ presets:
       - "0.9"
     remove_args: &int8_defaults
       - --kv-cache-dtype
-      - --distributed-timeout-seconds
-      - --cpu-distributed-timeout-seconds
   decode:
     variants: [default, mxfp4_fp8, bf16, w8a8_int8]
     remove_args:
@@ -300,9 +293,6 @@ presets:
       VLLM_DISAGGREGATION_MODE: decode
     hardware_overrides:
       zhenwu_m890:
-        remove_args:
-          - --distributed-timeout-seconds
-          - --cpu-distributed-timeout-seconds
         args: *tp8_ep
         json_args:
           --compilation-config:

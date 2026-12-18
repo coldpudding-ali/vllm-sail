@@ -115,9 +115,6 @@ presets:
   tp8:
     variants: [w8a8_int8]
     doc_section: prefill
-    remove_args:
-      - --distributed-timeout-seconds
-      - --cpu-distributed-timeout-seconds
     args: *tp8_prefill
   decode: &dp8_decode
     remove_args:

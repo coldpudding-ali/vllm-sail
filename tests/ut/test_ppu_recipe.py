@@ -839,6 +839,8 @@ def test_minimax_quantized_serving_presets(model, variant) -> None:
 
     prefill_config = resolve("tp8" if int8 else "prefill")
     prefill = _flag_values(prefill_config["flags"])
+    assert prefill["--distributed-timeout-seconds"] == "3600"
+    assert prefill["--cpu-distributed-timeout-seconds"] == "3600"
     assert prefill["--tensor-parallel-size"] == "8"
     if flash and not int8:
         assert "--enable-expert-parallel" in prefill
@@ -853,13 +855,14 @@ def test_minimax_quantized_serving_presets(model, variant) -> None:
         assert prefill["--max-model-len"] == "auto"
         assert prefill["--max-num-batched-tokens"] == "32768"
     if int8:
-        assert "--distributed-timeout-seconds" not in prefill
         assert prefill["--gpu-memory-utilization"] == "0.9"
 
     for preset in ("decode", "pd_prefill", "pd_decode"):
         resolved = resolve(preset)
         flags = _flag_values(resolved["flags"])
         env = resolved["server_env"]
+        assert flags["--distributed-timeout-seconds"] == "3600"
+        assert flags["--cpu-distributed-timeout-seconds"] == "3600"
         assert flags["--max-model-len"] == "auto"
         assert "--moe-backend" not in flags
         if flash and variant == "default" and preset in ("decode", "pd_decode"):
