@@ -261,3 +261,20 @@ def lookup(self, indices, out, background=False):
         "vllm.models.deepseek_v41.common.engram.ParallelEngramEmbedding.lookup"
     ]
     return original(self, indices, out, background)
+
+
+@patch(
+    _FACTORY,
+    reason="Serialize large M890 host lookups before decoder compute.",
+    remove_when="Upstream provides an M890 inline lookup threshold.",
+)
+@cache
+def _engram_lookup_thresholds(device):
+    original = getattr(_engram_lookup_thresholds, PATCH_MARKER)[
+        f"{_FACTORY}._engram_lookup_thresholds"
+    ]
+    sort_rows, inline_tokens = original(device)
+    # The tensor's visible CUDA ordinal can differ from vLLM's logical ID.
+    if current_platform.is_ppu() and "M890" in torch.cuda.get_device_name(device):
+        return sort_rows, 4096
+    return sort_rows, inline_tokens

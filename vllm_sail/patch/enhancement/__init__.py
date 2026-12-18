@@ -44,6 +44,7 @@ from vllm_sail.patch.enhancement import deepseek_v41_fused_layout  # noqa: F401
 from vllm_sail.patch.enhancement import simulated_router_graphs
 from vllm_sail.patch.enhancement import mxfp4
 from vllm_sail.patch.enhancement import step5_kv_transfer_mooncake
+from vllm_sail.patch.enhancement import sharegpt_input_len
 from vllm_sail.patch.enhancement import residual  # noqa: F401
 
 # Leaf-style modules (like residual/): define their replacements without vLLM
@@ -64,6 +65,7 @@ mega_moe.install()
 mxfp4.install()
 step5_kv_transfer_mooncake.install()
 simulated_router_graphs.install()
+sharegpt_input_len.install()
 
 # After generic quantization adapters, before runtime calls consume tuned configs.
 from vllm_sail.patch.enhancement import triton_moe  # noqa: F401

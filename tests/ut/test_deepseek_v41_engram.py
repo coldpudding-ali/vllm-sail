@@ -1,11 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """PPU channelwise Engram storage and factory contracts."""
 
+from collections import namedtuple
 from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, call
 
 import pytest
 
 from tests.support.modules import load_patch
+from tests.support.source import function
+
+Device = namedtuple("Device", "index")
+ENGRAM_PATCH = "vllm_sail/patch/enhancement/models/deepseek_v41_engram.py"
 
 
 @pytest.mark.parametrize("offload", [False, True])
@@ -80,7 +86,8 @@ def test_engram_channelwise_storage_keeps_real_fp32_scales(modules, offload, use
         peer_embedding._allocate_weights()
 
 
-def test_engram_factory_keeps_offload_and_original_layouts(modules):
+@pytest.fixture
+def patched_engram(modules):
     platform = SimpleNamespace(ppu=True)
     config = SimpleNamespace(
         model_config=SimpleNamespace(
@@ -96,10 +103,16 @@ def test_engram_factory_keeps_offload_and_original_layouts(modules):
     modules(
         "vllm.platforms",
         current_platform=SimpleNamespace(
-            is_ppu=lambda: platform.ppu, is_device_capability=lambda cap: False
+            is_ppu=lambda: platform.ppu,
+            is_device_capability=lambda cap: False,
         ),
     )
-    modules("torch", int8="int8")
+    cuda = SimpleNamespace(
+        get_device_name=Mock(
+            side_effect=lambda device: "PPU-ZW810E" if device.index == 1 else "ZW-M890P"
+        )
+    )
+    modules("torch", int8="int8", cuda=cuda)
     modules("vllm_sail.models.deepseek_v41.config", int8_w8a8_enabled=lambda: False)
     modules(
         "vllm.triton_utils",
@@ -122,30 +135,130 @@ def test_engram_factory_keeps_offload_and_original_layouts(modules):
     kernel = modules(
         "vllm.models.deepseek_v41.common.engram",
         _engram_lookup_kernel=lambda: None,
+        _engram_lookup_thresholds=lambda device: (123, None),
         ParallelEngramEmbedding=type("Embedding", (), {"lookup": lambda *args: None}),
     )
-    path = "vllm_sail/patch/enhancement/models/deepseek_v41_engram.py"
-    patch = load_patch(path)
+    original_thresholds = kernel._engram_lookup_thresholds
+    patch = load_patch(ENGRAM_PATCH)
+    cuda.get_device_name.assert_not_called()
     assert factory.Engram._create_embedding is patch._create_embedding
     assert kernel._engram_lookup_kernel is patch._engram_lookup_kernel
+    assert kernel._engram_lookup_thresholds is patch._engram_lookup_thresholds
+    marker = getattr(patch._engram_lookup_thresholds, patch.PATCH_MARKER)
+    assert marker[f"{patch._FACTORY}._engram_lookup_thresholds"] is original_thresholds
     marker = getattr(patch._create_embedding, patch.PATCH_MARKER)
     assert marker[f"{patch._FACTORY}.Engram._create_embedding"] is original_factory
+    return kernel, platform, calls, original
+
+
+@pytest.mark.parametrize(
+    "assigned, visible, index",
+    [
+        ([5], range(6), 5),  # cuda:5 is outside the logical ID range.
+        ([5, 2], [2, 5], 1),  # Logical ID 1 would select the 810E.
+    ],
+)
+def test_m890_thresholds_use_visible_device(
+    patched_engram, modules, assigned, visible, index
+):
+    kernel, *_ = patched_engram
+    names = {5: "ZW-M890P", 2: "PPU-ZW810E"}
+    platform = modules("vllm.platforms").current_platform
+    platform.get_device_name = lambda logical: names[assigned[logical]]
+    get_name = modules("torch").cuda.get_device_name
+    get_name.side_effect = lambda device: names[visible[device.index]]
+
+    device = Device(index)
+    assert kernel._engram_lookup_thresholds(device) == (123, 4096)
+    assert kernel._engram_lookup_thresholds(device) == (123, 4096)
+    get_name.assert_called_once_with(device)
+
+
+def test_engram_factory_keeps_offload_and_original_layouts(patched_engram, modules):
+    kernel, platform, calls, original = patched_engram
+    assert kernel._engram_lookup_thresholds(Device(0)) == (123, 4096)
+    assert kernel._engram_lookup_thresholds(Device(None)) == (123, 4096)
+    assert kernel._engram_lookup_thresholds(Device(1)) == (123, None)
+
     layout = SimpleNamespace(
         layer_ids=[1, 14],
         num_embeddings=[10, 20],
         head_dim=256,
         primes=[[(4, 6)], [(8, 12)]],
     )
-    embedding = Engram()
+    embedding = kernel.Engram()
     assert embedding._create_embedding(layout, 0) is original
     embedding._create_embedding(layout, 1)
     assert calls == [
         ((20, 256, (8, 12)), {"cpu_offload": True, "dp_shared_memory": False})
     ]
     platform.ppu = False
+    kernel._engram_lookup_thresholds.cache_clear()
+    get_name = modules("torch").cuda.get_device_name
+    get_name.reset_mock()
+    assert kernel._engram_lookup_thresholds(Device(0)) == (123, None)
+    get_name.assert_not_called()
     assert embedding._create_embedding(layout, 1) is original
     with pytest.raises(RuntimeError, match="already patched"):
-        load_patch(path)
+        load_patch(ENGRAM_PATCH)
+
+
+@pytest.mark.upstream_source
+@pytest.mark.parametrize(
+    "tokens, background",
+    [
+        ((4095,), True),
+        ((4096,), False),
+        ((0,), True),
+        ((4095, 4095), True),
+        ((4095, 4096), False),
+        ((0, 0), True),
+        ((0, 4096), False),
+    ],
+)
+def test_m890_prefetch_uses_local_or_dp_max_tokens(
+    upstream_source_root, patched_engram, tokens, background
+):
+    kernel, *_ = patched_engram
+    counts = SimpleNamespace(max=lambda: max(tokens))
+    dp = SimpleNamespace(num_tokens_across_dp_cpu=counts) if len(tokens) > 1 else None
+    context = SimpleNamespace(dp_metadata=dp)
+    current = object()
+    cuda = SimpleNamespace(current_stream=lambda: current)
+    prefetch = function(
+        upstream_source_root / "vllm/models/deepseek_v41/common/engram.py",
+        "Engram._start_prefetch",
+        dict(
+            torch=SimpleNamespace(cuda=cuda),
+            is_forward_context_available=lambda: True,
+            get_forward_context=lambda: context,
+            _engram_lookup_thresholds=kernel._engram_lookup_thresholds,
+        ),
+    )
+    for local_tokens in tokens:
+        # One call history checks synchronization, stream scope and event order.
+        trace = MagicMock()
+        cuda.stream = trace.stream
+        layer, hashes = trace.layer, trace.hashes
+        hashes.shape, hashes.device = (local_tokens,), Device(0)
+        rows = object()
+        prefetch(layer, hashes, rows)
+        if background:
+            stream = layer._prefetch_stream
+            assert trace.mock_calls == [
+                call.layer._prefetch_stream.wait_stream(current),
+                call.hashes.record_stream(stream),
+                call.stream(stream),
+                call.stream().__enter__(),
+                call.layer.embed_tokens.lookup(hashes, rows, background=True),
+                call.stream().__exit__(None, None, None),
+                call.layer._prefetch_done.record(stream),
+            ]
+        else:
+            assert trace.mock_calls == [
+                call.layer.embed_tokens.lookup(hashes, rows),
+                call.layer._prefetch_done.record(current),
+            ]
 
 
 @pytest.fixture

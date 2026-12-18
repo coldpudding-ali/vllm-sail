@@ -44,6 +44,60 @@ _SHIMS_INSTALLED = False
 _PATCHES_APPLIED = False
 _REGISTRIES_APPLIED = False
 _MODELS_REGISTERED = False
+_BENCH_CLI_HOOK_INSTALLED = False
+
+
+def _install_bench_cli_patch_hook() -> None:
+    """Install patches before ``vllm bench`` builds its subcommand parsers.
+
+    ``vllm bench serve`` is a client-only process: it never constructs
+    ``EngineArgs`` or a worker, so vLLM never calls ``load_general_plugins()``
+    there. The CLI resolves the platform (calling :func:`register`) before it
+    imports the bench subcommand modules, so wrapping ``subparser_init`` gives
+    the benchmark patches a chance to install before those modules bind
+    upstream dataset helpers by value.
+    """
+    global _BENCH_CLI_HOOK_INSTALLED
+    if _BENCH_CLI_HOOK_INSTALLED:
+        return
+
+    import functools
+    import sys
+
+    if sys.argv[1:2] != ["bench"]:
+        return
+
+    benchmark_main = sys.modules.get("vllm.entrypoints.cli.benchmark.main")
+    if benchmark_main is None:
+        return
+    subcommand = getattr(benchmark_main, "BenchmarkSubcommand", None)
+    original = getattr(subcommand, "subparser_init", None)
+    if not callable(original):
+        return
+
+    from vllm_sail.patch.utils import patch
+
+    @functools.wraps(original)
+    def subparser_init(self, subparsers):
+        import vllm_sail.patch as patch_pkg
+
+        patch_pkg.install()
+        return original(self, subparsers)
+
+    patch(
+        "vllm.entrypoints.cli.benchmark.main",
+        "BenchmarkSubcommand.subparser_init",
+        reason=(
+            "vllm bench serve is a client-only process that never calls "
+            "load_general_plugins(); the ShareGPT input_len patch must be "
+            "installed before bench subcommands bind dataset helpers."
+        ),
+        remove_when=(
+            "vllm bench CLI calls load_general_plugins() before building bench "
+            "subcommand parsers, or benchmarks no longer need runtime patches."
+        ),
+    )(subparser_init)
+    _BENCH_CLI_HOOK_INSTALLED = True
 
 
 def register() -> str:
@@ -74,6 +128,7 @@ def register() -> str:
         _install_fa_shim()
         _SHIMS_INSTALLED = True
 
+    _install_bench_cli_patch_hook()
     return "vllm_sail.platform.PPUPlatform"
 
 

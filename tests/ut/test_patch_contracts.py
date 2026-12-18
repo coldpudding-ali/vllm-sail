@@ -779,6 +779,15 @@ def test_every_unresolved_installation_has_a_feature_contract():
             "module_name",
             "name",
         ),
+        # Loaded consumer aliases of the ShareGPT fixed input_len patch; the
+        # install targets and every rebound alias are asserted in
+        # test_sharegpt_input_len.py.
+        (
+            "patch/enhancement/sharegpt_input_len.py",
+            "_rebind_consumer_aliases",
+            "module_name",
+            "symbol",
+        ),
         # Supply the unsupported CuTeDSL export without importing its optional
         # dependencies. test_minimax_m3_ops.py exercises the package export.
         ("patch/enhancement/models/minimax_m3_ops.py", "install"),
@@ -915,6 +924,41 @@ def test_declared_targets_and_calls_fit_pinned_source(upstream_source_root):
     hooks.extend(registry_alias_hooks(hooks))
     problems = target_problems(upstream_source_root, hooks)
     assert not problems, "\n".join(problems)
+
+
+@pytest.mark.upstream_source
+@pytest.mark.parametrize(
+    "name,signature,expression",
+    [
+        (
+            "_bin",
+            ("x", "top", "scale", "BINS"),
+            "tl.minimum((top - x) * scale, BINS - 1.0).to(tl.int32)",
+        ),
+        (
+            "_span_bin",
+            ("x", "top", "floor", "scale", "BINS"),
+            "tl.where(x > top, -1, tl.where(x >= floor, b, BINS + 1))",
+        ),
+    ],
+)
+def test_sparse_topk_topp_upstream_bin_contract(
+    upstream_source_root, name, signature, expression
+):
+    source = upstream_source_root / "vllm/v1/sample/ops/topk_topp_triton.py"
+    node = definition(source, name)
+    assert tuple(arg.arg for arg in node.args.args) == signature
+    annotation = node.args.args[-1].annotation
+    assert annotation is not None and ast.unparse(annotation) == "tl.constexpr"
+    # The patch inherits the open last bin, inclusive span floor, and the
+    # (-1, BINS + 1) sentinels. Fingerprinting _histogram alone cannot catch
+    # changes to these separate definitions. Compare ASTs, not formatting.
+    body = node.body[1:] if ast.get_docstring(node) is not None else node.body
+    setup = "b = _bin(x, top, scale, BINS)\n" if name == "_span_bin" else ""
+    expected = ast.parse(f"{setup}return {expression}").body
+    assert [ast.dump(stmt) for stmt in body] == [ast.dump(stmt) for stmt in expected], (
+        f"{name} changed; re-review the M890 sparse histogram's binning contract"
+    )
 
 
 @pytest.mark.upstream_source

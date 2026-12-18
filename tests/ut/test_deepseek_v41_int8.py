@@ -238,6 +238,7 @@ def installed(monkeypatch, patch_utils_module):
         BASE + ".common.engram",
         ParallelEngramEmbedding=Embedding,
         _engram_lookup_kernel=operation("engram_kernel_upstream"),
+        _engram_lookup_thresholds=lambda device: (None, None),
     )
     q, k, store, gather = [
         operation(name)
@@ -301,6 +302,8 @@ def installed(monkeypatch, patch_utils_module):
         return loaded
 
     contract = load(PLUGIN + ".config", "vllm_sail/models/deepseek_v41/config.py")
+    # Bind the selector's lazy import to this fixture's config, even if cached.
+    load(PLUGIN + ".kv_mode", "vllm_sail/models/deepseek_v41/kv_mode.py")
 
     def resolve():
         # Mirror DeepseekV41ForCausalLM.__init__: decide once at construction.

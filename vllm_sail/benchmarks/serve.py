@@ -721,6 +721,9 @@ async def benchmark(
 
 
 def main():
+    from vllm_sail.patch import install as install_patches
+
+    install_patches()
     parser = FlexibleArgumentParser(description=__doc__)
     _serve.add_cli_args(parser)
     parser.add_argument(

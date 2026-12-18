@@ -169,6 +169,7 @@ def test_dense_leaf_is_lazy_and_category_installs_it(constructor, modules):
         "step5_qknorm_rope_cache",
         "step5_small_kernels",
         "step5_swa_decode",
+        "topk_topp_sparse_histogram",
     ):
         modules("vllm_sail.patch.performance." + name, install=lambda: None)
     load_patch("vllm_sail/patch/performance/__init__.py")
