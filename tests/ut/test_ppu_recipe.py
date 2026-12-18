@@ -862,7 +862,12 @@ def test_minimax_quantized_serving_presets(model, variant) -> None:
         env = resolved["server_env"]
         assert flags["--max-model-len"] == "auto"
         assert "--moe-backend" not in flags
-        assert "--max-num-batched-tokens" not in flags
+        if flash and variant == "default" and preset in ("decode", "pd_decode"):
+            assert flags["--max-num-seqs"] == "256"
+            assert flags["--max-num-batched-tokens"] == "2048"
+        else:
+            assert "--max-num-seqs" not in flags
+            assert "--max-num-batched-tokens" not in flags
         spec = json.loads(flags["--speculative-config"])
         assert spec["attention_backend"] == "FLASH_ATTN"
         if flash:
