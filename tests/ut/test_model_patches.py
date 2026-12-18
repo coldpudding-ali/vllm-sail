@@ -76,8 +76,9 @@ EXPECTED_MODULES = {
     "qwen3_fused_quant",
     "qwen3_moe",
     "qwen3_next",
-    "qwen4_exp_mega_moe",
     "qwen4_exp_cutedsl",
+    "qwen4_exp_mega_moe",
+    "qwen4_exp_mega_moe_block",
     "qwen4_exp_qsa",
     "qwen4_exp_qsa_fp4",
     "step5_dsa_backend",
@@ -508,6 +509,26 @@ def test_all_model_patches_land(installed_model_patches) -> None:
             getattr(installed, "__wrapped__", None), PATCH_MARKER, None
         )
         assert marker_source is not None or record.was_missing, record.target
+
+
+@pytest.mark.requires_runtime
+@pytest.mark.ppu
+def test_qwen4_exp_mega_moe_block_installation(installed_model_patches) -> None:
+    from vllm.models.qwen4_exp.nvidia import mega_moe, model
+    from vllm.platforms import current_platform
+
+    from vllm_sail.patch.utils import PATCH_REGISTRY, original_of
+
+    if not current_platform.is_ppu():
+        pytest.skip("requires the PPU platform")
+    block = mega_moe.Qwen4ExpMegaMoeBlock
+    assert block is model.Qwen4ExpMegaMoeBlock
+    assert block is sys.modules[block.__module__].PPUQwen4ExpMegaMoeBlock
+    targets = [record.target for record in PATCH_REGISTRY]
+    for module in (mega_moe, model):
+        target = f"{module.__name__}.Qwen4ExpMegaMoeBlock"
+        assert targets.count(target) == 1
+        assert original_of(block, target) is not block
 
 
 @pytest.mark.requires_runtime

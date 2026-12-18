@@ -151,7 +151,7 @@ jobs:
       image: ghcr.io/actions/actions-runner:latest
     strategy:
       fail-fast: false
-      max-parallel: ${{ inputs.hardware == 'zhenwu_810e' && 4 || (inputs.pr_mode && 4 || 6) }}
+      max-parallel: ${{ inputs.hardware == 'zhenwu_810e' && 4 || (inputs.pr_mode && 6 || 8) }}
       matrix:
         model: ${{ fromJson(inputs.recipe_matrix || needs.prepare.outputs.matrix || '{"include":[]}').include }}
     defaults:
