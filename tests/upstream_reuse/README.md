@@ -8,7 +8,7 @@ The filename without `.json` is the module name.
 
 | Change or trigger | Reuse modules | Other PPU lanes |
 | --- | --- | --- |
-| Regular PR | Important modules, initially `spec_decode` | Normal selection |
+| Regular PR | All modules with `"important": true` | Normal selection |
 | Only module JSON files on the default branch | Changed modules only | Skipped with trusted launchers |
 | Module JSON and other code | Important and changed modules | Normal selection |
 | Runner, fixture, workflow or pin change | All | Normal selection |
@@ -17,6 +17,11 @@ The filename without `.json` is the module name.
 | Scheduled main Nightly | All | Scheduled lanes |
 | Bot dispatch of `recipe:all` on `main` with a wheel build | All | Both Recipe lanes |
 | Manual `models=upstream_reuse` | All | Reuse alone |
+
+Regular PRs currently run `spec_decode`, `moe_routing`, `mla_indexer` and `gdn`.
+A trusted change to `kv_transfer.json` alone runs only KV Transfer on CPU.
+Changing that inventory alongside runtime code adds KV Transfer to the four
+important modules. Each selected file runs once.
 
 The independent CPU UT check still runs on PRs. A labeled `ci-preview` uses
 the tested merge against its verified base parent for the same module-only
@@ -131,11 +136,11 @@ gh workflow run ppu-accuracy-nightly.yaml --ref "$BRANCH" \
   -f models=upstream_reuse -f notify=false
 ```
 
-## Qualification at the initial pin
+## Qualification at the pinned revision
 
 At [`974bded893`](https://github.com/vllm-project/vllm/tree/974bded893a932e06b62e25f64b61b079d642c52),
-the qualification run attempted 59 candidate files with the PR image and
-matching wheels. Each test file ran in a fresh process. A failed or fully
+the two qualification rounds covered 72 candidate files with the PR image
+and matching wheels. Each test file ran in a fresh process. A failed or fully
 skipped file stays outside the inventories until the entire file qualifies.
 
 | Module | Candidates | CPU files | PPU files | Minimum passes | Allowed skips |
@@ -143,8 +148,25 @@ skipped file stays outside the inventories until the entire file qualifies.
 | KV Cache | 15 | 12 | 3 | 1783 | 1173 |
 | Prefix Caching | 7 | 6 | 0 | 534 | 0 |
 | Spec Decoding | 37 | 14 | 15 | 614 | 0 |
+| KV Transfer | 3 | 2 | 0 | 126 | 0 |
+| MoE Routing | 3 | 0 | 3 | 2397 | 8 |
+| MLA & Sparse Indexer | 3 | 0 | 3 | 34 | 0 |
+| GDN | 2 | 0 | 2 | 52 | 0 |
+| Quantization | 2 | 0 | 2 | 1138 | 0 |
 
-All 1,173 expected skips come from the two-card
+KV Transfer exercises TP shard reconstruction and failed receive recovery
+on CPU. MoE Routing checks router outputs and per-expert token counts on a
+single M890. Cross-host transport and expert communication require separate
+integration tests. The GDN files compare packed decode and gating updates
+against reference outputs and recurrent states. Their direct upstream imports
+exercise Triton on M890. They do not establish coverage of SAIL's PLA kernels.
+
+The eight MoE skips are the
+[`gfx950` AITER cases](https://github.com/vllm-project/vllm/blob/974bded893a932e06b62e25f64b61b079d642c52/tests/kernels/moe/test_topk_softplus_sqrt.py#L317-L323)
+for four token counts with and without padding. The file must still pass
+at least 1,673 tests on M890.
+
+The 1,173 KV Cache skips come from the two-card
 [`test_cache.py`](https://github.com/vllm-project/vllm/blob/974bded893a932e06b62e25f64b61b079d642c52/tests/kernels/attention/test_cache.py#L812-L813)
 matrix. The inventory caps each skip reason separately and requires at least
 1,365 passes from this file. Its 144 unnamed skips come from line 813, where
@@ -159,6 +181,7 @@ resolving the first blocker.
 
 | Upstream file | Reason for exclusion |
 | --- | --- |
+| `tests/v1/kv_connector/unit/test_mooncake_connector_hybrid_mamba.py` | The PR image lacks a pytest plugin for three asynchronous transfer tests. The other 52 cases pass. |
 | `tests/v1/core/prefix_cache/test_hybrid_prefix_cache_hit_rate.py` | The Qwen3.5-0.8B server needs a model snapshot absent from the offline cache. |
 | `tests/v1/spec_decode/test_acceptance_length.py` | All 24 TP1/2/4 cases collected on four cards. The offline Llama, Qwen and GPT-OSS checkpoints were unavailable. |
 | `tests/v1/spec_decode/test_dfly_adaptive_verification.py` | Both engine starts hit a Flash MLA path that requires Hopper or Blackwell. |

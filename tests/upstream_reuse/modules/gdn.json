@@ -1,0 +1,24 @@
+{
+  "important": true,
+  "cpu": [],
+  "ppu": [
+    {
+      "nodes": 1,
+      "cards_per_node": 1,
+      "files": [
+        "tests/kernels/fla/test_fused_recurrent_packed_decode.py",
+        "tests/kernels/fla/test_fused_sigmoid_gating_delta_rule.py"
+      ]
+    }
+  ],
+  "metadata": {
+    "tests/kernels/fla/test_fused_recurrent_packed_decode.py": {
+      "seconds": 37,
+      "min_passed": 16
+    },
+    "tests/kernels/fla/test_fused_sigmoid_gating_delta_rule.py": {
+      "seconds": 44,
+      "min_passed": 36
+    }
+  }
+}

@@ -177,7 +177,8 @@ def decide(
             f"num_index_heads={num_idx_heads} != num_kv_heads={num_kv_heads} "
             "(the shared top-k buffer is one row per KV head)"
         )
-    context_tiles = (max_model_len + PAGE_SIZE - 1) // PAGE_SIZE
+    context_pages = (max_model_len + PAGE_SIZE - 1) // PAGE_SIZE
+    context_tiles = (context_pages + 127) // 128 * 128
     if context_tiles >= MAX_CONTEXT_TILES:
         unsupported.append(
             f"max_model_len={max_model_len} exceeds the SAIL top-k tile limit "

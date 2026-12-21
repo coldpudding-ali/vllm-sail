@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for the MiniMax M3 SAIL-MSA per-token top-k helpers.
+"""Tests for the MiniMax M3 SAIL-MSA decode metadata and per-token top-k helpers.
 
 The CPU-only tier has neither torch nor Triton, so ``kernels`` is imported with
 a fake ``triton.jit`` that runs the kernel body once per program id on NumPy
 storage. This covers the launcher contract and the kernel's masking math; it
-does not test Triton compilation.
+does not test Triton compilation or native SAIL variable-length plan support.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ _NEG_INF = float("-inf")
 
 
 class _Tensor:
-    """The tensor surface ``force_init_local_scores`` reads."""
+    """Minimal tensor surface, including offset views and row-strided tables."""
 
     def __init__(self, array, device: str = "cuda:0") -> None:
         self.array = array
@@ -34,11 +34,20 @@ class _Tensor:
     def is_contiguous(self) -> bool:
         return bool(self.array.flags.c_contiguous)
 
-    def stride(self) -> tuple[int, ...]:
-        return tuple(s // self.array.itemsize for s in self.array.strides)
+    def stride(self, dim: int | None = None):
+        strides = tuple(s // self.array.itemsize for s in self.array.strides)
+        return strides if dim is None else strides[dim]
 
     def numel(self) -> int:
         return int(self.array.size)
+
+    def pointer(self) -> _Pointer:
+        storage = self.array
+        while isinstance(storage.base, np.ndarray):
+            storage = storage.base
+        assert storage.flags.c_contiguous
+        offset = (self.array.ctypes.data - storage.ctypes.data) // storage.itemsize
+        return _Pointer(storage.reshape(-1), offset)
 
 
 class _Pointer:
@@ -47,6 +56,13 @@ class _Pointer:
 
     def __add__(self, offset) -> _Pointer:
         return _Pointer(self.storage, self.offset + offset)
+
+
+def _load(pointer: _Pointer, mask=True, other=0):
+    offset, mask = np.broadcast_arrays(pointer.offset, mask)
+    result = np.full(offset.shape, other, dtype=pointer.storage.dtype)
+    result[mask] = pointer.storage[offset[mask]]
+    return result
 
 
 def _store(pointer: _Pointer, value, mask=True) -> None:
@@ -63,13 +79,13 @@ class _Kernel:
     def __getitem__(self, grid):
         def launch(*args, **kwargs):
             self.launches.append((grid, kwargs))
-            args = [
-                _Pointer(a.array.reshape(-1)) if isinstance(a, _Tensor) else a
-                for a in args
-            ]
+            args = [a.pointer() if isinstance(a, _Tensor) else a for a in args]
+            body_kwargs = {
+                key: value for key, value in kwargs.items() if key != "num_warps"
+            }
             for pid in np.ndindex(*grid):
                 self.tl.program_id = lambda axis, pid=pid: pid[axis]
-                self.fn(*args, **kwargs)
+                self.fn(*args, **body_kwargs)
 
         return launch
 
@@ -79,7 +95,10 @@ def kernels(monkeypatch: pytest.MonkeyPatch):
     tl = types.ModuleType("triton.language")
     tl.constexpr = object()
     tl.arange = lambda start, stop: np.arange(start, stop)
-    tl.load = lambda pointer: pointer.storage[pointer.offset]
+    tl.load = _load
+    tl.cast = lambda value, dtype: np.asarray(value, dtype=dtype)
+    tl.where = np.where
+    tl.int64 = np.int64
     tl.store = _store
     tl.minimum = np.minimum
     tl.maximum = np.maximum
@@ -88,6 +107,7 @@ def kernels(monkeypatch: pytest.MonkeyPatch):
     triton.language = tl
     triton.jit = lambda fn: _Kernel(fn, tl)
     triton.next_power_of_2 = lambda n: 1 << (n - 1).bit_length()
+    triton.cdiv = lambda n, d: -(-n // d)
 
     monkeypatch.setitem(sys.modules, "torch", types.ModuleType("torch"))
     monkeypatch.setitem(sys.modules, "triton", triton)
@@ -160,6 +180,87 @@ def test_rejects_inputs_the_kernel_cannot_address(
     with pytest.raises(AssertionError, match=needle):
         kernels.force_init_local_scores(scores, num_valid_pages, 1, 1)
     assert not kernels._force_init_local_scores_kernel.launches
+
+
+@pytest.mark.parametrize("width", [128, 300])
+@pytest.mark.parametrize("sparse", [False, True], ids=["indexer", "attend"])
+def test_stage_and_compact_decode_pages(kernels, width, sparse):
+    # A strided source, a narrower graph view, and an inactive middle row
+    # whose three reserved pages must remain a hole in the compacted output.
+    src = np.arange(3 * 1280, dtype=np.int32).reshape(3, 1280)[:, 1::2]
+    dst = np.full((3, 640), -17, np.int32)
+    offsets = [0, 8, 8, 16]
+    lengths = [width * 128, 384, 132]
+    md = types.SimpleNamespace(
+        block_table_tensor=_Tensor(src),
+        seq_lens=_pages(lengths),
+        query_start_loc=_pages(offsets),
+    )
+    state = types.SimpleNamespace(
+        rows=3,
+        qo_offsets=_pages([-1] * 4),
+        qo_lens=_pages([-1] * 3),
+        kv_lens=_pages([-1] * 3),
+        table=_Tensor(dst[:, :width]),
+    )
+    kernels.stage_decode_inputs(md, state)
+    expected = np.full_like(dst, -17)
+    expected[0, :width] = src[0, :width]
+    expected[2, :2] = src[2, :2]
+    np.testing.assert_array_equal(dst, expected)
+    np.testing.assert_array_equal(state.qo_offsets.array, offsets)
+    np.testing.assert_array_equal(state.qo_lens.array, [8, 0, 8])
+    np.testing.assert_array_equal(state.kv_lens.array, lengths)
+    [(grid, _)] = kernels._stage_decode_inputs_kernel.launches
+    assert grid == (3, (width + 255) // 256)
+
+    # SAIL returns offsets per request for OnlyScore and per query for attend.
+    padding = 257
+    if sparse:
+        indptr = [0] * 8 + [width + 3] * 8 + [width + 5] * (padding + 1)
+        pages = None
+    else:
+        indptr = [0, width, width + 3, width + 5]
+        pages = _pages([-7] * (16 + padding))
+    storage = np.full(width + 7, -7, np.int32)
+    kernels.prepare_decode_metadata(
+        state.qo_offsets,
+        state.kv_lens,
+        state.table,
+        _pages(indptr),
+        _Tensor(storage[1:-1]),
+        pages,
+        sparse=sparse,
+        max_query_len=8,
+    )
+    np.testing.assert_array_equal(
+        storage, [-7, *src[0, :width], -7, -7, -7, *src[2, :2], -7]
+    )
+    if pages is not None:
+        np.testing.assert_array_equal(
+            pages.array, [width] * 8 + [1] * 4 + [2] * 4 + [0] * padding
+        )
+
+
+@pytest.mark.parametrize("count", [0, 1, 16, 17, 8192])
+def test_native_sorted_clamp_masks_only_the_causal_tail(kernels, count):
+    indices = np.array(
+        [0, 1, 3, 5, 10, 15, 16, 127, 128, 1816, 1817, 2048, 4096, 8191, -1, -1],
+        dtype=np.int32,
+    )
+    original = np.tile(indices, (3, 2, 1))
+    storage = np.full(original.size + 32, -77, dtype=np.int32)
+    storage[16:-16] = original.ravel()
+    output = _Tensor(storage[16:-16].reshape(original.shape))
+    counts = np.array([count, count // 2, 0], dtype=np.int32)
+    pages = _pages(counts)
+    kernels.clamp_sorted_topk_to_causal(output, pages)
+    expected = np.where(
+        (original >= 0) & (original < counts[:, None, None]), original, -1
+    )
+    np.testing.assert_array_equal(output.array, expected)
+    np.testing.assert_array_equal(pages.array, counts)
+    assert np.all(storage[:16] == -77) and np.all(storage[-16:] == -77)
 
 
 def test_clamp_keeps_ascending_causal_ids_with_a_negative_tail():

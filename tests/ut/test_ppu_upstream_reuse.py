@@ -473,11 +473,20 @@ def test_retry_budget_excludes_wait_between_attempts(mini, monkeypatch):
     assert "ppu-1" in check(2, 4060, False)["errors"][0]
 
 
-def test_checked_in_inventories_parse_on_bare_cpu():
+def test_checked_in_inventory_selection_on_bare_cpu():
     modules = reuse.load_modules(reuse.ROOT, None)
-    selected, removed = reuse.selection(modules, "pr", ["vllm_sail/platform.py"])
-    assert selected and not removed
-    assert all(modules[name][0] for name in selected)
+    paths = list((reuse.ROOT / reuse.MODULES).glob("*.json"))
+    important = {p.stem for p in paths if reuse.read_json(p)["important"]}
+    code = "vllm_sail/platform.py"
+    assert important
+    assert reuse.selection(modules, "pr", [code]) == (sorted(important), [])
+    assert reuse.selection(modules, "all", []) == (sorted(p.stem for p in paths), [])
+
+    for path in paths:
+        change = path.relative_to(reuse.ROOT).as_posix()
+        assert reuse.selection(modules, "changed", [change]) == ([path.stem], [])
+        expected = sorted(important | {path.stem})
+        assert reuse.selection(modules, "pr", [code, change]) == (expected, [])
 
 
 def test_distributed_gather_includes_remote_xml_counts_and_logs(tmp_path):

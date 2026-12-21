@@ -315,6 +315,7 @@ def test_disable_switch_and_missing_library(harness: _Harness, monkeypatch) -> N
         ({"idx_head_dim": 64}, "sparse_index_dim"),
         ({"num_idx_heads": 2}, "num_index_heads"),
         ({"max_model_len": 12_288 * 128}, "tile limit"),
+        ({"max_model_len": 12_160 * 128 + 1}, "tile limit"),
         ({"kv_cache_dtype": "nvfp4"}, "kv_cache_dtype"),
         ({"indexer_kv_dtype": "nvfp4"}, "indexer_kv_dtype"),
     ],
@@ -325,6 +326,15 @@ def test_unsupported_shapes_disable_the_path(
     selection = harness.decide(**overrides)
     assert not selection.enable
     assert needle in selection.reason
+
+
+def test_largest_aligned_score_width_is_supported(harness: _Harness) -> None:
+    selection = harness.decide(
+        max_model_len=12_160 * 128,
+        kv_cache_dtype="bfloat16",
+        indexer_kv_dtype="bf16",
+    )
+    assert selection.enable
 
 
 def test_default_indexer_dtype_follows_890p_fp8_cache(harness: _Harness) -> None:

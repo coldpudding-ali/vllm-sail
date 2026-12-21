@@ -1,0 +1,24 @@
+{
+  "important": false,
+  "cpu": [],
+  "ppu": [
+    {
+      "nodes": 1,
+      "cards_per_node": 1,
+      "files": [
+        "tests/kernels/quantization/test_int8_quant.py",
+        "tests/kernels/quantization/test_per_token_group_quant.py"
+      ]
+    }
+  ],
+  "metadata": {
+    "tests/kernels/quantization/test_int8_quant.py": {
+      "seconds": 148,
+      "min_passed": 290
+    },
+    "tests/kernels/quantization/test_per_token_group_quant.py": {
+      "seconds": 287,
+      "min_passed": 848
+    }
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "important": true,
+  "cpu": [],
+  "ppu": [
+    {
+      "nodes": 1,
+      "cards_per_node": 1,
+      "files": [
+        "tests/kernels/moe/test_count_expert_num_tokens.py",
+        "tests/kernels/moe/test_grouped_topk.py",
+        "tests/kernels/moe/test_topk_softplus_sqrt.py"
+      ]
+    }
+  ],
+  "metadata": {
+    "tests/kernels/moe/test_count_expert_num_tokens.py": {
+      "seconds": 24,
+      "min_passed": 146
+    },
+    "tests/kernels/moe/test_grouped_topk.py": {
+      "seconds": 511,
+      "min_passed": 578
+    },
+    "tests/kernels/moe/test_topk_softplus_sqrt.py": {
+      "seconds": 27,
+      "min_passed": 1673,
+      "allowed_skips": {
+        "ROCm AITER MoE path on gfx950": 8
+      }
+    }
+  }
+}

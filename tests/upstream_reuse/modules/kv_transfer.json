@@ -1,0 +1,24 @@
+{
+  "important": false,
+  "cpu": [
+    "tests/v1/kv_connector/unit/test_kv_load_failure_recovery.py",
+    "tests/v1/kv_connector/unit/test_tp_slicing.py"
+  ],
+  "ppu": [],
+  "metadata": {
+    "tests/v1/kv_connector/unit/test_kv_load_failure_recovery.py": {
+      "seconds": 38,
+      "min_passed": 14,
+      "config_fixtures": [
+        "facebook/opt-125m"
+      ]
+    },
+    "tests/v1/kv_connector/unit/test_tp_slicing.py": {
+      "seconds": 54,
+      "min_passed": 112,
+      "config_fixtures": [
+        "facebook/opt-125m"
+      ]
+    }
+  }
+}
