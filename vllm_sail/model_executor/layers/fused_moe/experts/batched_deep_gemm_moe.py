@@ -2,12 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import math
+from functools import cache
+
 import torch
 import torch.nn.functional as F
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
-from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.activation import (
+    ApplyMoEActivationConfig,
+    MoEActivation,
+)
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
@@ -33,6 +39,7 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.math_utils import cdiv, round_up
 
+from vllm_sail import envs
 from vllm_sail.model_executor.layers.fused_moe.deep_gemm_utils import (
     prepare_ppu_fp8_weights,
 )
@@ -63,63 +70,121 @@ from vllm_sail.utils.deep_gemm import (
 logger = init_logger(__name__)
 
 
-def _deepgemm_masked_activation(
-    activation: MoEActivation,
-    activation_config,
-) -> tuple[object, dict[str, object]] | None:
-    """Map a vLLM MoE activation onto DeepGEMM's standalone activation kernel.
-
-    Returns ``(activation_mode, kwargs)`` for
-    ``activation_and_mul_masked``, or ``None`` when the activation (or its
-    parameterization) has no DeepGEMM equivalent so the caller can fall back to
-    ``apply_moe_activation`` followed by a separate quantization.
-    """
-    activation_mode = get_activation_mode()
+def _masked_activation_mode(activation: MoEActivation):
+    """Check the installed wheel, including versions predating SILU_OAI."""
+    modes = get_activation_mode()
     if activation == MoEActivation.SILU:
-        limit = activation_config.clamp_limit
-        if limit is not None and (
-            activation_config.alpha != 1.0 or activation_config.beta != 0.0
-        ):
-            # alpha/beta only feed the SWIGLUOAI epilogue of the fallback; the
-            # fused kernel implements the plain SwiGLU(-with-clamp) math.
-            return None
-        return activation_mode.SILU, {
-            "swiglu_limit": None if limit is None else float(limit)
-        }
+        return getattr(modes, "SILU", None)
+    if activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE:
+        return getattr(modes, "SILU_OAI", None)
     if activation == MoEActivation.SWIGLUSTEP:
-        # `swiglustep_and_mul` clamps SiLU(gate) and up at a fixed 7.0, which is
-        # exactly DeepGEMM's SILU_STEP with the same limit.
-        return activation_mode.SILU_STEP, {"swiglu_limit": 7.0}
+        return getattr(modes, "SILU_STEP", None)
     if activation == MoEActivation.SITU:
-        beta = activation_config.activation_situ_beta
-        if beta is None:
-            # Mirror the upstream fallback, which refuses to guess a beta.
-            return None
-        linear_beta = activation_config.activation_situ_linear_beta
-        if linear_beta is not None and linear_beta <= 0:
-            # <= 0 means "unset" to the vLLM kernel; DeepGEMM wants None.
-            linear_beta = None
-        return activation_mode.SITU, {
-            "beta": float(beta),
-            "linear_beta": None if linear_beta is None else float(linear_beta),
-        }
+        return getattr(modes, "SITU", None)
     return None
 
 
-# Resolved once: both the installed DeepGEMM build and the device are fixed at
-# import time, and this sits on the per-layer hot path.
-_MASKED_ACT_QUANT_AVAILABLE: bool | None = None
+def _deepgemm_masked_activation(
+    activation: MoEActivation,
+    activation_config: ApplyMoEActivationConfig,
+) -> tuple[object, dict[str, object]] | None:
+    """Match the resolved vLLM configuration to a masked DeepGEMM activation."""
+    mode = _masked_activation_mode(activation)
+    if mode is None:
+        return None
+    if activation == MoEActivation.SITU:
+        beta = activation_config.activation_situ_beta
+        linear = activation_config.activation_situ_linear_beta
+        if beta is None or not math.isfinite(beta) or beta <= 0:
+            return None
+        if linear is not None and not math.isfinite(linear):
+            return None
+        # vLLM treats a nonpositive linear beta as unset.
+        return mode, {
+            "beta": beta,
+            "linear_beta": linear if linear is not None and linear > 0 else None,
+        }
+
+    limit = activation_config.clamp_limit
+    if limit is not None and (not math.isfinite(limit) or limit < 0):
+        return None
+    if activation == MoEActivation.SWIGLUSTEP:
+        return mode, {"swiglu_limit": 7.0}
+    alpha, beta = activation_config.alpha, activation_config.beta
+    if activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE:
+        # SILU_OAI fixes the up projection offset at one. Its beta keyword
+        # belongs to SiTU, so only pass the gate multiplier and clamp.
+        if not limit or beta != 1.0 or not math.isfinite(alpha) or alpha <= 0:
+            return None
+        return mode, {"activation_alpha": alpha, "swiglu_limit": limit}
+    if alpha != 1.0 or beta != 0.0:
+        return None
+    return mode, {"swiglu_limit": limit}
 
 
-def _masked_act_quant_available() -> bool:
-    """Whether DeepGEMM's masked activation+quant kernel can run here.
+@cache
+def _masked_act_quant_available(quant: str = "FP8_CHANNEL") -> bool:
+    if not has_masked_fused_act_quant():
+        return False
+    modes = get_quant_mode()
+    if not hasattr(modes, quant):
+        logger.debug_once("Installed DeepGEMM lacks masked quantization %s", quant)
+        return False
+    # The first release supporting standalone activation on 810E also
+    # introduced INT8_CHANNEL. Older BF16 kernels require M890.
+    return is_ppu_15() or (
+        quant in ("BF16", "INT8_CHANNEL")
+        and hasattr(modes, "INT8_CHANNEL")
+        and current_platform.is_ppu()
+        and current_platform.is_device_capability((8, 0))
+    )
 
-    The kernel asserts PPU 1.5 inside its C++ entry point.
-    """
-    global _MASKED_ACT_QUANT_AVAILABLE
-    if _MASKED_ACT_QUANT_AVAILABLE is None:
-        _MASKED_ACT_QUANT_AVAILABLE = has_masked_fused_act_quant() and is_ppu_15()
-    return _MASKED_ACT_QUANT_AVAILABLE
+
+def _try_masked_activation(
+    x: torch.Tensor,
+    counts: torch.Tensor,
+    expected_m: int,
+    activation: MoEActivation,
+    config: ApplyMoEActivationConfig,
+    quant: str,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
+    """Try a masked GEMM2 input, keeping the existing fallback for unsupported cases."""
+    # Triton rounds the gate (SiLU/OAI) or product (STEP) to BF16 before
+    # MXFP4. Removing that rounding can double a whole group's E8M0 scale.
+    if quant == "MXFP4" and activation != MoEActivation.SITU:
+        return None
+    if (
+        not envs.VLLM_SAIL_DEEPGEMM_MOE_FUSED_ACT_QUANT
+        or not _masked_act_quant_available(quant)
+        or x.ndim != 3
+        or x.size(-1) == 0
+        or x.dtype != torch.bfloat16
+        or not x.is_cuda
+        or not x.is_contiguous()
+        or x.size(-1) % (4 if quant == "MXFP4" else 2)
+        or counts is None
+        or counts.dtype != torch.int32
+        or counts.device != x.device
+        or counts.shape != (x.size(0),)
+        or not counts.is_contiguous()
+    ):
+        return None
+    spec = _deepgemm_masked_activation(activation, config)
+    if spec is None:
+        logger.debug_once(
+            "No matching DeepGEMM masked activation for %s with %s", activation, quant
+        )
+        return None
+    mode, kwargs = spec
+    logger.debug_once("DeepGEMM masked activation %s with %s", mode, quant)
+    return activation_and_mul_masked(
+        mode,
+        getattr(get_quant_mode(), quant),
+        x,
+        counts,
+        expected_m=expected_m,
+        **kwargs,
+    )
 
 
 def _check_masked_act_quant_inputs(
@@ -138,7 +203,8 @@ def _check_masked_act_quant_inputs(
             "for DeepGEMM's masked activation+quant kernel, got None"
         )
     if (
-        expert_num_tokens.dtype != torch.int32
+        expert_num_tokens.device != act_in.device
+        or expert_num_tokens.dtype != torch.int32
         or expert_num_tokens.dim() != 1
         or not expert_num_tokens.is_contiguous()
     ):
@@ -1029,6 +1095,17 @@ class PPUBatchedDeepGemmExperts(mk.FusedMoEExpertsModular):
             else -1.0
         )
 
+        self._masked_quant: str | None = None
+        if not self.block_wise and not (
+            quant_config.use_mxfp4_w4a16 or quant_config.use_int4_w4a16
+        ):
+            if quant_config.use_fp8_w8a8:
+                self._masked_quant = "FP8_CHANNEL"
+            elif quant_config.quant_dtype == torch.int8:
+                self._masked_quant = "INT8_CHANNEL"
+            elif moe_config.in_dtype == torch.bfloat16:
+                self._masked_quant = "BF16"
+
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
         return mk.FusedMoEActivationFormat.BatchedExperts
@@ -1190,6 +1267,61 @@ class PPUBatchedDeepGemmExperts(mk.FusedMoEExpertsModular):
         estimate = min(max_tokens_per_expert, estimate)
         return estimate
 
+    def _masked_w8_activation(
+        self,
+        x: torch.Tensor,
+        counts: torch.Tensor,
+        expected_m: int,
+        activation: MoEActivation,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        fp8 = self.quant_config.use_fp8_w8a8
+        fmt = (
+            DeepGemmQuantScaleFMT.from_oracle()
+            if fp8
+            else DeepGemmQuantScaleFMT.FLOAT32
+        )
+        # M890 channelwise GEMM multiplies FP32 row and column scales directly.
+        # Match nopad's amax / 448 for both fused and fallback activation.
+        # Keep the oracle's format for blockwise and packed scales.
+        if (
+            self._masked_quant == "FP8_CHANNEL"
+            and fmt == DeepGemmQuantScaleFMT.FLOAT32_CEIL_UE8M0
+            and is_ppu_15()
+        ):
+            fmt = DeepGemmQuantScaleFMT.FLOAT32
+        if self._masked_quant is not None and fmt == DeepGemmQuantScaleFMT.FLOAT32:
+            fused = _try_masked_activation(
+                x,
+                counts,
+                expected_m,
+                activation,
+                self.activation_config,
+                self._masked_quant,
+            )
+            if fused is not None:
+                return fused
+        elif self._masked_quant == "FP8_CHANNEL":
+            logger.debug_once("Keeping masked FP8 fallback for scale format %s", fmt)
+        fallback = (
+            persistent_masked_m_silu_mul_quant
+            if fp8
+            else int8_persistent_masked_m_silu_mul_quant
+        )
+        return fallback(
+            x,
+            counts,
+            group_size=self.block_shape[1]
+            if fp8 and self.block_shape
+            else x.size(-1) // 2,
+            quant_scale_fmt=fmt,
+            swiglu_limit=self.gemm1_clamp_limit,
+            alpha=self.gemm1_alpha,
+            beta=self.gemm1_beta,
+            is_situ=(activation == MoEActivation.SITU),
+            situ_beta=self.activation_situ_beta,
+            situ_linear_beta=self.activation_situ_linear_beta,
+        )
+
     def apply(
         self,
         output: torch.Tensor,
@@ -1240,21 +1372,8 @@ class PPUBatchedDeepGemmExperts(mk.FusedMoEExpertsModular):
                 expected_m,
             )
 
-            quant_scale_fmt = DeepGemmQuantScaleFMT.from_oracle()
-            group_size = (
-                self.block_shape[1] if self.block_shape else workspace1.shape[-1] // 2
-            )
-            a2q, a2q_scale = persistent_masked_m_silu_mul_quant(
-                workspace1,
-                expert_num_tokens,
-                group_size=group_size,
-                quant_scale_fmt=quant_scale_fmt,
-                swiglu_limit=self.gemm1_clamp_limit,
-                alpha=self.gemm1_alpha,
-                beta=self.gemm1_beta,
-                is_situ=(activation == MoEActivation.SITU),
-                situ_beta=self.activation_situ_beta,
-                situ_linear_beta=self.activation_situ_linear_beta,
+            a2q, a2q_scale = self._masked_w8_activation(
+                workspace1, expert_num_tokens, expected_m, activation
             )
 
             fp8_m_grouped_gemm_nt_masked(
@@ -1274,16 +1393,8 @@ class PPUBatchedDeepGemmExperts(mk.FusedMoEExpertsModular):
                 expected_m,
             )
 
-            a2q, a2q_scale = int8_persistent_masked_m_silu_mul_quant(
-                workspace1,
-                expert_num_tokens,
-                group_size=workspace1.shape[-1] // 2,
-                swiglu_limit=self.gemm1_clamp_limit,
-                alpha=self.gemm1_alpha,
-                beta=self.gemm1_beta,
-                is_situ=(activation == MoEActivation.SITU),
-                situ_beta=self.activation_situ_beta,
-                situ_linear_beta=self.activation_situ_linear_beta,
+            a2q, a2q_scale = self._masked_w8_activation(
+                workspace1, expert_num_tokens, expected_m, activation
             )
 
             int8_m_grouped_gemm_nt_masked(
@@ -1342,16 +1453,27 @@ class PPUBatchedDeepGemmExperts(mk.FusedMoEExpertsModular):
                     valid_token_counts=expert_num_tokens,
                 )
             else:
-                a2q = silu_mul_deep_gemm(
-                    workspace1,
-                    expert_num_tokens,
-                    swiglu_limit=self.gemm1_clamp_limit,
-                    alpha=self.gemm1_alpha,
-                    beta=self.gemm1_beta,
-                    is_situ=(activation == MoEActivation.SITU),
-                    situ_beta=self.activation_situ_beta,
-                    situ_linear_beta=self.activation_situ_linear_beta,
-                )
+                a2q = None
+                if self._masked_quant == "BF16":
+                    a2q = _try_masked_activation(
+                        workspace1,
+                        expert_num_tokens,
+                        expected_m,
+                        activation,
+                        self.activation_config,
+                        self._masked_quant,
+                    )
+                if a2q is None:
+                    a2q = silu_mul_deep_gemm(
+                        workspace1,
+                        expert_num_tokens,
+                        swiglu_limit=self.gemm1_clamp_limit,
+                        alpha=self.gemm1_alpha,
+                        beta=self.gemm1_beta,
+                        is_situ=(activation == MoEActivation.SITU),
+                        situ_beta=self.activation_situ_beta,
+                        situ_linear_beta=self.activation_situ_linear_beta,
+                    )
 
             bf16_m_grouped_gemm_nt_masked(
                 a2q, w2, output, expert_num_tokens, expected_m
@@ -1654,14 +1776,18 @@ class PPUBatchedDeepGemmExpertsMXFP4(mk.FusedMoEExpertsModular):
 
         activation_out_dim = self.adjust_N_for_activation(N, activation)
 
-        # SiLU/SITU+mul on (E, T, 2*H) -> (E, T, H//2) uint8 + scales, fused with
-        # mxfp4 quantisation.  The fused Triton kernel supports SILU, SWIGLUSTEP,
-        # SWIGLUOAI_UNINTERLEAVE (with clamp/alpha/beta) and SITU; other
-        # activation variants fall back to a two-step approach.
-        # The unified PPU 1.7 line consumes raw uint8 row-major E8M0 scales
-        # (decoded in the GEMM wrapper), so the uint16-pair fused Triton
-        # output is not usable there; take the two-step fallback instead.
-        if activation in (
+        fused = _try_masked_activation(
+            workspace1,
+            expert_num_tokens,
+            expected_m,
+            activation,
+            self.activation_config,
+            "MXFP4",
+        )
+        if fused is not None:
+            # Native scales already have the [E, T, H/64] M-major layout.
+            a2q, a2q_scale = fused
+        elif activation in (
             MoEActivation.SILU,
             MoEActivation.SWIGLUSTEP,
             MoEActivation.SWIGLUOAI_UNINTERLEAVE,
@@ -1739,6 +1865,24 @@ class PPUBatchedDeepGemmExpertsMXFP4W4A8(PPUBatchedDeepGemmExpertsMXFP4):
             max_num_tokens=max_num_tokens,
             num_dispatchers=num_dispatchers,
         )
+        # The oracle only sees the model and quantization keys. Validate the
+        # final quant > model > default parameters once, before either GEMM.
+        if moe_config.has_bias or self.w1_bias is not None or self.w2_bias is not None:
+            raise ValueError("Batched MXFP4 W4A8 does not support expert bias")
+        if not _masked_act_quant_available():
+            raise RuntimeError(
+                "Batched MXFP4 W4A8 requires masked DeepGEMM FP8_CHANNEL"
+            )
+        self._w4a8_activation = moe_config.activation
+        spec = _deepgemm_masked_activation(
+            self._w4a8_activation, self.activation_config
+        )
+        if spec is None:
+            raise ValueError(
+                f"Unsupported masked W4A8 activation {self._w4a8_activation} "
+                f"with {self.activation_config}. No unfused fallback is available."
+            )
+        self._act_mode, self._act_kwargs = spec
         self.w13_inv_scale = float(getattr(quant_config, "w13_inv_scale", 1.0))
         self.w2_inv_scale = float(getattr(quant_config, "w2_inv_scale", 1.0))
 
@@ -1763,14 +1907,29 @@ class PPUBatchedDeepGemmExpertsMXFP4W4A8(PPUBatchedDeepGemmExpertsMXFP4):
         return (weight_key, activation_key) == (kMxfp4Static, kFp8DynamicTokenSym)
 
     @staticmethod
+    def is_supported_config(
+        cls: type[mk.FusedMoEExperts],
+        moe_config: FusedMoEConfig,
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+        activation_format: mk.FusedMoEActivationFormat,
+    ) -> tuple[bool, str | None]:
+        if moe_config.has_bias:
+            return False, "Batched MXFP4 W4A8 does not support expert bias"
+        return mk.FusedMoEExperts.is_supported_config(
+            cls, moe_config, weight_key, activation_key, activation_format
+        )
+
+    @staticmethod
+    def _supports_bias() -> bool:
+        return False
+
+    @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
-        # Only the activations DeepGEMM's masked activation+quant kernel
-        # implements: there is no unfused A2 path for W4A8.
-        return activation in [
-            MoEActivation.SILU,
-            MoEActivation.SWIGLUSTEP,
-            MoEActivation.SITU,
-        ]
+        return (
+            _masked_act_quant_available()
+            and _masked_activation_mode(activation) is not None
+        )
 
     def supports_packed_ue8m0_act_scales(self) -> bool:
         # Per-token FP8 row scales are float32 [M, 1], not packed UE8M0.
@@ -1817,6 +1976,10 @@ class PPUBatchedDeepGemmExpertsMXFP4W4A8(PPUBatchedDeepGemmExpertsMXFP4):
         # workspace1: (E, T, N) — gemm1 bf16 output
         workspace1 = _resize_cache(workspace13, (E, max_num_tokens, N))
 
+        if activation != self._w4a8_activation:
+            raise ValueError(f"Expected {self._w4a8_activation}, got {activation}")
+        _check_masked_act_quant_inputs(workspace1, expert_num_tokens)
+
         # GEMM1: per-token FP8 activations vs preprocessed W4A8 weights.
         fp8_fp4_m_grouped_gemm_nt_masked(
             (a1q, a1q_scale),
@@ -1827,44 +1990,22 @@ class PPUBatchedDeepGemmExpertsMXFP4W4A8(PPUBatchedDeepGemmExpertsMXFP4):
             inv_scale=self.w13_inv_scale,
         )
 
-        # Activation + gate*up multiply + per-token FP8 quantization, fused and
-        # masked by DeepGEMM: the kernel is driven by `expert_num_tokens` and
-        # only touches the valid rows of every expert. Invalid rows keep whatever
-        # the kernel left behind (uninitialized), which is fine because the
-        # masked GEMM below never reads past `expert_num_tokens[e]`.
-        #
-        # There is deliberately no unfused fallback here: an unusable build,
-        # device or activation raises instead of silently falling back to a
-        # much slower two-step path with different rounding.
-        if not _masked_act_quant_available():
-            raise RuntimeError(
-                "PPUBatchedDeepGemmExpertsMXFP4W4A8 requires DeepGEMM's masked "
-                "activation+quant kernel on PPU 1.5, but the installed "
-                "deep_gemm build does not expose it"
-            )
-        _check_masked_act_quant_inputs(workspace1, expert_num_tokens)
-        spec = _deepgemm_masked_activation(activation, self.activation_config)
-        if spec is None:
-            raise ValueError(
-                f"Activation {activation} is not supported by DeepGEMM's masked "
-                "activation+quant kernel; "
-                "PPUBatchedDeepGemmExpertsMXFP4W4A8 has no unfused fallback"
-            )
-        act_mode, act_kwargs = spec
-
         activation_out_dim = self.adjust_N_for_activation(N, activation)
         # GEMM2 requires the activation K to match the (padded) packed w2 K.
         down_k = w2.size(2) * 2
 
         # The returned row scales are plain `amax / 448`; GEMM2 applies the
         # inverse weight scale through its own `inv_scale`.
+        logger.debug_once(
+            "DeepGEMM masked W4A8 activation %s with FP8_CHANNEL", self._act_mode
+        )
         a2q, a2q_scale = activation_and_mul_masked(
-            act_mode,
+            self._act_mode,
             get_quant_mode().FP8_CHANNEL,
             workspace1,
             expert_num_tokens,
             expected_m=expected_m,
-            **act_kwargs,
+            **self._act_kwargs,
         )
         if down_k > activation_out_dim:
             a2q = F.pad(a2q, (0, down_k - activation_out_dim))

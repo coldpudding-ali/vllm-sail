@@ -115,6 +115,7 @@ def test_bf16_activation_between_gemms_preserves_workspace_and_counts(
 ):
     cls, events = experts
     obj = cls()
+    obj._masked_quant = None  # Exercise the legacy BF16 fallback.
     obj.quant_config = NS(
         use_mxfp4_w4a16=False,
         use_int4_w4a16=False,
