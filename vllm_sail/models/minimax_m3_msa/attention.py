@@ -45,7 +45,7 @@ from vllm_sail.models.minimax_m3_msa.gating import (
     SailMSASelection,
     decide_from_config,
     decide_from_current_config,
-    sparse_plan_uniform_override,
+    sparse_plan_policy,
 )
 
 logger = init_logger(__name__)
@@ -130,16 +130,21 @@ class MiniMaxM3SparseSailMSAMetadataBuilder(MiniMaxM3SparseMetadataBuilder):
         max_qo_len = max(int(qo_lens.max()), 1)
 
         device = plan_device(seq_lens)
-        workspace = self._plans.get(
-            num_tokens=int(qo_lens.sum()),
-            max_qo_len=max_qo_len,
-            num_qo_heads=self.num_q_heads,
-            num_kv_heads=self.num_kv_heads,
-            kv_block_num=self.topk_blocks,
-            output_maxscore=False,
-            use_fp8_kvcache=self.use_fp8_kv,
-            device=device,
+        policy = sparse_plan_policy(
+            qo_lens, kv_lens, max_qo_len=max_qo_len, smem_limit=self._smem_limit
         )
+        workspace = None
+        if not policy.use_csr:
+            workspace = self._plans.get(
+                num_tokens=int(qo_lens.sum()),
+                max_qo_len=max_qo_len,
+                num_qo_heads=self.num_q_heads,
+                num_kv_heads=self.num_kv_heads,
+                kv_block_num=self.topk_blocks,
+                output_maxscore=False,
+                use_fp8_kvcache=self.use_fp8_kv,
+                device=device,
+            )
         plan = self._ops.fmha_sail_plan(
             qo_lens,
             kv_lens,
@@ -150,9 +155,7 @@ class MiniMaxM3SparseSailMSAMetadataBuilder(MiniMaxM3SparseMetadataBuilder):
             output_maxscore=False,
             causal=True,
             use_fp8_kvcache=self.use_fp8_kv,
-            qo_len_uniform_override=sparse_plan_uniform_override(
-                qo_lens, kv_lens, max_qo_len=max_qo_len, smem_limit=self._smem_limit
-            ),
+            qo_len_uniform_override=policy.qo_len_uniform_override,
             # Sparse rows attend at most topk_blocks pages, so one KV pass per
             # row needs no split; this also keeps the plan workspace minimal.
             num_kv_splits=1,

@@ -115,13 +115,14 @@ def harness(
 def test_sparse_plan_shared_prefix(harness: _Harness, queries, expected) -> None:
     # 1,023 full cached pages plus one partial page per request. The CSR
     # histogram needs 384 KiB even though all requests share the prefix.
-    override = harness.module.sparse_plan_uniform_override(
+    policy = harness.module.sparse_plan_policy(
         types.SimpleNamespace(min=lambda: min(queries)),
         types.SimpleNamespace(tolist=lambda: [130_944 + q for q in queries]),
         max_qo_len=max(queries),
         smem_limit=256 * 1024,
     )
-    assert override is expected
+    assert not policy.use_csr
+    assert policy.qo_len_uniform_override is expected
 
 
 @pytest.mark.parametrize(
@@ -138,13 +139,35 @@ def test_sparse_plan_shared_prefix(harness: _Harness, queries, expected) -> None
 def test_sparse_plan_shared_memory_limit(
     harness: _Harness, kv_lens, limit, expected
 ) -> None:
-    override = harness.module.sparse_plan_uniform_override(
+    policy = harness.module.sparse_plan_policy(
         types.SimpleNamespace(min=lambda: 40),
         types.SimpleNamespace(tolist=lambda: kv_lens),
         max_qo_len=40,
         smem_limit=limit,
     )
-    assert override is expected
+    assert policy.use_csr is (expected is None)
+    assert policy.qo_len_uniform_override is expected
+
+
+@pytest.mark.parametrize(
+    ("queries", "use_csr"),
+    [
+        pytest.param([1], False, id="decode"),
+        pytest.param([32], False, id="last-legacy"),
+        pytest.param([33], True, id="first-csr"),
+        pytest.param([1, 33], True, id="mixed-csr"),
+    ],
+)
+def test_sparse_plan_auto_route(harness: _Harness, queries, use_csr) -> None:
+    # Auto mode passes the same override for both workspace paths.
+    policy = harness.module.sparse_plan_policy(
+        types.SimpleNamespace(min=lambda: min(queries)),
+        types.SimpleNamespace(tolist=lambda: queries),
+        max_qo_len=max(queries),
+        smem_limit=256 * 1024,
+    )
+    assert policy.use_csr is use_csr
+    assert policy.qo_len_uniform_override is None
 
 
 def test_890p_fp8_defaults_select_fp8_trio(harness: _Harness) -> None:
