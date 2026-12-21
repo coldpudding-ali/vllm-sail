@@ -105,6 +105,14 @@ def harness(
     sys.modules.pop(_MODULE, None)
 
 
+@pytest.fixture
+def msa_api(monkeypatch):
+    api = Mock()
+    api._prefill_qlen_threshold.return_value = 32
+    monkeypatch.setitem(sys.modules, "msa_for_sail", types.SimpleNamespace(api=api))
+    return api
+
+
 @pytest.mark.parametrize(
     ("queries", "expected"),
     [
@@ -114,14 +122,15 @@ def harness(
         pytest.param([1] * 192, None, id="decode"),
     ],
 )
-def test_sparse_plan_shared_prefix(harness: _Harness, queries, expected) -> None:
+def test_sparse_plan_shared_prefix(
+    harness: _Harness, msa_api, queries, expected
+) -> None:
     # 1,023 full cached pages plus one partial page per request. The CSR
     # histogram needs 384 KiB even though all requests share the prefix.
     policy = harness.module.sparse_plan_policy(
         types.SimpleNamespace(min=lambda: min(queries)),
         types.SimpleNamespace(tolist=lambda: [130_944 + q for q in queries]),
         max_qo_len=max(queries),
-        sparse_prefill_threshold=32,
         smem_limit=256 * 1024,
     )
     assert policy.needs_workspace
@@ -140,13 +149,12 @@ def test_sparse_plan_shared_prefix(harness: _Harness, queries, expected) -> None
     ],
 )
 def test_sparse_plan_shared_memory_limit(
-    harness: _Harness, kv_lens, limit, expected
+    harness: _Harness, msa_api, kv_lens, limit, expected
 ) -> None:
     policy = harness.module.sparse_plan_policy(
         types.SimpleNamespace(min=lambda: 40),
         types.SimpleNamespace(tolist=lambda: kv_lens),
         max_qo_len=40,
-        sparse_prefill_threshold=32,
         smem_limit=limit,
     )
     assert policy.needs_workspace is (expected is not None)
@@ -162,38 +170,25 @@ def test_sparse_plan_shared_memory_limit(
         pytest.param(32, [1, 33], False, id="mixed-csr"),
         pytest.param(64, [40], True, id="raised-cutoff"),
         pytest.param(16, [17], False, id="lowered-cutoff"),
-        pytest.param(None, [128], True, id="unknown-cutoff"),
     ],
 )
 def test_sparse_plan_auto_route(
-    harness: _Harness, threshold, queries, needs_workspace
+    harness: _Harness, msa_api, threshold, queries, needs_workspace
 ) -> None:
     # Auto mode passes the same override for both workspace paths.
+    msa_api._prefill_qlen_threshold.return_value = threshold
     policy = harness.module.sparse_plan_policy(
         types.SimpleNamespace(min=lambda: min(queries)),
         types.SimpleNamespace(tolist=lambda: queries),
         max_qo_len=max(queries),
-        sparse_prefill_threshold=threshold,
         smem_limit=256 * 1024,
     )
+    msa_api._prefill_qlen_threshold.assert_called_once_with(True)
     assert policy.needs_workspace is needs_workspace
     assert policy.qo_len_uniform_override is None
 
 
-@pytest.mark.parametrize(
-    "helper", [None, lambda: 32, lambda sparse: -1, lambda sparse: True]
-)
-def test_unavailable_sparse_threshold(harness: _Harness, helper) -> None:
-    from vllm_sail.models.minimax_m3_msa import adapter
-
-    api = types.SimpleNamespace(_prefill_qlen_threshold=helper)
-    assert adapter._sparse_prefill_threshold(api) is None
-
-
-@pytest.mark.parametrize("threshold", [32, 64, None])
-def test_eager_builder_workspace_dispatch(harness: _Harness, threshold, monkeypatch):
-    from vllm_sail.models.minimax_m3_msa import adapter
-
+def test_eager_builder_workspace_dispatch(harness: _Harness, msa_api):
     class Base:
         def build(self, *args):
             return Mock()
@@ -212,12 +207,9 @@ def test_eager_builder_workspace_dispatch(harness: _Harness, threshold, monkeypa
             "sparse_plan_policy": harness.module.sparse_plan_policy,
         },
     )
-    msa = Mock()
-    msa.api._prefill_qlen_threshold.return_value = threshold
-    monkeypatch.setitem(sys.modules, "msa_for_sail", msa)
     builder = builder_cls.__new__(builder_cls)
-    builder._ops = adapter.sail_msa_ops.__wrapped__()  # Don't cache fake ops.
-    msa.api._prefill_qlen_threshold.assert_called_once_with(True)
+    builder._ops = Mock()
+    plan = builder._ops.fmha_sail_plan
     builder._plans = Mock()
     builder._graphs = types.SimpleNamespace(max_query_len=0)  # Eager batches only.
     builder.num_q_heads, builder.num_kv_heads, builder.topk_blocks = 8, 1, 16
@@ -227,11 +219,11 @@ def test_eager_builder_workspace_dispatch(harness: _Harness, threshold, monkeypa
     # Reuse one builder across route switches, including both overflow cases.
     for queries, limit, expected, override in [
         ([1], 65536, workspace, None),
-        ([40], 65536, None if threshold == 32 else workspace, None),
-        ([1, 65], 65536, None if threshold is not None else workspace, None),
-        ([65, 65], 0, workspace, True),
-        ([1, 65], 0, workspace, False),
-        ([65], 65536, None if threshold is not None else workspace, None),
+        ([33], 65536, None, None),
+        ([1, 33], 65536, None, None),
+        ([40, 40], 0, workspace, True),
+        ([1, 40], 0, workspace, False),
+        ([40], 65536, None, None),
         ([32], 65536, workspace, None),
     ]:
         builder._smem_limit = limit
@@ -243,11 +235,11 @@ def test_eager_builder_workspace_dispatch(harness: _Harness, threshold, monkeypa
         qo.max.return_value, qo.min.return_value = max(queries), min(queries)
         qo.sum.return_value = sum(queries)
         md.seq_lens[:rows].cpu().to().tolist.return_value = queries
-        msa.fmha_sail_plan.reset_mock()
-        msa.fmha_sail_plan.return_value = (False, 0, rows, {}, None)
+        plan.reset_mock()
+        plan.return_value = (False, 0, rows, {}, None)
         builder.build(0, md)
-        msa.fmha_sail_plan.assert_called_once()
-        kwargs = msa.fmha_sail_plan.call_args.kwargs
+        plan.assert_called_once()
+        kwargs = plan.call_args.kwargs
         assert kwargs["given_workspace"] is expected
         assert kwargs["qo_len_uniform_override"] is override
         assert kwargs["use_fp8_kvcache"] is builder.use_fp8_kv

@@ -131,11 +131,7 @@ class MiniMaxM3SparseSailMSAMetadataBuilder(MiniMaxM3SparseMetadataBuilder):
 
         device = plan_device(seq_lens)
         policy = sparse_plan_policy(
-            qo_lens,
-            kv_lens,
-            max_qo_len=max_qo_len,
-            sparse_prefill_threshold=self._ops.sparse_prefill_threshold,
-            smem_limit=self._smem_limit,
+            qo_lens, kv_lens, max_qo_len=max_qo_len, smem_limit=self._smem_limit
         )
         # This plan is eager. Graph-safe plans always need preallocated storage.
         workspace = None

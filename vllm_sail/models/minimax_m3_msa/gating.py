@@ -85,11 +85,12 @@ def sparse_plan_policy(
     kv_lens: torch.Tensor,
     *,
     max_qo_len: int,
-    sparse_prefill_threshold: int | None,
     smem_limit: int,
 ) -> SparsePlanPolicy:
     """Mirror MSA's auto route and force legacy only on CSR shared memory overflow."""
-    if sparse_prefill_threshold is not None and max_qo_len <= sparse_prefill_threshold:
+    from msa_for_sail import api
+
+    if max_qo_len <= api._prefill_qlen_threshold(True):
         return SparsePlanPolicy(needs_workspace=True)
 
     # MSA-for-sail 7feba71, build_k2q_csr.cu::launch_pipeline. Each warp
@@ -100,9 +101,7 @@ def sparse_plan_policy(
     while warps > 1 and 2 * warps * per_warp > 228 * 1024:
         warps //= 2
     if warps * per_warp <= smem_limit:
-        # Unknown cutoff: leave MSA in auto mode, but protect possible legacy
-        # plans. Only a known eager CSR route can omit the workspace.
-        return SparsePlanPolicy(needs_workspace=sparse_prefill_threshold is None)
+        return SparsePlanPolicy(needs_workspace=False)
     # Either boolean selects legacy. MSA checks it against the actual lengths.
     return SparsePlanPolicy(
         needs_workspace=True, qo_len_uniform_override=int(qo_lens.min()) == max_qo_len
