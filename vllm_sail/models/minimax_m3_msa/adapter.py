@@ -48,6 +48,21 @@ class SailMSAOps:
     fmha_sail_plan: Callable[..., Any]
     fmha_sail: Callable[..., Any]
     sparse_topk_select: Callable[..., Any]
+    sparse_prefill_threshold: int | None
+
+
+def _sparse_prefill_threshold(api) -> int | None:
+    """Read the installed planner's auto cutoff once when binding MSA ops."""
+    # MSA has no public route query. If its private helper changes, keep the
+    # private workspace so legacy plans cannot accidentally share metadata.
+    threshold = getattr(api, "_prefill_qlen_threshold", None)
+    if not callable(threshold):
+        return None
+    try:
+        value = threshold(True)  # sparse
+    except (TypeError, ValueError):
+        return None
+    return value if type(value) is int and value >= 0 else None
 
 
 def _cache_base() -> Path:
@@ -119,7 +134,9 @@ def sail_msa_ops() -> SailMSAOps | None:
             guarded = _guard_module_getter(getter)
             guarded._sail_compile_guard = True
             setattr(api, name, guarded)
-    return SailMSAOps(fmha_sail_plan, fmha_sail, sparse_topk_select)
+    return SailMSAOps(
+        fmha_sail_plan, fmha_sail, sparse_topk_select, _sparse_prefill_threshold(api)
+    )
 
 
 def sail_msa_available() -> bool:
