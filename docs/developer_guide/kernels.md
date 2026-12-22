@@ -97,7 +97,7 @@ The wheel must contain these native libraries:
 | --- | --- |
 | `vllm_sail._upstream_C` | Selected upstream activation, normalization, quantization, cache and model operations |
 | `vllm_sail._upstream_moe_C` | Selected upstream MoE operations |
-| `vllm_sail._C` | Plugin BF16 sampler and Step-5 native prefill / DSA radix selector operations |
+| `vllm_sail._C` | Plugin BF16 sampler, per-token FP8 quantization and Step-5 native prefill / DSA radix selector operations |
 | `vllm_sail._moe_C` | Plugin expert-parallel scatter operations |
 | `vllm_sail._cumem_allocator` | Host-only HGGC virtual memory allocator for Sleep Mode |
 

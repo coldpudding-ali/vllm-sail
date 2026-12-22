@@ -288,6 +288,27 @@ def step5_dsa_native_decode(
     )
 
 
+def per_token_fp8_quant_op():
+    """Resolve the M890 dynamic per-token FP8 quantization kernel."""
+    if _ext_loaded("_C"):
+        op = getattr(torch.ops._ppu_C, "per_token_fp8_quant", None)
+        if op is not None:
+            return op
+    raise RuntimeError(
+        "Missing M890 operator _ppu_C.per_token_fp8_quant. "
+        "Rebuild vllm_sail._C with the SAIL SDK."
+    )
+
+
+def per_token_fp8_quant(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a contiguous BF16 matrix with one FP32 scale per row."""
+    op = per_token_fp8_quant_op()
+    q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+    scales = x.new_empty((x.shape[0], 1), dtype=torch.float32)
+    op(x, q, scales)
+    return q, scales
+
+
 def step5_dsa_native_op(kind: str):
     """Prebuilt step5_dsa_native_<kind> op, or None if not loadable or registered."""
     name = "step5_dsa_native_" + kind

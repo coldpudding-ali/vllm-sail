@@ -6,6 +6,7 @@ schema = 2
 name = "_C"
 device_sources = [
   "csrc/plugin/sampler_bf16.hg",
+  "csrc/plugin/per_token_fp8.hg",
   "csrc/plugin/step5/step5_native_prefill_h8.hg",
   "csrc/plugin/step5/step5_native_prefill_h16.hg",
   "csrc/plugin/step5/step5_dsa_attention_sm80.hg",

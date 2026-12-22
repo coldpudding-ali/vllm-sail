@@ -6,6 +6,10 @@
 
 #include <torch/csrc/stable/library.h>
 
+void per_token_fp8_quant(const torch::stable::Tensor& input,
+                         torch::stable::Tensor& out,
+                         torch::stable::Tensor& scales);
+
 void top_k_per_row_prefill_bf16(const torch::stable::Tensor& logits,
                                 const torch::stable::Tensor& rowStarts,
                                 const torch::stable::Tensor& rowEnds,
@@ -22,9 +26,14 @@ constexpr const char* kBF16TopKSchema =
 
 }  // namespace
 
-STABLE_TORCH_LIBRARY_FRAGMENT(_ppu_C, m) { m.def(kBF16TopKSchema); }
+STABLE_TORCH_LIBRARY_FRAGMENT(_ppu_C, m) {
+  m.def(kBF16TopKSchema);
+  m.def("per_token_fp8_quant(Tensor input, Tensor(a!) out, "
+        "Tensor(b!) scales) -> ()");
+}
 
 STABLE_TORCH_LIBRARY_IMPL(_ppu_C, CUDA, m) {
+  m.impl("per_token_fp8_quant", TORCH_BOX(&per_token_fp8_quant));
   m.impl("top_k_per_row_prefill_bf16", TORCH_BOX(&top_k_per_row_prefill_bf16));
 }
 

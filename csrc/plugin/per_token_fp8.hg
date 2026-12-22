@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: Apache-2.0
+// Dynamic per-token FP8 quantization with vLLM's scale and rounding semantics.
+#include "torch_utils.h"
+
+#include <climits>
+#include <cstdint>
+#include <hggc_bf16.h>
+#include <hggc_fp8.h>
+#include <torch/headeronly/core/ScalarType.h>
+#include <type_traits>
+
+namespace {
+using BF16 = __ppu_bfloat16;
+constexpr int kWarp = 32;
+constexpr int kMaxThreads = 512;
+constexpr float kMax = 448.0f;
+constexpr float kMinScale = 1.0f / (kMax * 512.0f);
+
+// Multiplication by the rounded reciprocal alone can cross an E4M3 tie.
+// Correct the quotient with its residual before conversion. Preserve signed
+// zero, and clamp NaN (including inf * 0) to +448 as in vLLM.
+__device__ __forceinline__ float scaled(float x, float scale, float inv) {
+  const float q = x * inv;
+  const float y = q == 0.0f ? q : fmaf(fmaf(-q, scale, x), inv, q);
+  return fmaxf(-kMax, fminf(y, kMax));
+}
+
+struct alignas(8) PackedFP8 {
+  uint16_t pairs[4];
+};
+
+struct alignas(16) PackedBF16 {
+  __ppu_bfloat162 pairs[4];
+};
+
+__device__ __forceinline__ float warp_max(float x) {
+#pragma unroll
+  for (int offset = kWarp / 2; offset; offset /= 2) {
+    x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, offset));
+  }
+  return x;
+}
+
+__device__ __forceinline__ float row_scale(float amax, float* scales) {
+  float mx = warp_max(amax);
+  if (blockDim.x > kWarp) {
+    __shared__ float partial[kMaxThreads / kWarp];
+    const int lane = threadIdx.x % kWarp;
+    if (lane == 0) partial[threadIdx.x / kWarp] = mx;
+    __syncthreads();
+    mx = warp_max(lane < blockDim.x / kWarp ? partial[lane] : 0.0f);
+  }
+  const float scale = fmaxf(__fdiv_rn(mx, kMax), kMinScale);
+  if (threadIdx.x == 0) scales[blockIdx.x] = scale;
+  return scale;
+}
+
+__device__ __forceinline__ PackedFP8 convert_pack(
+    const PackedBF16& values, float scale, float inv) {
+  PackedFP8 q;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const auto x = __bfloat1622float2(values.pairs[i]);
+    const auto y = make_float2(scaled(x.x, scale, inv), scaled(x.y, scale, inv));
+    q.pairs[i] = __hg_cvt_float2_to_fp8x2(y, __HG_SATFINITE, __HG_E4M3);
+  }
+  return q;
+}
+
+__device__ __forceinline__ void update_max(const PackedBF16& values,
+                                            __ppu_bfloat162& a,
+                                            __ppu_bfloat162& b) {
+  const auto& p = values.pairs;
+  a = __hmax2(a, __hmax2(__habs2(p[0]), __habs2(p[1])));
+  b = __hmax2(b, __hmax2(__habs2(p[2]), __habs2(p[3])));
+}
+
+// Each complete input pack produces eight bytes. The output can have a
+// different alignment, so only promise the alignment proved at launch.
+template <int StoreBytes>
+__device__ __forceinline__ void store_pack(uint8_t* dst, const PackedFP8& q) {
+  if constexpr (StoreBytes == 8) {
+    *reinterpret_cast<PackedFP8*>(dst) = q;
+  } else {
+    const auto* bytes = reinterpret_cast<const uint8_t*>(&q);
+#pragma unroll
+    for (int i = 0; i < 8; i += StoreBytes) {
+      __builtin_memcpy(__builtin_assume_aligned(dst + i, StoreBytes),
+                       bytes + i, StoreBytes);
+    }
+  }
+}
+
+template <int Packs, bool Peel, int StoreBytes = 8>
+__global__ void quantize_tile(const BF16* __restrict__ input,
+                              uint8_t* __restrict__ output,
+                              float* __restrict__ scales, int64_t width) {
+  const int64_t start = int64_t(blockIdx.x) * width;
+  // Align the actual row pointer, including any storage offset of the view.
+  const auto row_offset = reinterpret_cast<uintptr_t>(input + start) / sizeof(BF16);
+  const int head = Peel ? ((-row_offset) & 7) : 0;
+  using Index = std::conditional_t<Packs == 0, int64_t, int>;
+  const Index cols = (width - head) / 8;
+  const auto* src = reinterpret_cast<const PackedBF16*>(input + start + head);
+  auto* dst = output + start + head;
+  const int tid = threadIdx.x;
+  // Lanes 0..7 handle the prefix, lanes 8..15 handle the suffix.
+  // Only the complete packs between these ranges enter the vector loops.
+  const int64_t edge = tid < 8 ? tid : width - 16 + tid;
+  const bool tail = tid >= 8 && tid < 16 && edge >= head + cols * 8;
+  const bool boundary = Peel && (tid < head || tail);
+  const float x = boundary ? __bfloat162float(input[start + edge]) : 0.0f;
+  // Packs == 0 streams an arbitrarily wide row in two passes.
+  PackedBF16 values[Packs == 0 ? 1 : Packs];
+  auto a = __float2bfloat162_rn(0.0f);
+  auto b = a;
+  if constexpr (Packs == 0) {
+    for (Index i = tid; i < cols; i += blockDim.x) {
+      const auto q = src[i];
+      update_max(q, a, b);
+    }
+  } else {
+#pragma unroll
+    for (int j = 0; j < Packs; ++j) {
+      const int i = tid + j * blockDim.x;
+      if (i < cols) {
+        values[j] = src[i];
+        update_max(values[j], a, b);
+      }
+    }
+  }
+  const auto m = __hmax2(a, b);
+  float amax = fmaxf(__bfloat162float(m.x), __bfloat162float(m.y));
+  if constexpr (Peel) amax = fmaxf(amax, fabsf(x));
+  const float scale = row_scale(amax, scales);
+  const float inv = __fdiv_rn(1.0f, scale);
+  if constexpr (Packs == 0) {
+    for (Index i = tid; i < cols; i += blockDim.x) {
+      store_pack<StoreBytes>(dst + 8 * i, convert_pack(src[i], scale, inv));
+    }
+  } else {
+#pragma unroll
+    for (int j = 0; j < Packs; ++j) {
+      const int i = tid + j * blockDim.x;
+      if (i < cols) {
+        store_pack<StoreBytes>(dst + 8 * i, convert_pack(values[j], scale, inv));
+      }
+    }
+  }
+  if (boundary) {
+    output[start + edge] = __hg_cvt_float_to_fp8(
+        scaled(x, scale, inv), __HG_SATFINITE, __HG_E4M3);
+  }
+}
+
+// A row shorter than one pack only needs a warp.
+__global__ void quantize_direct(const BF16* __restrict__ input,
+                                uint8_t* __restrict__ output,
+                                float* __restrict__ scales, int64_t width) {
+  const int64_t start = int64_t(blockIdx.x) * width;
+  const BF16* src = input + start;
+  uint8_t* dst = output + start;
+  float amax = 0.0f;
+  for (int64_t i = threadIdx.x; i < width; i += blockDim.x) {
+    amax = fmaxf(amax, fabsf(__bfloat162float(src[i])));
+  }
+  const float scale = row_scale(amax, scales);
+  const float inv = __fdiv_rn(1.0f, scale);
+  for (int64_t i = threadIdx.x; i < width; i += blockDim.x) {
+    dst[i] = __hg_cvt_float_to_fp8(scaled(__bfloat162float(src[i]), scale, inv),
+                                   __HG_SATFINITE, __HG_E4M3);
+  }
+}
+
+void check_hggc(hggcError_t status) {
+  STD_TORCH_CHECK(status == hggcSuccess, "per_token_fp8_quant: ",
+                  hggcGetErrorString(status));
+}
+
+}  // namespace
+
+void per_token_fp8_quant(const torch::stable::Tensor& input,
+                         torch::stable::Tensor& out,
+                         torch::stable::Tensor& scales) {
+  using torch::headeronly::ScalarType;
+  STD_TORCH_CHECK(input.is_cuda() && out.is_cuda() && scales.is_cuda() &&
+                      input.get_device_index() == out.get_device_index() &&
+                      input.get_device_index() == scales.get_device_index(),
+                  "per_token_fp8_quant requires tensors on the same PPU");
+  STD_TORCH_CHECK(input.scalar_type() == ScalarType::BFloat16 &&
+                      out.scalar_type() == ScalarType::Float8_e4m3fn &&
+                      scales.scalar_type() == ScalarType::Float,
+                  "Expected BF16 input, E4M3FN output and FP32 scales");
+  STD_TORCH_CHECK(input.dim() == 2 && out.dim() == 2 && scales.dim() == 2 &&
+                      input.is_contiguous() && out.is_contiguous() &&
+                      scales.is_contiguous() && input.size(0) == out.size(0) &&
+                      input.size(1) == out.size(1) &&
+                      input.size(0) == scales.size(0) && scales.size(1) == 1,
+                  "Expected contiguous tensors [M,K], [M,K] and [M,1]");
+  const int64_t rows = input.size(0);
+  const int64_t width = input.size(1);
+  STD_TORCH_CHECK(width > 0, "Expected a positive FP8 row width");
+  STD_TORCH_CHECK(rows <= INT_MAX, "Too many rows for the FP8 launch grid");
+  if (rows == 0) return;
+  const auto* src = static_cast<const BF16*>(input.const_data_ptr());
+  auto* dst = static_cast<uint8_t*>(out.mutable_data_ptr());
+  auto* s = scales.mutable_data_ptr<float>();
+  const torch::stable::accelerator::DeviceGuard guard(input.get_device_index());
+  const auto stream = get_current_cuda_stream();
+  if (width < 8) {
+    quantize_direct<<<rows, kWarp, 0, stream>>>(src, dst, s, width);
+  } else {
+    // After peeling, input_offset + start + head is a multiple of 8 elements.
+    // Every pack therefore starts at output_offset - input_offset modulo 8
+    // in the output, even when the row width is odd.
+    const auto input_offset = (reinterpret_cast<uintptr_t>(src) / sizeof(BF16)) & 7;
+    const auto output_offset = reinterpret_cast<uintptr_t>(dst) & 7;
+    const auto delta = (output_offset - input_offset) & 7;
+    const int64_t cols = width / 8;
+    auto launch = [&](auto count) {
+      constexpr int packs = decltype(count)::value;
+      int threads = 256;
+      if constexpr (packs != 0) {
+        const int warps = (cols + packs * kWarp - 1) / (packs * kWarp);
+        threads = warps * kWarp;
+      }
+      if (input_offset == 0 && output_offset == 0 && width % 8 == 0) {
+        quantize_tile<packs, false><<<rows, threads, 0, stream>>>(src, dst, s, width);
+      } else if (delta & 1) {
+        quantize_tile<packs, true, 1><<<rows, threads, 0, stream>>>(src, dst, s, width);
+      } else if (delta & 2) {
+        quantize_tile<packs, true, 2><<<rows, threads, 0, stream>>>(src, dst, s, width);
+      } else if (delta & 4) {
+        quantize_tile<packs, true, 4><<<rows, threads, 0, stream>>>(src, dst, s, width);
+      } else {
+        quantize_tile<packs, true><<<rows, threads, 0, stream>>>(src, dst, s, width);
+      }
+    };
+    // Small batches need more parallelism within each row. Larger batches
+    // can amortize reductions by keeping more values in each thread.
+    if (width > kMaxThreads * 64) {
+      // At most eight 8-element packs per thread fit the register tile.
+      launch(std::integral_constant<int, 0>{});
+    } else if (rows <= 256 && cols <= 2 * kMaxThreads) {
+      launch(std::integral_constant<int, 2>{});
+    } else if (cols <= 4 * kMaxThreads && (rows < 2048 || cols <= 128)) {
+      launch(std::integral_constant<int, 4>{});
+    } else {
+      launch(std::integral_constant<int, 8>{});
+    }
+  }
+  check_hggc(hggcGetLastError());
+}
