@@ -151,8 +151,10 @@ Set the lock's `tag`, `reference_sha256` (SHA-256 of the full tagged reference
 without a trailing newline) and `digest` (the registry manifest digest).
 The trusted workflow checks the tag against the registry manifest and runs
 the selected tests by digest. An unreachable registry or mismatched lock
-fails validation. An explicit digest in the image reference needs no tag
-lookup. Changes to either image file or the PR image selector run all
+fails validation. To pin a digest directly, change only `runtime_image` to
+`<same-repository>@sha256:<64-hex>`. PR CI and Nightly use that digest
+without a registry lookup. The existing tag lock can stay unchanged.
+Changes to either image file or the PR image selector run all
 upstream reuse modules. Other PRs and scheduled Nightly runs keep their
 defaults until the change merges.
 

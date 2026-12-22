@@ -105,7 +105,7 @@ def pr_image(monkeypatch):
 
 
 def test_pr_image_selection_uses_only_explicit_changes(pr_image, monkeypatch):
-    select, config, _ = pr_image
+    select, _, _ = pr_image
     calls = registry(monkeypatch)
     assert select() == DIGEST
     assert select(paths=[ppu_pr_image.LOCK]) == DIGEST
@@ -116,9 +116,19 @@ def test_pr_image_selection_uses_only_explicit_changes(pr_image, monkeypatch):
     assert select(paths=["vllm_sail/platform.py"]) == ""
     assert select(base="releases/v0.34.0") == ""
     assert select(large=True, changed=False) == ""
-    config["runtime_image"] = REPO + "@" + DIGEST
-    assert select(paths=[ppu_pr_image.CONFIG]) == DIGEST
     assert len(calls) == 3
+
+
+def test_explicit_pin_overrides_old_tag_lock_without_registry(pr_image):
+    select, config, lock = pr_image
+    pin = "sha256:" + "7" * 64
+    assert pin != lock["digest"]
+    config["runtime_image"] = REPO + "@" + pin
+    assert select(paths=[ppu_pr_image.CONFIG]) == pin
+    assert images.select_recipe_image(config, {}) == {
+        "image": config["runtime_image"],
+        "digest": "@" + pin,
+    }
 
 
 def test_pr_image_rejects_well_formed_but_stale_lock(pr_image, monkeypatch):
@@ -299,11 +309,14 @@ def test_default_versioned_tag_is_pinned(env, monkeypatch):
 
 def test_checked_in_default_uses_verified_digest_without_registry():
     config = images.load_ci_images()
-    lock = json.loads(
-        images.Path(images.__file__)
-        .with_name("ppu_recipe_default_image.lock.json")
-        .read_text()
-    )
+    image = config["runtime_image"]
+    if "@" in image:
+        digest = image.split("@", 1)[1]
+    else:
+        lock = images.Path(images.__file__).with_name(
+            "ppu_recipe_default_image.lock.json"
+        )
+        digest = json.loads(lock.read_text())["digest"]
     # The old host workflow exported the reviewed main config over any ambient
     # default image. Neither a stale default tag nor an unused override repo
     # may cause a private registry read for a no-input Nightly run.
@@ -314,8 +327,8 @@ def test_checked_in_default_uses_verified_digest_without_registry():
             "PPU_CI_RUNTIME_IMAGE_REPO": "other.example/unused",
         },
     ) == {
-        "image": images._image_repo(config["runtime_image"]) + "@" + lock["digest"],
-        "digest": "@" + lock["digest"],
+        "image": images._image_repo(image) + "@" + digest,
+        "digest": "@" + digest,
     }
 
 
