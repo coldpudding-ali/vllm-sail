@@ -215,7 +215,9 @@ The gate rejects missing files, shards or ranks, unexpected skips, and files
 without passing tests.
 
 The authorized `/ci run` dispatcher loads workflows from the default branch.
-Use `ci-preview` to verify workflow changes before merge. Older release
+Use `ci-preview` to verify workflow changes before merge. On `main` PRs,
+a [verified preview](../../CONTRIBUTING.md#when-a-preview-counts-toward-ppu-ci)
+can satisfy `PPU CI` without a separate `/ci run`. Older release
 branches keep their single-card launcher or skip reuse if they predate it.
 
 ## 3. Run device correctness tests

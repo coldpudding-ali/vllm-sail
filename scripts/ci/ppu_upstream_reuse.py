@@ -167,6 +167,7 @@ def selection(modules, scope, changes, requested=()):
             "scripts/ci/ppu_k8s_pod_entrypoint.sh",
             "scripts/ci/ppu_runtime_container.sh",
             "scripts/ci/ppu_ci_command.py",
+            "scripts/ci/ppu_ci_plan.py",
             "scripts/ci/ppu_ci_deps.sh",
             "scripts/ci/ppu_image_stack.py",
             "scripts/ci/ppu_wheel_manifest.py",

@@ -1605,12 +1605,13 @@ def test_author_association_never_grants_authority():
     assert not gh.writes(DISPATCH)
 
 
-def test_stdlib_only_python310_syntax_and_physical_line_budget():
+@pytest.mark.parametrize("filename", ["ppu_ci_command.py", "ppu_ci_plan.py"])
+def test_stdlib_only_python310_syntax_and_physical_line_budget(filename):
     import ast
     import sys
     from pathlib import Path
 
-    source = Path(module().__file__).read_text()
+    source = Path(module().__file__).with_name(filename).read_text()
     assert len(source.splitlines()) <= 700
     tree = ast.parse(source, feature_version=(3, 10))
     for node in ast.walk(tree):
@@ -1620,7 +1621,10 @@ def test_stdlib_only_python310_syntax_and_physical_line_budget():
                 for alias in node.names
             )
         elif isinstance(node, ast.ImportFrom):
-            assert node.module.split(".")[0] in sys.stdlib_module_names
+            if filename == "ppu_ci_command.py" and node.module == "scripts.ci":
+                assert [alias.name for alias in node.names] == ["ppu_ci_plan"]
+            else:
+                assert node.module.split(".")[0] in sys.stdlib_module_names
 
 
 @pytest.mark.parametrize(
@@ -1935,7 +1939,7 @@ def test_changed_paths_reject_boolean_file_count_before_api_calls():
     assert gh.calls == []
 
 
-# Reuse is a trusted executor optimization, never a command/dispatch decision.
+# Wheel reuse is a trusted executor optimization.
 
 
 def base_tree():
@@ -2017,6 +2021,459 @@ def tree_payload(entries, truncated=False):
 
 def add_tree(gh, sha, payload):
     return gh.add("GET", ROOT + f"/git/trees/{sha}", payload, params={"recursive": 1})
+
+
+PREVIEW_RUNS = "/actions/workflows/ppu-build-and-test.yaml/runs"
+PREVIEW_PATH = "tests/upstream_reuse/modules/quantization.json"
+PREVIEW_JOBS = "/actions/runs/500/attempts/2/jobs"
+PREVIEW_URL = f"https://github.example/{REPO}/actions/runs/500/attempts/2"
+
+
+def preview_setup(
+    *, paths=(PREVIEW_PATH,), scope="pr", status="completed", conclusion="success"
+):
+    control, gh, _ = command_setup(value="write")
+    base = ENV["GITHUB_SHA"]
+    repo = {"full_name": REPO}
+    pr = {
+        **PR,
+        "base": {"sha": base, "ref": "main", "repo": repo},
+        "head": {**PR["head"], "repo": repo},
+        "labels": [{"name": "ci-preview"}],
+        "changed_files": len(paths),
+    }
+    if scope == "all":
+        pr["labels"].append({"name": "ready-run-all-tests"})
+    preview = {
+        "id": 500,
+        "run_attempt": 2,
+        "event": "pull_request",
+        "head_sha": SHA,
+        "head_branch": PR["head"]["ref"],
+        "head_repository": repo,
+        "repository": repo,
+        "path": ".github/workflows/ppu-build-and-test.yaml",
+        "display_title": f"PPU preview PR #7 @ {OLD} ({scope})",
+        "referenced_workflows": [{"sha": OLD, "ref": "refs/pull/7/merge"}],
+        "status": status,
+        "conclusion": conclusion,
+    }
+    gh.page(
+        PREVIEW_RUNS, [preview], "workflow_runs", event="pull_request", head_sha=SHA
+    )
+    gh.add("GET", ROOT + "/pulls/7", pr)
+    gh.add("GET", ROOT + f"/compare/main...{SHA}", {"behind_by": 0})
+    gh.page("/pulls/7/files", [{"filename": path} for path in paths])
+    gh.add(
+        "GET",
+        ROOT + f"/git/commits/{OLD}",
+        {"tree": {"sha": BLOB}, "parents": [{"sha": base}, {"sha": SHA}]},
+    )
+    gh.add("GET", ROOT + f"/git/commits/{SHA}", {"tree": {"sha": BLOB}})
+    tree = base_tree()
+    add_tree(gh, base, tree_payload(list(tree.values())))
+    tree.update({p: tree_entry(p, CHANGED) for p in paths})
+    add_tree(gh, SHA, tree_payload(list(tree.values())))
+    gh.page(
+        PREVIEW_JOBS,
+        [
+            {
+                "name": "PPU CI gate",
+                "conclusion": "success",
+                "steps": [
+                    {
+                        "name": "Require every PPU stage to succeed",
+                        "conclusion": "success",
+                    }
+                ],
+            }
+        ],
+        "jobs",
+    )
+    gh.page(f"/commits/{SHA}/statuses", [])
+    control.event = {**EVENT, "workflow_run": copy.deepcopy(preview)}
+    return control, gh, pr, preview
+
+
+@pytest.mark.parametrize("scope", ["pr", "all"])
+def test_preview_reports_on_head_and_command_reuses_success(scope):
+    control, gh, _, preview = preview_setup(scope=scope)
+    # Label churn can create a newer workflow in which all jobs skipped.
+    skipped = {**preview, "id": 501, "display_title": "PPU build and test"}
+    gh.page(
+        PREVIEW_RUNS,
+        [skipped, preview],
+        "workflow_runs",
+        event="pull_request",
+        head_sha=SHA,
+    )
+    control.preview()
+    payload = gh.writes(f"/statuses/{SHA}")[0][2]
+    assert (payload["state"], payload["context"], payload["target_url"]) == (
+        "success",
+        "PPU CI",
+        PREVIEW_URL,
+    )
+    gh.page(f"/commits/{SHA}/statuses", [payload])
+    control.command()
+    assert PREVIEW_URL in reply(gh)
+    assert states(gh) == ["success"]
+    assert not gh.writes(DISPATCH)
+
+
+@pytest.mark.parametrize("status", ["requested", "queued", "in_progress"])
+def test_command_defers_to_matching_live_preview(status):
+    control, gh, _, _ = preview_setup(status=status, conclusion=None)
+    control.command()
+    assert PREVIEW_URL in reply(gh)
+    assert not gh.writes(DISPATCH) and not states(gh)
+
+
+def test_preview_requiring_action_allows_formal_dispatch():
+    control, gh, _, _ = preview_setup(conclusion="action_required")
+    control.command()
+    assert len(gh.writes(DISPATCH)) == 1
+    assert states(gh) == ["pending"]
+
+
+@pytest.mark.parametrize(
+    "status,conclusion", [("in_progress", None), ("completed", "success")]
+)
+def test_removing_preview_label_allows_writer_to_force_formal_ci(status, conclusion):
+    control, gh, pr, _ = preview_setup(status=status, conclusion=conclusion)
+    pr["labels"] = []
+    control.command()
+    assert len(gh.writes(DISPATCH)) == 1
+    assert states(gh) == ["pending"]
+    assert not any(call[1] == ROOT + PREVIEW_RUNS for call in gh.calls)
+
+
+@pytest.mark.parametrize("missing", ["run", "pr", "both"])
+def test_missing_head_repository_never_credits_an_older_preview(missing):
+    control, gh, pr, older = preview_setup()
+    latest = {**older, "id": 501}
+    if missing in {"run", "both"}:
+        latest["head_repository"] = None
+    if missing in {"pr", "both"}:
+        pr["head"]["repo"] = None
+    gh.page(
+        PREVIEW_RUNS,
+        [latest, older],
+        "workflow_runs",
+        event="pull_request",
+        head_sha=SHA,
+    )
+    assert module().plan.latest(control, pr) is None
+    for trigger in (latest, older):
+        control.event["workflow_run"] = trigger
+        control.preview()
+    assert not states(gh)
+
+
+@pytest.mark.parametrize("scope", ["pr", "all"])
+@pytest.mark.parametrize(
+    "state,description",
+    [
+        ("pending", "Preview requires all tests. Use /ci run."),
+        ("pending", "Queued by @maintainer"),
+        ("pending", "Running (attempt 1)"),
+        ("success", "Passed (attempt 1)"),
+        ("failure", "ppu failed (attempt 1)"),
+    ],
+)
+def test_preview_publish_respects_status_written_after_lookup(
+    scope, state, description
+):
+    control, gh, pr, _ = preview_setup(scope=scope)
+    plan = module().plan
+    preview = plan.lookup(control, pr)
+    assert preview and preview.passed
+    gh.page(
+        f"/commits/{SHA}/statuses",
+        [{"context": "PPU CI", "state": state, "description": description}],
+    )
+    can_replace = scope == "all" and description.startswith("Preview requires all")
+    assert plan.publish(control, pr, preview) is can_replace
+    assert states(gh) == (["success"] if can_replace else [])
+
+
+def test_preview_start_marks_pending_and_does_not_duplicate_partial_lanes():
+    control, gh, _, _ = preview_setup(status="in_progress", conclusion=None)
+    control.preview()
+    assert states(gh) == ["pending"]
+    control, gh, _, _ = preview_setup(
+        status="in_progress",
+        conclusion=None,
+        paths=("scripts/ci/ppu_upstream_reuse.py",),
+    )
+    control.command()
+    assert "remaining lanes" in reply(gh) and not gh.writes(DISPATCH)
+
+
+@pytest.mark.parametrize(
+    "description,expected",
+    [
+        ("Preview pr success (attempt 2)", ["pending"]),
+        ("Preview all success (attempt 1)", []),
+        ("Passed (attempt 1)", []),
+    ],
+)
+def test_late_full_suite_request_invalidates_only_narrow_previews(
+    description, expected
+):
+    control, gh, pr, _ = preview_setup(scope="all")
+    control.event = {"label": {"name": "ready-run-all-tests"}, "pull_request": pr}
+    gh.page(
+        f"/commits/{SHA}/statuses", [{"context": "PPU CI", "description": description}]
+    )
+    control.preview()
+    assert states(gh) == expected
+
+
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "timed_out"])
+def test_unsuccessful_preview_does_not_dispatch_or_pass(conclusion):
+    control, gh, _, _ = preview_setup(conclusion=conclusion)
+    control.preview()
+    assert states(gh) == ["failure"]
+    assert not gh.writes(DISPATCH)
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["label_removed", "base_moved", "missing_gate", "skipped", "action_required"],
+)
+def test_completed_preview_closes_its_own_unverified_pending_status(reason):
+    control, gh, pr, run = preview_setup(status="in_progress", conclusion=None)
+    control.preview()
+    pending = gh.writes(f"/statuses/{SHA}")[0][2]
+    gh.page(f"/commits/{SHA}/statuses", [pending])
+    run.update(status="completed", conclusion="success")
+    if reason == "label_removed":
+        pr["labels"] = []
+        run["conclusion"] = "cancelled"
+    elif reason == "base_moved":
+        pr["base"]["sha"] = control.env["GITHUB_SHA"] = "d" * 40
+    elif reason == "missing_gate":
+        gh.page(PREVIEW_JOBS, [], "jobs")
+    else:
+        run["conclusion"] = reason
+    control.event["workflow_run"] = run
+    control.preview()
+    assert states(gh) == ["pending", "error"]
+    error = gh.writes(f"/statuses/{SHA}")[-1][2]
+    assert error["target_url"] == PREVIEW_URL
+    assert "/ci run" in error["description"]
+    gh.page(f"/commits/{SHA}/statuses", [error])
+    control.preview()
+    assert states(gh) == ["pending", "error"]
+
+
+@pytest.mark.parametrize("rerun", [True, False])
+def test_latest_unverified_preview_revokes_older_success_on_same_head(rerun):
+    control, gh, pr, run = preview_setup()
+    control.preview()
+    gh.page(f"/commits/{SHA}/statuses", [gh.writes(f"/statuses/{SHA}")[0][2]])
+    pr["base"]["sha"] = control.env["GITHUB_SHA"] = "d" * 40
+    new = {**run, "conclusion": "failure"}
+    new.update({"run_attempt": 3} if rerun else {"id": 501, "run_attempt": 1})
+    gh.page(
+        PREVIEW_RUNS,
+        [new] if rerun else [new, run],
+        "workflow_runs",
+        event="pull_request",
+        head_sha=SHA,
+    )
+    control.event["workflow_run"] = new
+    control.preview()
+    assert states(gh) == ["success", "error"]
+    target = gh.writes(f"/statuses/{SHA}")[-1][2]["target_url"]
+    assert target.endswith(f"/runs/{new['id']}/attempts/{new['run_attempt']}")
+
+
+@pytest.mark.parametrize(
+    "state,description,target",
+    [
+        ("pending", "Queued by @maintainer", PREVIEW_URL),
+        ("success", "Passed (attempt 1)", PREVIEW_URL),
+        ("pending", "Preview requires all tests. Use /ci run.", PREVIEW_URL),
+        ("pending", "Preview pr running (attempt 1)", PREVIEW_URL[:-1] + "1"),
+        ("pending", "Preview pr running (attempt 3)", PREVIEW_URL[:-1] + "3"),
+        ("success", "Preview pr success (attempt 3)", PREVIEW_URL[:-1] + "3"),
+        (
+            "success",
+            "Preview pr success (attempt 2)",
+            PREVIEW_URL.replace("500", "501"),
+        ),
+        ("success", "Preview pr success (attempt 2)", "https://other.example/runs/500"),
+    ],
+)
+def test_preview_cleanup_preserves_other_status_owners(state, description, target):
+    control, gh, pr, _ = preview_setup(conclusion="cancelled")
+    pr["labels"] = []
+    status = dict(
+        context="PPU CI", state=state, description=description, target_url=target
+    )
+    gh.page(f"/commits/{SHA}/statuses", [status])
+    control.preview()
+    assert not states(gh)
+
+
+@pytest.mark.parametrize("change", ["attempt", "run", "head", "closed", "release"])
+def test_obsolete_preview_completion_cannot_revoke_a_status(change):
+    control, gh, pr, run = preview_setup(status="in_progress", conclusion=None)
+    control.preview()
+    gh.page(f"/commits/{SHA}/statuses", [gh.writes(f"/statuses/{SHA}")[0][2]])
+    pr["labels"] = []
+    run.update(status="completed", conclusion="cancelled")
+    control.event["workflow_run"] = copy.deepcopy(run)
+    if change == "attempt":
+        run["run_attempt"] += 1
+    elif change == "run":
+        run["id"] += 1
+    elif change == "head":
+        pr["head"]["sha"] = OLD
+    elif change == "closed":
+        pr["state"] = "closed"
+    else:
+        pr["base"]["ref"] = "releases/next"
+    control.preview()
+    assert states(gh) == ["pending"]
+
+
+def test_preview_gate_api_error_retires_pending_and_surfaces_failure():
+    control, gh, _, _ = preview_setup()
+    status = {
+        "context": "PPU CI",
+        "state": "pending",
+        "description": "Preview pr running (attempt 2)",
+        "target_url": PREVIEW_URL,
+    }
+    gh.page(f"/commits/{SHA}/statuses", [status])
+    gh.page(PREVIEW_JOBS, http_error(404))
+    with pytest.raises(HTTPError, match="404"):
+        control.preview()
+    assert states(gh) == ["error"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "draft",
+        "closed",
+        "unlabeled",
+        "release",
+        "all_late",
+        "wrong_head",
+        "wrong_base",
+        "foreign",
+        "different_merge",
+        "wrong_event",
+        "wrong_path",
+        "other_pr",
+        "stale_attempt",
+        "newer_failed",
+        "wrong_tree",
+        "missing_gate",
+        "skipped_gate",
+        "missing_step",
+        "unverified_diff",
+        "different_diff",
+        "formal_pending",
+        "formal_failure",
+        "late_push",
+    ],
+)
+def test_preview_rejects_stale_incomplete_or_untrusted_evidence(case):
+    control, gh, pr, preview = preview_setup()
+    if case == "draft":
+        pr["draft"] = True
+    elif case == "closed":
+        pr["state"] = "closed"
+    elif case == "unlabeled":
+        pr["labels"] = []
+    elif case == "release":
+        pr["base"]["ref"] = "releases/next"
+    elif case == "all_late":
+        pr["labels"].append({"name": "ready-run-all-tests"})
+    elif case == "wrong_head":
+        preview["head_sha"] = OLD
+    elif case == "wrong_base":
+        pr["base"]["sha"] = OLD
+    elif case == "foreign":
+        preview["repository"] = {"full_name": "other/repo"}
+    elif case == "different_merge":
+        preview["referenced_workflows"][0]["sha"] = SHA
+    elif case == "wrong_event":
+        preview["event"] = "workflow_dispatch"
+    elif case == "wrong_path":
+        preview["path"] = ".github/workflows/other.yaml"
+    elif case == "other_pr":
+        preview["display_title"] = preview["display_title"].replace("#7", "#9")
+    elif case == "stale_attempt":
+        control.event["workflow_run"]["run_attempt"] = 1
+    elif case == "newer_failed":
+        newer = {**preview, "id": 501, "conclusion": "failure"}
+        gh.page(
+            PREVIEW_RUNS,
+            [newer, preview],
+            "workflow_runs",
+            event="pull_request",
+            head_sha=SHA,
+        )
+    elif case == "wrong_tree":
+        gh.add("GET", ROOT + f"/git/commits/{SHA}", {"tree": {"sha": CHANGED}})
+    elif case == "missing_gate":
+        gh.page(PREVIEW_JOBS, [], "jobs")
+    elif case in {"skipped_gate", "missing_step"}:
+        result = "skipped" if case == "skipped_gate" else "success"
+        gh.page(
+            PREVIEW_JOBS,
+            [{"name": "PPU CI gate", "conclusion": result, "steps": []}],
+            "jobs",
+        )
+    elif case == "unverified_diff":
+        gh.page("/pulls/7/files", [], None)
+    elif case == "different_diff":
+        gh.page("/pulls/7/files", [{"filename": "other.py"}])
+    elif case.startswith("formal_"):
+        gh.page(
+            f"/commits/{SHA}/statuses",
+            [{"context": "PPU CI", "state": case[7:], "description": "Formal run"}],
+        )
+    elif case == "late_push":
+        gh.add(
+            "GET", ROOT + "/pulls/7", pr, pr, {**pr, "head": {**pr["head"], "sha": OLD}}
+        )
+    control.preview()
+    assert not states(gh)
+
+
+@pytest.mark.parametrize(
+    "path,expected",
+    [
+        (".github/workflows/_ppu-pin-ut.yaml", "models upstream"),
+        ("scripts/ci/ppu_e2e_select.py", "pin upstream"),
+        (".github/workflows/_ppu-upstream-reuse.yaml", "pin models"),
+        ("scripts/ci/ppu_upstream_reuse.py", "pin models"),
+        (".github/workflows/ppu-build-and-test.yaml", ""),
+        (".github/workflows/_ppu-build.yaml", ""),
+        ("scripts/ci/ppu_k8s_pod_entrypoint.sh", ""),
+        ("scripts/ci/ppu_ci_command.py", ""),
+    ],
+)
+def test_formal_validation_credits_only_unchanged_lanes(path, expected, github_output):
+    control, gh, _, _ = preview_setup(paths=(path,))
+    control.preview()
+    assert not states(gh)
+    control.event = {**EVENT, "inputs": INPUTS}
+    gh.page(RUNS, [], "workflow_runs", event="workflow_dispatch", status="success")
+    control.validate()
+    outputs = dict(
+        line.split("=", 1) for line in github_output.read_text().splitlines()
+    )
+    assert outputs.get("preview_lanes", "") == expected
+    assert outputs["skip_ppu"] == outputs["upstream_reuse_only"] == "false"
+    assert states(gh) == ["pending"]
 
 
 INVALID_TREE_ENTRIES = [
@@ -2205,6 +2662,7 @@ def test_command_does_not_inspect_files_or_choose_reuse():
     "extra",
     [
         {"skip_ppu": "true"},
+        {"preview_lanes": "pin models"},
         {"existing_build_run_id": "555"},
         {"native_reuse_run_id": "555"},
         {"wheel_source_sha": OLD},
