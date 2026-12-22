@@ -172,6 +172,8 @@ def selection(modules, scope, changes, requested=()):
             "scripts/ci/ppu_wheel_manifest.py",
             "scripts/ci/ppu_ci_images.py",
             "scripts/ci/ppu_ci_images.json",
+            "scripts/ci/ppu_recipe_default_image.lock.json",
+            "scripts/ci/ppu_pr_image.py",
             ".github/vllm-main-verified.commit",
         }:
             return sorted(modules), []

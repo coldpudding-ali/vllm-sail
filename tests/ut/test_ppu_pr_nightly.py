@@ -252,22 +252,24 @@ def test_pr_nightly_workflow_pins_same_head_recipe_only_and_keeps_ci_status_sepa
         == "${{ github.event.repository.default_branch }}"
     )
     assert jobs["select"]["needs"] == "validate"
-    assert jobs["select"]["permissions"] == {"contents": "read"}
+    assert jobs["select"]["permissions"] == {
+        "contents": "read",
+        "pull-requests": "read",
+    }
     assert jobs["select"]["outputs"] == {
+        "image_digest": "${{ steps.image.outputs.image_digest }}",
+        "image_outcome": "${{ steps.image.outcome }}",
         "recipe_models": "${{ steps.select.outputs.recipe_models }}",
         "recipe_matrix": "${{ steps.select.outputs.recipe_matrix }}",
     }
-    assert jobs["select"]["steps"][1]["with"] == {
+    assert jobs["select"]["steps"][2]["with"] == {
         "ref": "${{ inputs.head_sha }}",
         "path": "candidate",
         "persist-credentials": False,
     }
     assert jobs["build"]["needs"] == "select"
     assert jobs["build"]["with"]["pr_head_sha"] == "${{ inputs.head_sha }}"
-    assert jobs["validate"]["outputs"]["image_digest"] == (
-        "${{ steps.image.outputs.image_digest }}"
-    )
-    assert jobs["recipe"]["needs"] == ["validate", "select", "build"]
+    assert jobs["recipe"]["needs"] == ["select", "build"]
     assert "!cancelled()" in jobs["recipe"]["if"]
     assert "needs.select.result == 'success'" in jobs["recipe"]["if"]
     assert "needs.build.result == 'success'" in jobs["recipe"]["if"]
@@ -275,7 +277,7 @@ def test_pr_nightly_workflow_pins_same_head_recipe_only_and_keeps_ci_status_sepa
     assert "needs.select.outputs.recipe_matrix != ''" in jobs["recipe"]["if"]
     assert jobs["recipe"]["with"] == {
         "pr_mode": False,
-        "image_digest": "${{ needs.validate.outputs.image_digest }}",
+        "image_digest": "${{ needs.select.outputs.image_digest }}",
         "pr_head_sha": "${{ inputs.head_sha }}",
         "wheel_source_sha": "${{ inputs.head_sha }}",
         "build_run_id": "${{ github.run_id }}",

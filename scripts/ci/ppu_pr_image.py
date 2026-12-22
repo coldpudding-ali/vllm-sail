@@ -61,7 +61,7 @@ def select_digest(controller, number, head):
     except (KeyError, ValueError, TypeError, RecursionError):
         raise Rejected(
             "Invalid PR runtime image. Check the trusted repository, "
-            "image tag and matching digest lock."
+            "registry access and that the lock matches the tag's current manifest."
         ) from None
 
 

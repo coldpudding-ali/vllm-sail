@@ -133,21 +133,27 @@ def _image_repo(image: str) -> str:
 
 
 def pr_image_digest(config: object, lock: object) -> str:
-    """Accept an offline pin only in the workflow's own runtime repository."""
+    """Verify changed tags against the workflow's own runtime repository."""
     image = _parse_config(config)["runtime_image"]
-    if _image_repo(image) != _image_repo(load_ci_images()["runtime_image"]):
+    repo = _image_repo(load_ci_images()["runtime_image"])
+    if _image_repo(image) != repo:
         raise ValueError("PR image repository is not allowed")
     if "@" in image:
         return image.split("@", 1)[1]
+    tag = image.rsplit(":", 1)[1]
     if (
         not isinstance(lock, dict)
-        or lock.get("tag") != image.rsplit(":", 1)[1]
+        or lock.get("tag") != tag
         or lock.get("reference_sha256") != hashlib.sha256(image.encode()).hexdigest()
         or not isinstance(lock.get("digest"), str)
         or not _DIGEST_RE.fullmatch(lock["digest"])
     ):
         raise ValueError("PR image requires a matching digest lock")
-    return lock["digest"]
+    with _stage("registry-manifest"):
+        digest = resolve_manifest_digest(repo, tag)
+    if digest != lock["digest"]:
+        raise ValueError("PR image digest does not match the registry tag")
+    return digest
 
 
 class _NoRedirect(HTTPRedirectHandler):

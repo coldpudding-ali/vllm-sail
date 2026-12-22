@@ -3044,6 +3044,34 @@ def test_nightly_executor_binds_writer_comment_to_current_pr_head(
 
 
 @pytest.mark.parametrize(
+    "image_outcome,expected",
+    [
+        ("failure", "Runtime image validation failed"),
+        ("success", "Case selection failed"),
+    ],
+)
+def test_nightly_reports_selection_failure_to_pr(image_outcome, expected):
+    from scripts.ci.ppu_pr_nightly import NightlyController
+
+    needs = {
+        "select": {"result": "failure", "outputs": {"image_outcome": image_outcome}},
+        "build": {"result": "skipped"},
+        "recipe": {"result": "skipped"},
+    }
+    current, gh, _ = make_controller(
+        {"inputs": {**INPUTS, "case_id": "all"}}, {"NEEDS": json.dumps(needs)}
+    )
+    gh.page(COMMENTS, [])
+    gh.add("POST", ROOT + COMMENTS, {})
+    control = NightlyController(gh, current.event, current.env)
+    with pytest.raises(module().Rejected, match=expected):
+        control.report()
+    assert f"**{expected}**" in reply(gh)
+    assert SHA in reply(gh) and control.execution_url in reply(gh)
+    assert states(gh) == []
+
+
+@pytest.mark.parametrize(
     "case_result,reason",
     [
         ("success", "not_applicable"),

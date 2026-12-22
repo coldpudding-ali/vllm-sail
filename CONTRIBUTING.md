@@ -148,9 +148,12 @@ workflow's default runtime image unless the PR changes
 To test a new tag, keep the same image repository and update both files.
 Set the lock's `tag`, `reference_sha256` (SHA-256 of the full tagged reference
 without a trailing newline) and `digest` (the registry manifest digest).
-The trusted workflow checks the repository and lock, then runs the selected
-tests by digest. An invalid override fails validation. Other PRs and scheduled
-Nightly runs keep their defaults until the change merges.
+The trusted workflow checks the tag against the registry manifest and runs
+the selected tests by digest. An unreachable registry or mismatched lock
+fails validation. An explicit digest in the image reference needs no tag
+lookup. Changes to either image file or the PR image selector run all
+upstream reuse modules. Other PRs and scheduled Nightly runs keep their
+defaults until the change merges.
 
 Dispatch PPU debug (`ppu-debug.yaml`) to rerun pin UT and/or model tests on
 existing builds.

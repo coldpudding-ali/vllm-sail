@@ -104,16 +104,38 @@ def pr_image(monkeypatch):
     return select, config, lock
 
 
-def test_pr_image_selection_uses_only_explicit_changes(pr_image):
+def test_pr_image_selection_uses_only_explicit_changes(pr_image, monkeypatch):
     select, config, _ = pr_image
+    calls = registry(monkeypatch)
     assert select() == DIGEST
     assert select(paths=[ppu_pr_image.LOCK]) == DIGEST
+    assert select(large=True) == DIGEST
+    assert [request.full_url for request, _ in calls] == [
+        "https://registry.example/v2/team/runtime/manifests/candidate"
+    ] * 3
     assert select(paths=["vllm_sail/platform.py"]) == ""
     assert select(base="releases/v0.34.0") == ""
-    assert select(large=True) == DIGEST
     assert select(large=True, changed=False) == ""
     config["runtime_image"] = REPO + "@" + DIGEST
     assert select(paths=[ppu_pr_image.CONFIG]) == DIGEST
+    assert len(calls) == 3
+
+
+def test_pr_image_rejects_well_formed_but_stale_lock(pr_image, monkeypatch):
+    select, _, lock = pr_image
+    lock["digest"] = "sha256:" + "e" * 64
+    calls = registry(monkeypatch)
+    with pytest.raises(Rejected, match="Invalid PR runtime image"):
+        select(paths=[ppu_pr_image.LOCK])
+    assert len(calls) == 1
+
+
+def test_pr_image_registry_failure_does_not_fall_back_or_leak(pr_image, monkeypatch):
+    select, _, _ = pr_image
+    registry(monkeypatch, error=URLError("private registry details"))
+    with pytest.raises(Rejected, match="Invalid PR runtime image") as exc:
+        select()
+    assert "private registry details" not in str(exc.value)
 
 
 @pytest.mark.parametrize("field", ["tag", "reference_sha256", "digest"])

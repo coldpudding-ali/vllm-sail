@@ -432,14 +432,29 @@ def test_executor_uses_only_dispatch_with_a_stable_request_identity():
 def test_pr_image_selection_follows_authorization_on_the_trusted_checkout(name):
     config = workflow(name)
     assert "image_digest" not in config[True]["workflow_dispatch"]["inputs"]
-    validate = config["jobs"]["validate"]
-    assert (
-        validate["outputs"]["image_digest"] == "${{ steps.image.outputs.image_digest }}"
-    )
-    checkout, authorize, image = validate["steps"]
+    jobs = config["jobs"]
+    validate = jobs["validate"]
+    assert validate["steps"][1]["run"].endswith(" validate")
+    if name == "ppu-pr-nightly.yaml":
+        job = jobs["select"]
+        assert job["needs"] == "validate"
+        checkout, image, candidate = job["steps"][:3]
+        assert candidate["with"]["ref"] == "${{ inputs.head_sha }}"
+    else:
+        job = validate
+        checkout, _, image = job["steps"]
+    assert job["outputs"]["image_digest"] == "${{ steps.image.outputs.image_digest }}"
     assert checkout["with"]["ref"] == "${{ github.sha }}"
-    assert authorize["run"].endswith(" validate")
     assert image["id"] == "image"
+    assert image["env"]["PPU_CI_MANIFEST_PULL_AUTH"] == (
+        "${{ secrets.PPU_CI_MANIFEST_PULL_AUTH }}"
+    )
+    assert all(
+        "PPU_CI_MANIFEST_PULL_AUTH" not in step.get("env", {})
+        for other in jobs.values()
+        for step in other.get("steps", [])
+        if step is not image
+    )
     assert image["run"] == "python3 -m scripts.ci.ppu_pr_image"
     assert image["env"]["HEAD_SHA"] == "${{ inputs.head_sha }}"
     assert image["env"]["PR_NUMBER"] == "${{ inputs.pr_number }}"
