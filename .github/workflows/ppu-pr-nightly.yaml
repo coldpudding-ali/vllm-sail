@@ -43,6 +43,8 @@ jobs:
       contents: read
       pull-requests: read
       issues: read
+    outputs:
+      image_digest: ${{ steps.image.outputs.image_digest }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,6 +56,14 @@ jobs:
           INPUTS_JSON: ${{ toJSON(inputs) }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: python3 -m scripts.ci.ppu_pr_nightly validate
+      - name: Select the verified PR runtime image
+        id: image
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+        run: python3 -m scripts.ci.ppu_pr_image
 
   select:
     name: Resolve requested Nightly cases
@@ -131,7 +141,7 @@ jobs:
 
   recipe:
     name: PR Nightly Recipe
-    needs: [select, build]
+    needs: [validate, select, build]
     if: >-
       !cancelled() &&
       needs.select.result == 'success' &&
@@ -145,6 +155,7 @@ jobs:
     with:
       # Model Sanity's non-PR mode requires exact source and same-run wheels.
       pr_mode: false
+      image_digest: ${{ needs.validate.outputs.image_digest }}
       pr_head_sha: ${{ inputs.head_sha }}
       wheel_source_sha: ${{ inputs.head_sha }}
       build_run_id: ${{ github.run_id }}

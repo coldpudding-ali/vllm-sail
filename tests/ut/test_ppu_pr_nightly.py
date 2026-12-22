@@ -264,7 +264,10 @@ def test_pr_nightly_workflow_pins_same_head_recipe_only_and_keeps_ci_status_sepa
     }
     assert jobs["build"]["needs"] == "select"
     assert jobs["build"]["with"]["pr_head_sha"] == "${{ inputs.head_sha }}"
-    assert jobs["recipe"]["needs"] == ["select", "build"]
+    assert jobs["validate"]["outputs"]["image_digest"] == (
+        "${{ steps.image.outputs.image_digest }}"
+    )
+    assert jobs["recipe"]["needs"] == ["validate", "select", "build"]
     assert "!cancelled()" in jobs["recipe"]["if"]
     assert "needs.select.result == 'success'" in jobs["recipe"]["if"]
     assert "needs.build.result == 'success'" in jobs["recipe"]["if"]
@@ -272,6 +275,7 @@ def test_pr_nightly_workflow_pins_same_head_recipe_only_and_keeps_ci_status_sepa
     assert "needs.select.outputs.recipe_matrix != ''" in jobs["recipe"]["if"]
     assert jobs["recipe"]["with"] == {
         "pr_mode": False,
+        "image_digest": "${{ needs.validate.outputs.image_digest }}",
         "pr_head_sha": "${{ inputs.head_sha }}",
         "wheel_source_sha": "${{ inputs.head_sha }}",
         "build_run_id": "${{ github.run_id }}",

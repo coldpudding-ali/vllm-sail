@@ -428,6 +428,23 @@ def test_executor_uses_only_dispatch_with_a_stable_request_identity():
     assert set(config["jobs"]) == {"validate", "cpu", "ppu", "report"}
 
 
+@pytest.mark.parametrize("name", ["ppu-pr-ci.yaml", "ppu-pr-nightly.yaml"])
+def test_pr_image_selection_follows_authorization_on_the_trusted_checkout(name):
+    config = workflow(name)
+    assert "image_digest" not in config[True]["workflow_dispatch"]["inputs"]
+    validate = config["jobs"]["validate"]
+    assert (
+        validate["outputs"]["image_digest"] == "${{ steps.image.outputs.image_digest }}"
+    )
+    checkout, authorize, image = validate["steps"]
+    assert checkout["with"]["ref"] == "${{ github.sha }}"
+    assert authorize["run"].endswith(" validate")
+    assert image["id"] == "image"
+    assert image["run"] == "python3 -m scripts.ci.ppu_pr_image"
+    assert image["env"]["HEAD_SHA"] == "${{ inputs.head_sha }}"
+    assert image["env"]["PR_NUMBER"] == "${{ inputs.pr_number }}"
+
+
 def test_executor_separates_read_only_pr_execution_and_always_reporting():
     jobs = workflow("ppu-pr-ci.yaml")["jobs"]
     cpu = jobs["cpu"]
@@ -448,6 +465,7 @@ def test_executor_separates_read_only_pr_execution_and_always_reporting():
     assert "secrets" not in ppu
     assert ppu["with"] == {
         "pr_head_sha": "${{ inputs.head_sha }}",
+        "image_digest": "${{ needs.validate.outputs.image_digest }}",
         "skip_ppu": "${{ needs.validate.outputs.skip_ppu == 'true' }}",
         "existing_build_run_id": "${{ needs.validate.outputs.existing_build_run_id }}",
         "resolve_native_donors": True,
@@ -480,7 +498,7 @@ def test_executor_separates_read_only_pr_execution_and_always_reporting():
             "changed_files",
             "upstream_reuse_only",
         )
-    }
+    } | {"image_digest": "${{ steps.image.outputs.image_digest }}"}
     report = jobs["report"]
     assert report["if"] == "always()"
     assert report["needs"] == ["validate", "cpu", "ppu"]
@@ -803,6 +821,7 @@ def test_pr_pipeline_structure():
         assert "!cancelled()" in job["if"]
         forwarded = job["with"]
         assert forwarded["pr_mode"] is True
+        assert forwarded["image_digest"] == "${{ inputs.image_digest || '' }}"
         assert forwarded["pr_head_sha"] == EXPECTED_SHA
         assert forwarded["wheel_source_sha"] == "${{ inputs.wheel_source_sha || '' }}"
         assert forwarded["build_run_id"] == (

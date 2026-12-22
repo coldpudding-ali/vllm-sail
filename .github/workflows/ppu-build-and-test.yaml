@@ -22,6 +22,10 @@ on:
         description: Unix timestamp when validated wheels became available
         value: ${{ jobs.build.outputs.ready_epoch || jobs.runtime-image.outputs.ready_epoch }}
     inputs:
+      image_digest:
+        description: Validated PR runtime digest in the trusted repository
+        type: string
+        default: ""
       pr_head_sha:
         description: Exact PR head SHA under test
         type: string
@@ -454,6 +458,7 @@ jobs:
     uses: ./.github/workflows/_ppu-pin-ut.yaml
     with:
       pr_mode: true
+      image_digest: ${{ inputs.image_digest || '' }}
       pr_head_sha: ${{ inputs.pr_head_sha || github.sha }}
       build_run_id: ${{ inputs.existing_build_run_id || github.run_id }}
       wheel_source_sha: ${{ inputs.wheel_source_sha || '' }}
@@ -482,6 +487,7 @@ jobs:
     uses: ./.github/workflows/_ppu-model-tests.yaml
     with:
       pr_mode: true
+      image_digest: ${{ inputs.image_digest || '' }}
       pr_head_sha: ${{ inputs.pr_head_sha || github.sha }}
       build_run_id: ${{ inputs.existing_build_run_id || github.run_id }}
       wheel_source_sha: ${{ inputs.wheel_source_sha || '' }}
@@ -515,6 +521,7 @@ jobs:
     uses: ./.github/workflows/_ppu-recipe-fast-sanity.yaml
     with:
       pr_mode: true
+      image_digest: ${{ inputs.image_digest || '' }}
       pr_head_sha: ${{ inputs.pr_head_sha || github.sha }}
       build_run_id: ${{ inputs.existing_build_run_id || github.run_id }}
       wheel_source_sha: ${{ inputs.wheel_source_sha || '' }}
@@ -545,6 +552,7 @@ jobs:
     uses: ./.github/workflows/_ppu-upstream-reuse.yaml
     with:
       pr_mode: true
+      image_digest: ${{ inputs.image_digest || '' }}
       pr_head_sha: ${{ inputs.pr_head_sha || github.sha }}
       build_run_id: ${{ inputs.existing_build_run_id || github.run_id }}
       wheel_source_sha: ${{ inputs.wheel_source_sha || '' }}

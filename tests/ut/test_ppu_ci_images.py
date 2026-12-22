@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import base64
 import hashlib
 import io
 import json
@@ -10,6 +11,8 @@ from urllib.request import ProxyHandler
 import pytest
 
 from scripts.ci import ppu_ci_images as images
+from scripts.ci import ppu_pr_image
+from scripts.ci.ppu_ci_command import Rejected
 
 REPO = "registry.example/team/runtime"
 CONFIG = {"schema": 1, "runtime_image": REPO + ":v0.34.0-build"}
@@ -27,6 +30,109 @@ def isolate_image_environment(monkeypatch):
         pytest.fail("Unexpected registry lookup")
 
     monkeypatch.setattr(images, "build_opener", no_network)
+
+
+@pytest.fixture
+def pr_image(monkeypatch):
+    from tests.ut.test_ppu_ci_command import (
+        BLOB,
+        CHANGED,
+        OLD,
+        PR,
+        ROOT,
+        SHA,
+        add_tree,
+        executor_setup,
+        tree_entry,
+        tree_payload,
+    )
+
+    monkeypatch.setattr(images, "load_ci_images", lambda: CONFIG)
+    config = {"schema": 1, "runtime_image": REPO + ":candidate"}
+    lock = {
+        "tag": "candidate",
+        "reference_sha256": hashlib.sha256(
+            config["runtime_image"].encode()
+        ).hexdigest(),
+        "digest": DIGEST,
+    }
+
+    def select(
+        *,
+        paths=(ppu_pr_image.CONFIG, ppu_pr_image.LOCK),
+        mode="100644",
+        base="main",
+        head=SHA,
+        large=False,
+        changed=True,
+    ):
+        control, gh, _ = executor_setup()
+        pr = {
+            **PR,
+            "base": {**PR["base"], "ref": base, "sha": OLD},
+            "changed_files": 301 if large else len(paths),
+        }
+        gh.add("GET", ROOT + "/pulls/7", pr)
+        gh.page("/pulls/7/files", [{"filename": path} for path in paths])
+        entries = [
+            tree_entry(ppu_pr_image.CONFIG, oid=BLOB, mode=mode),
+            tree_entry(ppu_pr_image.LOCK, oid=CHANGED),
+        ]
+        add_tree(gh, SHA, tree_payload(entries))
+        if large:
+            ancestor = "d" * 40
+            gh.add(
+                "GET",
+                ROOT + f"/compare/{OLD}...{SHA}",
+                {"merge_base_commit": {"sha": ancestor}},
+                params={"per_page": 1},
+            )
+            add_tree(gh, ancestor, tree_payload([] if changed else entries))
+        for oid, value in ((BLOB, config), (CHANGED, lock)):
+            raw = json.dumps(value).encode()
+            gh.add(
+                "GET",
+                ROOT + f"/git/blobs/{oid}",
+                {
+                    "encoding": "base64",
+                    "size": len(raw),
+                    "content": base64.b64encode(raw).decode(),
+                },
+            )
+        return ppu_pr_image.select_digest(control, "7", head)
+
+    return select, config, lock
+
+
+def test_pr_image_selection_uses_only_explicit_changes(pr_image):
+    select, config, _ = pr_image
+    assert select() == DIGEST
+    assert select(paths=[ppu_pr_image.LOCK]) == DIGEST
+    assert select(paths=["vllm_sail/platform.py"]) == ""
+    assert select(base="releases/v0.34.0") == ""
+    assert select(large=True) == DIGEST
+    assert select(large=True, changed=False) == ""
+    config["runtime_image"] = REPO + "@" + DIGEST
+    assert select(paths=[ppu_pr_image.CONFIG]) == DIGEST
+
+
+@pytest.mark.parametrize("field", ["tag", "reference_sha256", "digest"])
+def test_pr_image_invalid_lock_fails_closed(pr_image, field):
+    select, _, lock = pr_image
+    lock[field] = "invalid"
+    with pytest.raises(Rejected, match="Invalid PR runtime image"):
+        select()
+
+
+def test_pr_image_rejects_stale_head_symlink_and_foreign_repository(pr_image):
+    select, config, _ = pr_image
+    with pytest.raises(Rejected, match="head changed"):
+        select(head="e" * 40)
+    with pytest.raises(Rejected, match="Invalid PR runtime image"):
+        select(mode="120000")
+    config["runtime_image"] = REPO + "-other@" + DIGEST
+    with pytest.raises(Rejected, match="Invalid PR runtime image"):
+        select()
 
 
 def registry(

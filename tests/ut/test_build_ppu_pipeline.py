@@ -420,6 +420,9 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
             assert "if" not in set_image
             assert set_image["id"] == "runtime-image"
             assert set_image["uses"] == "actions/github-script@v7"
+            assert set_image["env"]["PR_IMAGE_DIGEST"] == "${{ inputs.image_digest }}"
+            pin = runtime_workflow[True]["workflow_call"]["inputs"]["image_digest"]
+            assert pin["type"] == "string" and pin["default"] == ""
             assert (
                 set_image["env"]["DEFAULT_BRANCH"]
                 == "${{ github.event.repository.default_branch }}"
@@ -615,6 +618,31 @@ def test_ppu_ci_images_cli_and_js_parity(tmp_path):
                 check=False,
             )
             assert proc.returncode != 0
+        digest = "sha256:" + "b" * 64
+        repo = "registry.example:5000/team/runtime"
+        for suffix in (":old", "@sha256:" + "a" * 64):
+            payload = json.dumps({"schema": 1, "runtime_image": repo + suffix}).encode()
+            env = {
+                **os.environ,
+                "PAYLOAD_B64": base64.b64encode(payload).decode(),
+                "CTX_SHA": "f" * 40,
+                "PR_IMAGE_DIGEST": digest,
+            }
+            result = subprocess.run(
+                [node, str(harness)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            pinned = repo + "@" + digest
+            assert (
+                result.stdout.strip() == f"PPU_CI_RUNTIME_IMAGE={pinned}|image={pinned}"
+            )
+            env["PR_IMAGE_DIGEST"] = "other.example/repo@" + digest
+            assert subprocess.run(
+                [node, str(harness)], env=env, capture_output=True
+            ).returncode
         bad_sha_proc = subprocess.run(
             [node, str(harness)],
             env={
