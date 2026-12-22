@@ -28,7 +28,7 @@ def test_rocm_deepseek_warmup_requires_imported_hooks(modules, monkeypatch, load
     platform.is_rocm = lambda: True
     platform.is_cuda = lambda: False
     worker.vllm_config.model_config.hf_text_config = NS(model_type="deepseek_v41")
-    provider._rocm_aiter_gemm_warmup = lambda worker: None
+    provider.rocm_aiter_gemm_warmup = lambda runner: None
     modules(
         "vllm.model_executor.warmup.rocm_segmented_attn_autotune_warmup",
         rocm_segmented_attn_autotune_warmup=lambda worker: None,
@@ -271,6 +271,7 @@ def test_real_warmup_keeps_applicable_work_and_guards_msa(
         "cutedsl_warmup": ["cutedsl_warmup"],
         "deep_gemm_warmup": ["deep_gemm_warmup"],
         "flashinfer_autotune_cache": [
+            "flashinfer_autotune_skip_ops",
             "get_flashinfer_mm_encoder_autotune_config",
             "resolve_flashinfer_autotune_v2_root",
             "resolve_rank_flashinfer_autotune_file",
@@ -287,6 +288,8 @@ def test_real_warmup_keeps_applicable_work_and_guards_msa(
         "qwen_triton_warmup": ["qwen_triton_warmup"],
         "qwen_vl_triton_warmup": ["qwen_vl_triton_warmup"],
         "replayssm_warmup": ["replayssm_autotune_warmup", "replayssm_lifecycle_warmup"],
+        "rocm_mxfp4_indexer_warmup": ["rocm_mxfp4_indexer_warmup"],
+        "triton_autotune": ["triton_autotune"],
         "watermark_sample_warmup": ["watermark_sample_warmup"],
     }
     for name, names in imports.items():
@@ -300,6 +303,11 @@ def test_real_warmup_keeps_applicable_work_and_guards_msa(
         exception=lambda *a: None,
     )
     modules("vllm.logger", init_logger=lambda _: logger)
+    modules(
+        "vllm.tracing",
+        instrument=lambda **kw: lambda f: f,
+        startup_timing=NS(phase=contextlib.nullcontext),
+    )
     modules("vllm.v1.core.kv_cache_utils", KVCacheBlockCopy=unavailable)
     modules("vllm.v1.worker.utils", copy_kv_cache_blocks_inplace=unavailable)
     modules("torch", nn=NS(Module=object), Tensor=object)
@@ -382,7 +390,7 @@ def test_real_warmup_keeps_applicable_work_and_guards_msa(
         VllmCuTeDSLJitKernel=type("CuTeKernel", (), {}),
     )
     modules(
-        "vllm.v1.sample.ops.topk_topp_sampler",
+        "vllm.v1.worker.gpu.sample.topk_topp_sampler",
         register_top_k_top_p_warmups=lambda: calls.append("sampler"),
     )
     modules(
@@ -560,11 +568,13 @@ def test_real_aiter_warmup_keeps_buckets_and_propagates_failures(
     }
     buckets = function(path, "_aiter_gemm_m_buckets", namespace)
     namespace["_aiter_gemm_m_buckets"] = buckets
-    warmup = function(path, "_rocm_aiter_gemm_warmup", namespace)
-    worker = NS(
-        vllm_config=NS(kernel_config=NS(enable_rocm_aiter_gemm_warmup=enabled)),
-        scheduler_config=NS(max_num_batched_tokens=max_m),
-        model_runner=NS(_dummy_run=dummy),
+    warmup = function(path, "rocm_aiter_gemm_warmup", namespace)
+    runner = NS(
+        vllm_config=NS(
+            kernel_config=NS(enable_rocm_aiter_gemm_warmup=enabled),
+            scheduler_config=NS(max_num_batched_tokens=max_m),
+        ),
+        _dummy_run=dummy,
     )
     expected_buckets = set()
     for m in range(1, max_m + 1):
@@ -589,11 +599,11 @@ def test_real_aiter_warmup_keeps_buckets_and_propagates_failures(
     )
     if fail and expected:
         with pytest.raises(RuntimeError) as raised:
-            warmup(worker)
+            warmup(runner)
         assert raised.value is error
         assert calls == expected[:1] and logs == []
     else:
-        assert warmup(worker) is None
+        assert warmup(runner) is None
         assert calls == expected
         assert len(logs) == int(enabled)
         if enabled:

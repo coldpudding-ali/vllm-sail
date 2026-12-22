@@ -337,11 +337,18 @@ def test_kpool_real_chunk_metadata_keeps_full_cache_and_compact_tail_coordinates
     seq_lens = torch.tensor([17, 12], dtype=torch.int32)
     positions = torch.tensor([*range(9, 17), *range(8, 12)], dtype=torch.int32)
     common = NS(
-        num_reqs=2, query_start_loc_cpu=query_start, seq_lens_cpu_upper_bound=seq_lens
+        pcp_partitioned=False,
+        num_reqs=2,
+        query_start_loc_cpu=query_start,
+        seq_lens_cpu_upper_bound=seq_lens,
     )
     config = NS(
         speculative_config=None,
-        attention_config=NS(sparse_mla_shard_q_min_tokens=4, hisparse_config=None),
+        attention_config=NS(
+            sparse_mla_shard_q_min_tokens=4,
+            sparse_mla_shard_q_min_avg_context=None,
+            hisparse_config=None,
+        ),
         compilation_config=NS(),
         model_config=NS(hf_text_config=NS(index_topk=4)),
     )

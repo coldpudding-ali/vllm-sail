@@ -60,6 +60,12 @@ def ppu(*files, nodes=1, cards=1):
             ["kv_cache", "prefix_caching", "spec_decode"],
             [],
         ),
+        (
+            "pr",
+            ["scripts/ci/ppu_reuse_pytest.py"],
+            ["kv_cache", "prefix_caching", "spec_decode"],
+            [],
+        ),
         ("changed", [K], ["kv_cache"], []),
         ("changed", [P], ["prefix_caching"], []),
         ("changed", [S], ["spec_decode"], []),
@@ -178,6 +184,57 @@ def mini(tmp_path, monkeypatch):
     return ["--source", str(tmp_path), "--upstream", str(tmp_path)]
 
 
+@pytest.fixture
+def fake_ppu(mini, monkeypatch):
+    """Stand-ins visible to the real child interpreter, never to the UT process."""
+    prepare = reuse.runner.prepare_view
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.setenv("VLLM_PLUGINS", "")
+
+    def prepare_view(upstream, work):
+        prepare(upstream, work)
+        (work / "torch.py").write_text(
+            """from contextlib import contextmanager
+active = False
+@contextmanager
+def inference_mode():
+    global active
+    active = True
+    try:
+        yield
+    finally:
+        active = False
+"""
+        )
+        for package in ("vllm", "vllm_sail"):
+            (work / package).mkdir()
+            (work / package / "__init__.py").touch()
+        (work / "vllm_sail/patch.py").write_text(
+            "def installed(): return ready\nready = False\n"
+        )
+        (work / "vllm/plugins.py").write_text(
+            """import os, vllm_sail.patch
+def load_general_plugins():
+    assert os.environ["VLLM_PLUGINS"] == "ppu"
+    missing = os.environ.get("MISSING")
+    vllm_sail.patch.ready = missing != "patch"
+    vllm_sail._REGISTRIES_APPLIED = missing != "registry"
+    vllm_sail._MODELS_REGISTERED = missing != "models"
+"""
+        )
+        (work / "vllm/distributed.py").write_text(
+            "events = []\ndef cleanup_dist_env_and_memory(): events.append('clean')\n"
+        )
+        worker = work / "vllm/v1/worker"
+        worker.mkdir(parents=True)
+        (worker / "workspace.py").write_text(
+            "from vllm.distributed import events\n"
+            "def reset_workspace_manager(): events.append('reset')\n"
+        )
+
+    monkeypatch.setattr(reuse.runner, "prepare_view", prepare_view)
+
+
 def test_real_pytest_workers_and_summary(mini):
     generate(Path.cwd(), "a", [A, B, C], metadata={A: {"allowed_skips": {"known": 1}}})
     Path(A).write_text(
@@ -193,6 +250,7 @@ def test_real_pytest_workers_and_summary(mini):
     module = reuse.read_json(Path("summary.json"))["modules"]["a"]
     assert (module["files"], module["passed"], module["skipped"]) == (3, 3, 1)
     assert len(list(Path("data").glob("*.xml"))) == 3
+    assert reuse.read_json(Path("data/cpu-0-0-0.json"))["sail_loaded"] is False
     missing = Path("data/report-cpu-1.json")
     missing.unlink()
     with pytest.raises(SystemExit, match="1"):
@@ -242,7 +300,7 @@ def test_distributed_receipts_match_plan(mini):
     rank = dict(passed=1, failed=0, skips={}, errors=0, collected=1, deselected=0)
     row = dict(
         path=A,
-        ranks=[dict(rank, rank=i) for i in range(4)],
+        ranks=[dict(rank, rank=i, sail_loaded=True) for i in range(4)],
         status="passed",
         exit_code=0,
         seconds=5,
@@ -266,6 +324,13 @@ def test_distributed_receipts_match_plan(mini):
 
     assert check()["modules"]["a"]["passed"] == 1
     assert check()["resources"]["ppu-0"]["queue_s"] == 3
+    remote = row["ranks"][-1]
+    remote.pop("sail_loaded")
+    assert "SAIL plugin" in check()["errors"][0]
+    for value in (False, 1):
+        remote["sail_loaded"] = value
+        assert "SAIL plugin" in check()["errors"][0]
+    remote["sail_loaded"] = True
     report.update(planned=2, runner_started=5)
     Path("cluster-hours.txt").write_text("0.023")
     usage = check()["resources"]["ppu-0"]
@@ -280,7 +345,7 @@ def test_distributed_receipts_match_plan(mini):
     assert "Missing rank" in check()["errors"][0]
     row["ranks"].append(dict(rank, rank=2))
     assert "duplicate" in check()["errors"][0]
-    row["ranks"][-1] = dict(rank, rank=3, passed=0, skipped=1)
+    row["ranks"][-1] = dict(rank, rank=3, passed=0, skipped=1, sail_loaded=True)
     assert check()["errors"]
     report["files"].append(row)
     with pytest.raises(ValueError, match="duplicate file"):
@@ -372,7 +437,7 @@ def test_allowed_skips_are_reason_and_count_limited(count, reason):
         skips={reason: count},
     )
     with pytest.raises(ValueError, match="Unexpected skip"):
-        reuse.runner.validate_counts(file, counters)
+        reuse.runner.validate_counts(file, counters, cards=0)
 
 
 def test_pr_budget_includes_wait_and_summary(mini, monkeypatch):
@@ -389,7 +454,7 @@ def test_pr_budget_includes_wait_and_summary(mini, monkeypatch):
     assert "exceeded" in Path("summary.json").read_text()
 
 
-def test_retry_budget_excludes_wait_between_attempts(mini, monkeypatch):
+def test_retry_budget_excludes_wait_between_attempts(mini, fake_ppu, monkeypatch):
     generate(Path.cwd(), "a", [A], [ppu(B)])
     for path in (A, B):
         Path(path).write_text("def test_ok(): pass\n")

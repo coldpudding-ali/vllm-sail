@@ -13,7 +13,7 @@ def load_sampler_pair():
     The patch must be installed before Triton first computes the filter JIT key.
     """
     from vllm.platforms import current_platform
-    from vllm.v1.sample.ops import topk_topp_triton as installed
+    from vllm.v1.worker.gpu.sample import topk_topp_triton as installed
 
     import vllm_sail
     from vllm_sail.patch.utils import original_of
@@ -43,7 +43,9 @@ def load_sampler_pair():
         raise RuntimeError("The canonical vLLM sampler did not install the SAIL patch")
     target = f"{installed.__name__}._histogram"
     if original_of(replacement, target) is replacement:
-        raise RuntimeError("The SAIL registry did not record a distinct original kernel")
+        raise RuntimeError(
+            "The SAIL registry did not record a distinct original kernel"
+        )
     # Distinct dependency keys do not rule out stale compiled kernels in
     # memory. Install above before any filter JIT key calculation or warmup.
     if (
@@ -85,7 +87,9 @@ def capture_sampler(torch, module, logits, p, *, filter_only=False):
         if filter_only:
             launch = prepare_filter(torch, module, static_logits, static_p)
         else:
-            launch = partial(module.apply_top_k_top_p_triton, static_logits, None, static_p)
+            launch = partial(
+                module.apply_top_k_top_p_triton, static_logits, None, static_p
+            )
         launch()
         static_logits.copy_(logits)
         if filter_only:

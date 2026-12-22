@@ -380,7 +380,7 @@ def test_supports_combination_512_rope_free_gate(
 
 
 def test_small_head_fast_path_off_on_ppu_everywhere() -> None:
-    upstream = lambda *args: True  # noqa: E731
+    upstream = lambda self, heads: heads == 8  # noqa: E731
     for platform in PLATFORMS:
         namespace = {
             "current_platform": _platform(platform),
@@ -388,9 +388,9 @@ def test_small_head_fast_path_off_on_ppu_everywhere() -> None:
         }
         method = function(FLASHMLA, "should_use_bf16_small_head_kernel", namespace)
         if PLATFORMS[platform][0]:
-            assert method(None, 1024, 8) is False
+            assert method(None, 8) is False
         else:
-            assert method(None, 1024, 8) is True
+            assert method(None, 8) is True
 
 
 def test_small_head_fast_path_none_upstream_stays_conservative() -> None:
@@ -399,4 +399,4 @@ def test_small_head_fast_path_none_upstream_stays_conservative() -> None:
         "_upstream_should_use_bf16_small_head_kernel": None,
     }
     method = function(FLASHMLA, "should_use_bf16_small_head_kernel", namespace)
-    assert method(None, 1024, 8) is False
+    assert method(None, 8) is False

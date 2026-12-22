@@ -16,7 +16,6 @@ if TYPE_CHECKING:
     from vllm.model_executor.warmup.kernel_warmup import (
         KVCacheBlockCopy,
         _outside_kv_cache_transient_window,
-        _rocm_aiter_gemm_warmup,
         _warmup_bf16x3_router_gemm,
         _warmup_flashinfer_attention,
         _warmup_gemm_rs_ar,
@@ -39,8 +38,12 @@ if TYPE_CHECKING:
         qwen_triton_warmup,
         qwen_vl_triton_warmup,
         replayssm_lifecycle_warmup,
+        rocm_aiter_gemm_warmup,
+        rocm_mxfp4_indexer_warmup,
+        startup_timing,
         time,
         torch,
+        triton_autotune,
         watermark_sample_warmup,
     )
     from vllm.v1.worker.gpu_worker import Worker
@@ -54,7 +57,8 @@ def kernel_warmup(worker: Worker, *, process_local_only: bool = False):
         logger.info("JIT kernel warmup starting.")
         jit_warmup_start = time.perf_counter()
         try:
-            worker.model_runner.jit_warmup_registry.warmup()
+            with startup_timing.phase("JIT warmup"):
+                worker.model_runner.jit_warmup_registry.warmup()
         except Exception:
             logger.exception(
                 "JIT kernel warmup failed after %.2fs.",
@@ -82,6 +86,8 @@ def kernel_warmup(worker: Worker, *, process_local_only: bool = False):
         kimi_k3_triton_warmup(worker)
         watermark_sample_warmup(worker)
         qwen4_exp_qsa_triton_warmup(worker)
+        if current_platform.is_rocm():
+            rocm_mxfp4_indexer_warmup(worker)
 
     if enable_jit_warmup and current_platform.is_device_capability_family(100):
         _warmup_bf16x3_router_gemm(
@@ -108,13 +114,16 @@ def kernel_warmup(worker: Worker, *, process_local_only: bool = False):
     if process_local_only:
         return
 
+    if worker.vllm_config.kernel_config.enable_triton_autotune:
+        with _outside_kv_cache_transient_window(worker):
+            triton_autotune(worker)
     if current_platform.is_rocm():
         from vllm.model_executor.warmup.rocm_segmented_attn_autotune_warmup import (
             rocm_segmented_attn_autotune_warmup,
         )
 
         rocm_segmented_attn_autotune_warmup(worker)
-        _rocm_aiter_gemm_warmup(worker)
+        rocm_aiter_gemm_warmup(worker.model_runner)
         if worker.vllm_config.model_config.hf_text_config.model_type == (
             "muse_spark_text"
         ):

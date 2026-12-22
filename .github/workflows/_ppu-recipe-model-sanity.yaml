@@ -580,6 +580,8 @@ jobs:
                 reason=unknown
                 ;;
             esac
+          elif [[ "$RECIPE_OUTCOME" == success && "$RETENTION_OUTCOME" != success ]]; then
+            reason=private_retention_failed
           fi
           python3 -I - "$status" "$retention" "$reason" <<'PY'
           import json
@@ -612,6 +614,7 @@ jobs:
               "micro_e2e_failed",
               "gsm8k_gate_failed",
               "mla_metadata_shape_mismatch",
+              "private_retention_failed",
               "runtime_setup_failed",
               "unknown",
           }

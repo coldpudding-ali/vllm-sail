@@ -80,6 +80,8 @@ def sparse_mqa_indexer_init(
     self.candidate_blocks = candidate_blocks
     self.candidate_block_size = candidate_block_size
     self.use_fp4_cache = dsa_indexer_uses_fp4(get_current_vllm_config())
+    # Set by a caller that has already reset the step's top-k rows.
+    self.skip_topk_buffer_clear = False
 
 
 @patch(

@@ -58,7 +58,10 @@ _QUANTIZE_INPUT_CONSUMERS = tuple(
         "prepare_finalize.nixl_ep",
         "prepare_finalize.no_dp_ep",
     )
-) + ("vllm.model_executor.models.k2_horizon",)
+) + (
+    "vllm.model_executor.models.k2_horizon",
+    "vllm.models.deepseek_v32.nvidia.glm53_decode.moe",
+)
 
 REASON_DTYPE_STR = (
     "PPU int8 W8A8 MoE flows look up tuned configs by the name int8_w8a8; "

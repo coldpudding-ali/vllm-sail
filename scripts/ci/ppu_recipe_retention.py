@@ -7,6 +7,8 @@ import stat
 import tempfile
 from pathlib import Path
 
+RETENTION_PREFIX = ("vllm", "logs")
+RETENTION_LEAF = "vllm-sail"
 RESULT_FILES = ("results/summary.json", "provenance.json")
 OPTIONAL_FILES = (
     "runtime.log",
@@ -107,28 +109,41 @@ def retain(environ) -> None:
         raise ValueError("invalid retention metadata")
 
     root = Path(environ["PPU_CI_PRIVATE_RESULTS_ROOT"])
-    if not root.is_absolute():
+    if not root.is_absolute() or ".." in root.parts:
         raise ValueError("expected an absolute retention root")
     _check_dir_mode(root, 0o700, 0o755)
+    # Check a configured legacy parent before resolve() can hide a symlink.
+    if root.parts[-len(RETENTION_PREFIX) :] == RETENTION_PREFIX:
+        _check_dir_mode(root.parent, 0o700, 0o755)
     root = root.resolve(strict=True)
+    if root.parts[-len(RETENTION_PREFIX) :] == RETENTION_PREFIX:
+        _check_dir_mode(root.parent, 0o700, 0o755)
+        prefix = ()
+    else:
+        prefix = RETENTION_PREFIX
+    archive_base = root.joinpath(*prefix, RETENTION_LEAF)
     for key in ("RUNNER_TEMP", "GITHUB_WORKSPACE"):
         ephemeral = Path(environ[key]).resolve()
-        if ephemeral == root or ephemeral in root.parents:
+        if any(
+            ephemeral == target
+            or ephemeral in target.parents
+            or target in ephemeral.parents
+            for target in (root, archive_base)
+        ):
             raise ValueError("retention root must not be job-local")
 
     run_attempt = f"{index['run_id']}-{index['attempt']}"
     parent = root
-    for component in (
-        "vllm-sail",
-        run_attempt,
-        index["tier"],
-    ):
+    for component in prefix:
         parent /= component
-        try:
-            _check_dir_mode(parent, 0o700)
-        except FileNotFoundError:
+        if not os.path.lexists(parent):
             parent.mkdir(mode=0o700, exist_ok=True)
-            _check_dir_mode(parent, 0o700)
+        _check_dir_mode(parent, 0o700, 0o755)
+    for component in (RETENTION_LEAF, run_attempt, index["tier"]):
+        parent /= component
+        if not os.path.lexists(parent):
+            parent.mkdir(mode=0o700, exist_ok=True)
+        _check_dir_mode(parent, 0o700)
 
     destination = parent / index["model_key"]
     if os.path.lexists(destination):

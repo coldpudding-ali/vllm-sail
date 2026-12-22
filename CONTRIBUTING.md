@@ -98,7 +98,8 @@ Post one of these exact commands as a new PR comment:
 | `/ci retry` | Retry failed jobs in the latest run for the current head, falling back to a full rerun if GitHub rejects the partial rerun. |
 | `/ci cancel` | Request cancellation of active PPU CI runs for this PR, including older heads. |
 
-Push a new commit and post `/ci run` again to test it. Once a head has completed
+Push a new commit and post `/ci run` again to test it, unless a verified
+`ci-preview` covers the new head as described below. Once a head has completed
 CI, only repository writers can request another full run; others should use
 `/ci retry` for failures. Successful builds are reused by partial retries while
 their wheel artifacts remain available (14-day retention). If they have expired,
@@ -147,7 +148,8 @@ existing builds.
 
 The formal command path intentionally loads its executor from the default
 branch, so `/ci run` tests PR source but cannot exercise workflow definitions
-changed by that PR. For changes under `.github/workflows/**` or `scripts/ci/**`,
+changed by that PR. For changes under `.github/workflows/**`, `scripts/ci/**`
+or `tests/upstream_reuse/modules/*.json`,
 a repository maintainer can add the `ci-preview` label to opt the PR into the
 `pull_request` route in `ppu-build-and-test.yaml`. This label is separate from
 `ready` and `ready-run-all-tests`: those labels only authorize the PR author to
@@ -180,13 +182,47 @@ The PR Fast Sanity lane runs when `PPU_RECIPE_PUBLIC_ENABLED` is unset or set to
 `true`. Setting it to `false` disables the lane. The PPU CI gate still requires
 Fast Sanity to pass when selected and the checkout supports Recipe. Pre-Recipe
 checkouts use the full-weight model smoke when the model lane is selected.
-Manual runs of that smoke are available through
-`ppu-debug.yaml`. While the
-`ci-preview` label remains present, each matching push starts a new preview and
+Manual runs of that smoke are available through `ppu-debug.yaml`.
+
+### When a preview counts toward PPU CI
+
+While `ci-preview` is present, each matching push starts a new preview and
 cancels the older preview for the same PR. Removing the label cancels an active
-preview and skips the preview jobs. Preview results do not publish or replace
-the formal `PPU CI` commit status, and `/ci retry` and `/ci cancel` do not manage
-them; repository writers can use GitHub's Re-run controls instead.
+preview. On a non-draft PR targeting `main`, wait for the preview before
+requesting another run.
+
+- When the latest preview covers the required tests, a
+  [default-branch reporter](.github/workflows/ppu-preview-report.yaml) posts
+  `PPU CI` on the tested head with a link to the attempt. A passing status
+  needs no `/ci run`. The independent `CPU UT` check still applies.
+- If a PR changes a specific lane's workflow or planner, use `/ci run` after
+  the preview passes. The executor rechecks coverage, prepares wheels and
+  runs the remaining device lanes. For example, a change confined to
+  `_ppu-upstream-reuse.yaml` can reuse pin UT and model checks.
+- A change to the shared workflow, build or other shared CI controls requires
+  the regular `/ci run`. This also applies when the merge source tree differs
+  from the head, the base moved during verification, or the reporter cannot
+  verify the changed files or gate. A later `ready-run-all-tests` label
+  invalidates a previously credited narrower preview. Only an all-tests
+  preview or formal CI can satisfy that request.
+
+The reporter reads GitHub metadata and verifies the merge parents, source
+tree, test selection and gate step. It never executes PR code or downloads
+preview artifacts. Status updates from commands, label changes, previews
+and formal CI are serialized by PR number, including for forks. Formal CI
+takes precedence. A missing fork repository prevents preview reuse.
+
+If a completed preview can no longer be verified, the reporter marks its
+own pending status as an error and links the attempt. A newer unverified
+completion also revokes an earlier preview success on the same head.
+Older events cannot clear a newer attempt or a formal result.
+
+`/ci run` defers to a matching preview as soon as it is requested. A preview
+that finishes with `action_required` still allows a formal run. To force
+formal CI after a stalled or passing preview, a maintainer can remove
+`ci-preview`, post `/ci run` and keep the label off until validation finishes.
+Use GitHub's Re-run controls to retry a failed preview. `/ci retry` and
+`/ci cancel` manage formal runs only.
 
 The pull-request workflow definition is PR-controlled. Repository and
 organization fork-run approval plus runner admission policies are the actual

@@ -3271,6 +3271,7 @@ def _glm_mtp_quant_boundary(modules, patch_utils_module, root, torch):
         DeepseekV2MixtureOfExperts=deepseek,
         NATIVE_MEGA_MOE_BACKENDS={"deep_gemm_mega_moe"},
         Glm5NextMultiTokenPredictor=Predictor,
+        is_modelopt_mixed=lambda config: False,
         Glm5NextMoE=type("Glm5NextMoE", (torch.nn.Module,), {}),
         maybe_prefix=lambda prefix, name: f"{prefix}.{name}" if prefix else name,
         get_fused_shared_expert_layers=lambda *a, **kw: set(),
@@ -3457,6 +3458,7 @@ def test_glm_real_decoder_keeps_mtp_topk_layout_and_unsummed_residual(
             "torch": torch,
             "_is_moe": lambda config: False,
             "_is_kda_layer": is_kda,
+            "current_platform": NS(is_rocm=lambda: False),
             "_mla_dequantized_at_load": function(
                 upstream_source_root / "vllm/models/glm5next/common/model.py",
                 "_mla_dequantized_at_load",

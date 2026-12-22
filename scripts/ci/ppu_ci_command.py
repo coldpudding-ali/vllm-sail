@@ -14,27 +14,21 @@ import urllib.parse
 import urllib.request
 from functools import cached_property
 
+from scripts.ci import ppu_ci_plan as plan
+
 COMMANDS = ("/ci run", "/ci run --allow-stale", "/ci retry", "/ci cancel")
 HELP = "Commands: " + ", ".join(f"`{command}`" for command in COMMANDS)
 READY = {"ready", "ready-run-all-tests"}
-MAX_CHANGED_FILES_JSON_BYTES = 32 * 1024
 WRITE = {"write", "maintain", "admin"}
 WORKFLOW = "ppu-pr-ci.yaml"
 TREE_MODES = "100644:blob 100755:blob 120000:blob 040000:tree 160000:commit".split()
-REUSE_LAUNCHERS = ".github/vllm-main-verified.commit .github/workflows/_ppu-upstream-reuse.yaml .github/workflows/ppu-build-and-test.yaml .github/workflows/ppu-pr-ci.yaml scripts/ci/ppu_ci_command.py scripts/ci/ppu_ci_deps.sh scripts/ci/ppu_ci_images.json scripts/ci/ppu_ci_images.py scripts/ci/ppu_image_stack.py scripts/ci/ppu_k8s_pod_entrypoint.sh scripts/ci/ppu_reuse_runner.py scripts/ci/ppu_runtime_container.sh scripts/ci/ppu_upstream_reuse.py scripts/ci/ppu_upstream_reuse.sh scripts/ci/ppu_wheel_manifest.py".split()
-REUSE_MODULE = re.compile(r"tests/upstream_reuse/modules/[a-z][a-z0-9_]*\.json")
+REUSE_LAUNCHERS = plan.REUSE_LAUNCHERS
+SKIP_PPU_FILES = plan.SKIP_PPU_FILES
+SKIP_PPU_PREFIXES = plan.SKIP_PPU_PREFIXES
 CI_REUSE_FILES = set(
     f".github/workflows/{WORKFLOW} .github/workflows/ppu-build-and-test.yaml .github/workflows/ut.yaml .github/workflows/_ppu-build.yaml .github/workflows/_ppu-pin-ut.yaml .github/workflows/_ppu-model-tests.yaml .github/workflows/_ppu-recipe-fast-sanity.yaml .github/workflows/_ppu-upstream-reuse.yaml scripts/ci/ppu_ci_command.py scripts/ci/ppu_wheel_donors.py scripts/ci/ppu_ci_images.json scripts/ci/ppu_ci_images.py scripts/ci/ppu_native_fingerprint_compat.json scripts/ci/ppu_e2e_recipe_sanity.sh scripts/ci/ppu_recipe_810e_checkpoints.json scripts/ci/ppu_recipe.py scripts/ci/ppu_recipe_runner.py scripts/ci/ppu_k8s_pod_entrypoint.sh scripts/ci/ppu_runtime_container.sh scripts/ci/ppu_runtime_image.sh scripts/ci/ppu_image_stack.py scripts/ci/ppu_wheel_manifest.py scripts/ci/ppu_ci_deps.sh requirements/dev.txt requirements/ppu.txt setup.py tests/conftest.py tests/__init__.py pyproject.toml".split()
 ).union(REUSE_LAUNCHERS)
 CI_REUSE_PREFIXES = ("tests/upstream_reuse/", "tests/support/")
-SKIP_PPU_PREFIXES = tuple(
-    "docs/ .github/ISSUE_TEMPLATE/ LICENSES/ .agents/ tests/ut/fixtures/".split()
-)
-SKIP_PPU_FILES = {
-    *".github/CODEOWNERS .github/SECURITY.md .github/pull_request_template.md .github/release.yml .github/workflows/notify-ci-authorized.yml .github/workflows/publish-public-wiki.yaml .github/workflows/recipe-validate.yaml .github/workflows/ut.yaml .gitignore .pre-commit-config.yaml AGENTS.md CODEOWNERS CONTRIBUTING.md LICENSE README.md SECURITY.md THIRD_PARTY_NOTICES.md benchmarks/README.md benchmarks/kernels/fusedmoe_tuning_tools/README.md codecov.yml".split(),
-    *"scripts/ci/ppu_notify_nightly.py scripts/ci/ppu_notify_summary.py scripts/ci/public_docs.py tests/e2e/models/_golden/.gitignore tests/e2e/models/_golden/.gitkeep tests/e2e/models/_golden/README.md tests/e2e/models/_reports/.gitignore tests/e2e/perf/baselines/.gitignore tests/e2e/perf/baselines/.gitkeep tests/e2e/perf/baselines/README.md tests/ppu/AUTHORING.md tests/ppu/README.md tests/upstream_reuse/README.md tools/render_env_docs.py vllm_sail/patch/README.md".split(),
-    *"tests/ut/test_build_gate.py tests/ut/test_build_ppu_pipeline.py tests/ut/test_e2e_ppu_pipeline.py tests/ut/test_envs.py tests/ut/test_gsm8k_readiness.py tests/ut/test_maintenance_tools.py tests/ut/test_model_checkpoint_resolution.py tests/ut/test_model_generation_sanity.py tests/ut/test_model_golden_identity.py tests/ut/test_model_sanity_runner.py tests/ut/test_nightly_wheels_workflow.py tests/ut/test_perf_baseline_cv.py tests/ut/test_ppu_ci_command.py tests/ut/test_ppu_ci_workflows.py tests/ut/test_ppu_notify_summary.py tests/ut/test_ppu_ops_pipeline.py tests/ut/test_ppu_ops_runner.py tests/ut/test_ppu_ops_select.py tests/ut/test_ppu_pr_nightly.py tests/ut/test_ppu_recipe_provenance.py tests/ut/test_ppu_runtime_container.py tests/ut/test_ppu_sanity.py tests/ut/test_ppu_wheel_manifest.py tests/ut/test_public_docs.py tests/ut/test_pytest_collection.py tests/ut/test_upgrade_sampling.py tests/ut/test_upstream_post_merge.py tests/ut/test_ppu_upstream_reuse.py".split(),
-}
 LOGIN = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?"
 TITLE = re.compile(
     rf"PPU PR #([1-9][0-9]*) @ ([0-9a-f]{{40}}) by ({LOGIN}) \(comment ([1-9][0-9]*)\)"
@@ -367,8 +361,8 @@ class Controller:
         path = f"/issues/comments/{comment_id}/reactions"
         best_effort(lambda: self.api("POST", path, {"content": content}))
 
-    def status(self, sha, state, description):
-        desc, url = description[:140], self.execution_url
+    def status(self, sha, state, description, *, target_url=None):
+        desc, url = description[:140], target_url or self.execution_url
         payload = dict(state=state, context="PPU CI", description=desc, target_url=url)
         self.api("POST", f"/statuses/{sha}", payload)
 
@@ -448,6 +442,10 @@ class Controller:
                 f"Already tested: {completed['html_url']}. Use `/ci retry` for failed "
                 "jobs or push a new commit; write permission is required to dispatch again."
             )
+        if not completed and (
+            message := best_effort(lambda: plan.before_dispatch(self, fresh))
+        ):
+            return message
         keys = ("pr_number", "head_sha", "requester", "comment_id")
         inp = dict(zip(keys, map(str, (pr["number"], sha, login, cid)), strict=True))
         self.launch(
@@ -578,6 +576,9 @@ class Controller:
             raise Rejected("Unexpected executor inputs")
         return inputs
 
+    def preview(self):
+        plan.report(self)
+
     def validate(self):
         inputs = self.inputs()
         h, pr = inputs["head_sha"], self.api("GET", f"/pulls/{inputs['pr_number']}")
@@ -586,37 +587,27 @@ class Controller:
         self.authorize(pr, inputs["requester"])
         attempt = self.env.get("GITHUB_RUN_ATTEMPT", "1")
         self.status(h, "pending", f"Running (attempt {attempt})")
-        labels = [x.get("name") for x in pr.get("labels") or () if isinstance(x, dict)]
-        paths = None if "ready-run-all-tests" in labels else self.changed_paths(pr, h)
-        skip = paths is not None and all(
-            path in SKIP_PPU_FILES or path.startswith(SKIP_PPU_PREFIXES)
-            for path in paths
-        )
-        cjson = json.dumps(paths, separators=(",", ":")) if paths and not skip else ""
-        if len(cjson.encode("utf-8")) > MAX_CHANGED_FILES_JSON_BYTES:
-            cjson = ""
+        paths = None if plan.all_tests(pr) else self.changed_paths(pr, h)
+        skip = plan.skip_ppu(paths)
+        cjson = "" if skip else plan.changed_files_json(paths)
         run_all = not skip and not cjson
-
-        def trusted_reuse_launchers():
-            source = self.tree_entries(h)
-            trusted = self.tree_entries(self.env["GITHUB_SHA"])
-            return all(
-                source[p] == trusted[p] and source[p][0] in ("100644", "100755")
-                for p in REUSE_LAUNCHERS
-            )
-
         upstream_reuse_only = bool(
             cjson
             and pr["base"]["ref"] == self.default_branch
-            and all(REUSE_MODULE.fullmatch(path) for path in paths)
-            and best_effort(trusted_reuse_launchers)
+            and plan.module_only(paths)
+            and best_effort(lambda: plan.trusted_reuse_launchers(self, h))
         )
+        preview_lanes = ""
+        if not skip and not upstream_reuse_only:
+            preview_lanes = best_effort(lambda: plan.partial_lanes(self, pr))
         reused = None if skip else best_effort(lambda: self.reusable_wheels(h))
         mode, build, source = ("skip", "", "") if skip else (reused or ("none", "", ""))
         print(f"Wheel reuse: mode={mode}, run={build}, source={source}")
         existing = build if mode == "full" else ""
         run_cpu = pr["base"]["ref"] not in {"main", "master"}
         with open(self.env["GITHUB_OUTPUT"], "a") as out:
+            if preview_lanes:
+                out.write(f"preview_lanes={preview_lanes}\n")
             out.write(
                 f"pr_head_ref={pr['head']['ref']}\nrun_cpu={str(run_cpu).lower()}\n"
                 f"skip_ppu={str(skip).lower()}\nexisting_build_run_id={existing}\n"
@@ -639,6 +630,8 @@ class Controller:
             state, description = "failure", f"{stage} failed"
         elif reuse_only:
             description = "Passed (upstream reuse only)"
+        elif outputs.get("preview_lanes"):
+            description = f"Passed (preview covered {outputs['preview_lanes']})"
         elif outputs.get("skip_ppu") == "true":
             description = "Passed (PPU skipped: no PPU-impacting changes)"
         description += f" (attempt {self.env.get('GITHUB_RUN_ATTEMPT', '1')})"
@@ -677,7 +670,9 @@ def load_event(mode, env):
 def main(argv=None, env=None, github=None, sleep=time.sleep, *, controller=Controller):
     env = os.environ if env is None else env
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("command", "notify", "validate", "report"))
+    parser.add_argument(
+        "mode", choices=("command", "notify", "validate", "report", "preview")
+    )
     mode = parser.parse_args(argv).mode
     try:
         event = load_event(mode, env)

@@ -1,7 +1,12 @@
 name: PPU build and test
 run-name: >-
   ${{ github.event_name == 'pull_request' &&
-  format('PPU preview PR #{0} @ {1}', github.event.pull_request.number, github.sha) ||
+  !github.event.pull_request.draft &&
+  contains(github.event.pull_request.labels.*.name, 'ci-preview') &&
+  ((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
+  github.event.label.name == 'ci-preview') &&
+  format('PPU preview PR #{0} @ {1} ({2})', github.event.pull_request.number, github.sha,
+  contains(github.event.pull_request.labels.*.name, 'ready-run-all-tests') && 'all' || 'pr') ||
   'PPU build and test' }}
 
 # The formal ready-label and /ci command path dispatches ppu-pr-ci.yaml from the
@@ -13,7 +18,8 @@ run-name: >-
 # fork-run approval plus runner admission policies are the actual trust boundary;
 # the ci-preview label is an operational resource gate, not an independent
 # sandbox. ready and ready-run-all-tests continue to authorize only the trusted
-# default-branch /ci executor.
+# default-branch /ci executor. Only the default-branch preview reporter can
+# credit an equivalent preview to the required PPU CI status.
 
 on:
   workflow_call:
@@ -62,6 +68,10 @@ on:
         description: Require the upstream reuse lane as the only device test
         type: boolean
         default: false
+      preview_lanes:
+        description: Space-separated device lanes verified by the default-branch PR controller
+        type: string
+        default: ""
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
@@ -260,7 +270,7 @@ jobs:
               if (base and all(p.startswith("tests/upstream_reuse/modules/") for p in paths)
                       and subprocess.check_output([*git_base, "rev-parse", "HEAD"], text=True).strip() == os.environ["GITHUB_SHA"]):
                   sys.path.insert(0, str(Path(source) / "scripts/ci"))
-                  from ppu_ci_command import REUSE_LAUNCHERS, REUSE_MODULE
+                  from ppu_ci_plan import REUSE_LAUNCHERS, REUSE_MODULE
                   if (all(REUSE_MODULE.fullmatch(p) for p in paths)
                           and all((Path(source) / p).is_file() and not (Path(source) / p).is_symlink()
                                   for p in REUSE_LAUNCHERS)):
@@ -437,6 +447,7 @@ jobs:
     if: >-
       ${{ !cancelled() &&
       !inputs.skip_device_tests &&
+      (github.event_name != 'workflow_dispatch' || !contains(inputs.preview_lanes || '', 'pin')) &&
       !inputs.upstream_reuse_only && needs.runtime-image.outputs.preview_reuse_only != 'true' &&
       needs.runtime-image.result == 'success' &&
       (github.event_name != 'pull_request' ||
@@ -464,6 +475,7 @@ jobs:
     if: >-
       ${{ !cancelled() &&
       !inputs.skip_device_tests &&
+      (github.event_name != 'workflow_dispatch' || !contains(inputs.preview_lanes || '', 'models')) &&
       !inputs.upstream_reuse_only && needs.runtime-image.outputs.preview_reuse_only != 'true' &&
       needs.runtime-image.result == 'success' &&
       needs.runtime-image.outputs.recipe_sanity == 'false' &&
@@ -493,6 +505,7 @@ jobs:
       ${{ !cancelled() &&
       (vars.PPU_RECIPE_PUBLIC_ENABLED == '' || vars.PPU_RECIPE_PUBLIC_ENABLED == 'true') &&
       !inputs.skip_device_tests &&
+      (github.event_name != 'workflow_dispatch' || !contains(inputs.preview_lanes || '', 'models')) &&
       !inputs.upstream_reuse_only && needs.runtime-image.outputs.preview_reuse_only != 'true' &&
       needs.runtime-image.result == 'success' &&
       needs.runtime-image.outputs.recipe_sanity == 'true' &&
@@ -528,6 +541,7 @@ jobs:
     if: >-
       ${{ !cancelled() &&
       !inputs.skip_device_tests &&
+      (github.event_name != 'workflow_dispatch' || !contains(inputs.preview_lanes || '', 'upstream')) &&
       needs.runtime-image.result == 'success' &&
       needs.runtime-image.outputs.upstream_reuse == 'true' &&
       (github.event_name != 'pull_request' ||
@@ -578,6 +592,7 @@ jobs:
           SKIP_PPU: ${{ inputs.skip_ppu }}
           SKIP_DEVICE_TESTS: ${{ inputs.skip_device_tests }}
           UPSTREAM_REUSE_ONLY: ${{ inputs.upstream_reuse_only || needs.runtime-image.outputs.preview_reuse_only == 'true' }}
+          PREVIEW_LANES: ${{ inputs.preview_lanes || '' }}
           RUN_ALL_TESTS: ${{ inputs.run_all_tests || '' }}
           EXISTING_BUILD_RUN_ID: ${{ inputs.existing_build_run_id || '' }}
           WHEEL_SOURCE_SHA: ${{ inputs.wheel_source_sha || '' }}
@@ -590,7 +605,20 @@ jobs:
           for job, result in results.items():
               print(f"{job}: {result['result']}")
           upstream_reuse_only = os.environ.get("UPSTREAM_REUSE_ONLY") == "true"
-          if os.environ["SKIP_PPU"] == "true" and not upstream_reuse_only:
+          skip_ppu = os.environ["SKIP_PPU"] == "true"
+          skip_device_tests = os.environ["SKIP_DEVICE_TESTS"] == "true"
+          preview_lanes = os.environ.get("PREVIEW_LANES", "")
+          if preview_lanes:
+              if os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch":
+                  raise SystemExit("Only formal PR CI can reuse preview lanes")
+              if skip_ppu or skip_device_tests or upstream_reuse_only:
+                  raise SystemExit("Cannot combine preview lanes with other skip modes")
+              if preview_lanes not in (
+                  "pin", "models", "upstream", "pin models", "pin upstream", "models upstream"
+              ):
+                  raise SystemExit("Expected a partial set of verified preview lanes")
+              print(f"Reusing verified preview lanes: {preview_lanes}")
+          if skip_ppu and not upstream_reuse_only:
               unexpected = {
                   job: result["result"]
                   for job, result in results.items()
@@ -607,7 +635,6 @@ jobs:
           reuse = os.environ["EXISTING_BUILD_RUN_ID"] and os.environ["WHEEL_SOURCE_SHA"]
           if build != "success" and not (build == "skipped" and reuse):
               raise SystemExit(f"build did not succeed or use validated wheels: {build}")
-          skip_device_tests = os.environ["SKIP_DEVICE_TESTS"] == "true"
           recipe_sanity_supported = (
               results["runtime-image"].get("outputs", {}).get("recipe_sanity")
               != "false"
@@ -624,8 +651,17 @@ jobs:
               results["runtime-image"].get("outputs", {}).get("upstream_reuse")
               != "false"
           )
-          for job in ("pin-unit-tests", "model-tests", "recipe-sanity", "upstream-reuse"):
+          for job, lane in (
+              ("pin-unit-tests", "pin"),
+              ("model-tests", "models"),
+              ("recipe-sanity", "models"),
+              ("upstream-reuse", "upstream"),
+          ):
               result = results.get(job, {}).get("result")
+              if lane in preview_lanes.split():
+                  if result != "skipped":
+                      raise SystemExit(f"{job} must be skipped after preview verification: {result}")
+                  continue
               if upstream_reuse_only:
                   expected = "success" if job == "upstream-reuse" else "skipped"
                   if result != expected:

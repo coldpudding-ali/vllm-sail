@@ -167,6 +167,7 @@ def selection(modules, scope, changes, requested=()):
             "scripts/ci/ppu_k8s_pod_entrypoint.sh",
             "scripts/ci/ppu_runtime_container.sh",
             "scripts/ci/ppu_ci_command.py",
+            "scripts/ci/ppu_ci_plan.py",
             "scripts/ci/ppu_ci_deps.sh",
             "scripts/ci/ppu_image_stack.py",
             "scripts/ci/ppu_wheel_manifest.py",
@@ -335,7 +336,7 @@ def verify_record(file, row, shard):
     if [r["rank"] for r in row["ranks"]] != list(range(ranks)):
         raise ValueError("Missing rank or duplicate/out-of-order receipt")
     for receipt in row["ranks"]:
-        runner.validate_counts(file, receipt)
+        runner.validate_counts(file, receipt, cards=shard["cards_per_node"])
     if not 0 <= row["seconds"] < float("inf"):
         raise ValueError("Invalid duration")
 

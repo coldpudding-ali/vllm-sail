@@ -817,6 +817,8 @@ jobs:
             reason=$(python3 -I "${PPU_CI_TRUSTED_HOST_DIR}/scripts/ci/ppu_recipe_diagnostics.py")
           elif [[ "$status" == fail && "$collect_outcome" != success ]]; then
             reason=artifact_collection_failed
+          elif [[ "$status" == fail && "$RETENTION_OUTCOME" != success ]]; then
+            reason=private_retention_failed
           fi
           printf 'Recipe sanity: %s\nretention: %s\nfailure_reason: %s\n' "$status" "$retention" "$reason" | tee -a "$GITHUB_STEP_SUMMARY"
           python3 -I - "$status" "$retention" "$reason" <<'PYTHON'

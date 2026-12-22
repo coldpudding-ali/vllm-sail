@@ -248,8 +248,15 @@ def init_nvfp4_linear_kernel(
             cutedsl_ok
             and FlashInferCuteDslNvFp4W4A16LinearKernel.can_implement(config)[0]
         )
+        humming_ok = (
+            compute_capability in (120, 121)
+            and HummingNvFp4LinearKernel.is_supported(compute_capability)[0]
+            and HummingNvFp4LinearKernel.can_implement(config)[0]
+        )
         if compute_capability in (100, 103) and cutedsl_ok:
             force_kernel = FlashInferCuteDslNvFp4W4A16LinearKernel
+        elif humming_ok:
+            force_kernel = HummingNvFp4LinearKernel
         elif not prefers_humming(compute_capability):
             # PPU MODIFICATION: begin
             # PPU has no Marlin compute kernels; continue registry selection instead of forcing and failing.

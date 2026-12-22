@@ -200,7 +200,8 @@ def test_explicit_aiter_prefill_rejects_non_rocm_devices(resolve, device):
         ("ppu", "flashinfer", {"capability": 90}, "triton"),
         ("cuda", "auto", {"capability": 90}, "flashinfer"),
         ("cuda", "cutedsl", {"capability": 100}, "cutedsl"),
-        ("cuda", "auto", {}, "triton"),
+        ("cuda", "auto", {"capability": 89}, "flashinfer"),
+        ("cuda", "auto", {"capability": 89, "head_k": 64}, "triton"),
     ],
 )
 def test_existing_platform_routes_remain_available(
@@ -377,6 +378,7 @@ def test_constructor_selects_the_resolved_forward_method(active):
         "get_current_vllm_config": lambda: object(),
         "_resolve_gdn_prefill_backend": lambda _: (active, active),
         "_log_gdn_backend_decision": lambda *args: None,
+        "use_cdna3_launchers": False,
     }
     ChunkGatedDeltaRule.__init__ = function(PATCH, "__init__", namespace)
     layer = ChunkGatedDeltaRule()
@@ -548,7 +550,10 @@ def test_complete_constructor_and_logger_keep_only_ppu_extensions(upstream_sourc
     assert "pla" in ast.unparse(warning.test)
     warning.test = next(node for node in original.body if isinstance(node, ast.If)).test
     dispatch = next(
-        node for node in copied.body if isinstance(node, ast.If) and node is not warning
+        node
+        for node in copied.body
+        if isinstance(node, ast.If)
+        and ast.unparse(node.test) == "active_backend == 'flashinfer'"
     )
     tail = dispatch
     while tail.orelse and isinstance(tail.orelse[0], ast.If):

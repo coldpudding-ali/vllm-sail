@@ -19,42 +19,7 @@ from datetime import timedelta
 from functools import partial
 from pathlib import Path
 
-# Use call-phase passes, never the absence of failures or a JUnit suite total,
-# as evidence. Each distributed process writes its own receipt.
-BOOTSTRAP = """
-import json, os, pathlib, sys
-if os.environ.get("EXPECTED_VLLM_COMMIT"):
-    import sysconfig, torch, vllm, vllm_sail
-    from vllm.platforms import current_platform
-    sites = {pathlib.Path(sysconfig.get_path(k)).resolve() for k in ("purelib", "platlib")}
-    for package in (vllm, vllm_sail):
-        if not sites.intersection(pathlib.Path(package.__file__).resolve().parents):
-            raise RuntimeError(f"Expected an installed wheel for {package.__name__}")
-    cards = int(os.environ["REUSE_CARDS"])
-    platform_ok = current_platform.is_ppu() if cards else current_platform.is_cpu()
-    if not platform_ok or torch.cuda.device_count() != cards:
-        raise RuntimeError("Unexpected reuse platform or device visibility")
-    if cards and "LOCAL_RANK" in os.environ:
-        torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
-import pytest
-base = sys.argv[1] + "-" + os.environ.get("RANK", "0")
-class Receipt:
-    def __init__(self):
-        self.passed = 0
-        self.deselected = 0
-    def pytest_runtest_logreport(self, report):
-        if report.when == "call" and report.passed and not hasattr(report, "wasxfail"):
-            self.passed += 1
-    def pytest_deselected(self, items):
-        self.deselected += len(items)
-    def pytest_sessionfinish(self, session):
-        pathlib.Path(base + ".json").write_text(json.dumps({
-            "passed": self.passed, "collected": session.testscollected,
-            "deselected": self.deselected, "rank": int(os.environ.get("RANK", 0)),
-        }))
-raise SystemExit(pytest.main([sys.argv[2], "-q", "-rs", "--no-header",
-    "-p", "no:cacheprovider", "--junitxml=" + base + ".xml"], plugins=[Receipt()]))
-"""
+PYTEST_RUNNER = Path(__file__).resolve().with_name("ppu_reuse_pytest.py")
 
 
 def prepare_view(upstream, work):
@@ -71,7 +36,9 @@ def prepare_view(upstream, work):
             shutil.copyfile(upstream / path, work / path)
 
 
-def validate_counts(file, result):
+def validate_counts(file, result, *, cards):
+    if cards and result.get("sail_loaded") is not True:
+        raise ValueError("Missing SAIL plugin registration for PPU rank")
     skips = result["skips"]
     counts = [
         result[k] for k in ("collected", "passed", "failed", "errors", "deselected")
@@ -246,7 +213,10 @@ def run_file(
         mapping.write_text(json.dumps(redirect))
         env["VLLM_MODEL_REDIRECT_PATH"] = str(mapping)
     nodes, cards = shard["nodes"], shard["cards_per_node"]
-    command = [sys.executable, "-c", BOOTSTRAP, str(base), path]
+    env["REUSE_CARDS"] = str(cards)
+    if cards:
+        env["VLLM_PLUGINS"] = "ppu"
+    command = [sys.executable, str(PYTEST_RUNNER), str(base), path]
     ranks = cards if nodes > 1 else 1
     own_ranks = range(node_rank * ranks, (node_rank + 1) * ranks)
     if any(Path(f"{base}-{rank}.json").exists() for rank in own_ranks):
@@ -312,7 +282,7 @@ def run_file(
             result["ranks"].append(receipt)
             if receipt["rank"] != rank:
                 raise ValueError("Unexpected distributed rank")
-            validate_counts(file, receipt)
+            validate_counts(file, receipt, cards=cards)
         except (OSError, ValueError, KeyError, ET.ParseError) as exc:
             result.setdefault("reason", f"Rank {rank}: {exc}"[:500])
     if result["exit_code"] == 0 and "reason" not in result:

@@ -50,8 +50,8 @@
         "Only CUDA implementation supports attn_head scaling.": 216,
         "fp8_ds_mla requires kv_lora_rank == 512": 2,
         "ds_mla only supports 16-bit input": 4,
-        "The NVFP4 DS-MLA kv-cache dtype requires SM 10.x": 4,
-        "nvfp4_ds_mla requires SM100": 1,
+        "The NVFP4 DS-MLA kv-cache dtype requires SM 10.x": 8,
+        "nvfp4_ds_mla requires SM100": 2,
         "CPU only": 4,
         "tests/kernels/attention/test_cache.py:813: Skipped": 144
       }

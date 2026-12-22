@@ -8,10 +8,10 @@ paths:
   .github/workflows/_ppu-{build,model-tests,pin-ut,recipe-fast-sanity,recipe-model-sanity,upstream-reuse}.yaml:
     ignore:
       - '^unexpected key "cache-mode" for "workflow" section\.'
-  .github/workflows/ppu-{accuracy-nightly,build-and-test,debug,pr-ci,pr-nightly,recipe-fast-sanity}.yaml:
+  .github/workflows/ppu-{accuracy-nightly,build-and-test,debug,pr-ci,pr-nightly,preview-report,recipe-fast-sanity}.yaml:
     ignore:
       - '^unexpected key "cache-mode" for "workflow" section\.'
-  .github/workflows/ppu-{accuracy-nightly,pr-ci,pr-nightly}.yaml:
+  .github/workflows/ppu-{accuracy-nightly,pr-ci,pr-nightly,preview-report}.yaml:
     ignore:
       - '^unexpected key "queue" for "concurrency" section\.'
   .github/workflows/nightly-wheels.yaml:

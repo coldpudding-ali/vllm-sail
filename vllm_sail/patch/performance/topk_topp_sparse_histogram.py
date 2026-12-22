@@ -3,7 +3,7 @@
 # ruff: noqa: F821 (borrowed body resolves globals in its upstream provider)
 """Accelerate the Triton sampler's 8192-bin histogram on Zhenwu M890 (PPU 1.5).
 
-Borrowed from vLLM's ``v1/sample/ops/topk_topp_triton.py`` (the source
+Borrowed from vLLM's ``v1/worker/gpu/sample/topk_topp_triton.py`` (the source
 with SHA-256 d9d71e34e6539e75ad59027cc0eb5421a5258b0674b40ed8fb68b289821fe8ea).
 Only integer histogram accumulation changes. Keep the bin layout, split
 assignment, probability mass accumulation, and cutoff behavior upstream.
@@ -15,12 +15,12 @@ the source contracts cover them independently of ``_histogram`` drift.
 """
 
 from vllm.triton_utils import tl, triton
-from vllm.v1.sample.ops import topk_topp_triton as _upstream
+from vllm.v1.worker.gpu.sample import topk_topp_triton as _upstream
 
 from vllm_sail.patch.bodies import bind_body
 from vllm_sail.patch.utils import patch
 
-_MODULE = "vllm.v1.sample.ops.topk_topp_triton"
+_MODULE = "vllm.v1.worker.gpu.sample.topk_topp_triton"
 
 
 def _with_target_globals(fn):

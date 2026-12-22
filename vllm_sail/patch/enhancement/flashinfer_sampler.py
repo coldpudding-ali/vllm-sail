@@ -21,7 +21,7 @@ from vllm.platforms import current_platform
 
 from vllm_sail.patch.utils import patch
 
-_MODULE = "vllm.v1.sample.ops.topk_topp_sampler"
+_MODULE = "vllm.v1.worker.gpu.sample.topk_topp_sampler"
 _META = dict(
     reason=(
         "FlashInfer's sailify compat header redefines symbols SDK 2.3.0 already "
@@ -38,7 +38,7 @@ _META = dict(
 logger = init_logger(_MODULE)
 
 try:
-    from vllm.v1.sample.ops import topk_topp_sampler as _sampler
+    from vllm.v1.worker.gpu.sample import topk_topp_sampler as _sampler
 except ImportError as exc:
     _sampler = None
     logger.warning(

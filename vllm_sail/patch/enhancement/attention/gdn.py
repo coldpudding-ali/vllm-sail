@@ -525,7 +525,8 @@ def _resolve_gdn_prefill_backend(
     * one of the following:
       - Hopper (SM90);
       - Blackwell (SM10.x) with `head_k_dim == 128`, `cuda_runtime >= 13`;
-      - Blackwell (SM12.x) with `head_k_dim == 128`, `cuda_runtime >= 13`.
+      - Blackwell (SM12.x) with `head_k_dim == 128`, `cuda_runtime >= 13`;
+      - SM8.x.
 
     In-tree CuteDSL GDN prefill kernel is chosen when:
     * "cutedsl" is requested; (opt-in only)
@@ -698,6 +699,8 @@ def _resolve_gdn_prefill_backend(
         and current_platform.get_cuda_runtime_major() >= 13
     ):
         # The in-tree CuteDSL kernel targets SM100/SM110 only, so it stays off here.
+        supports_flashinfer = head_v_dim == 128
+    elif current_platform.is_device_capability_family(80) and head_k_dim == 128:
         supports_flashinfer = head_v_dim == 128
 
     if backend in ["flashinfer", "auto"] and supports_flashinfer:
@@ -1139,6 +1142,16 @@ def __init__(self) -> None:
 
     # On XPU "sycl" bypasses this module entirely (fused whole-layer op),
     # so the chunked prefill path stays on Triton/FLA.
+
+    # FlyDSL runs the Triton/FLA prefill on steps that carry a checkpoint.
+    if use_cdna3_launchers and (
+        active_backend == "triton"
+        or (
+            active_backend == "aiter_flydsl"
+            and vllm_config.cache_config.enable_prefix_caching
+        )
+    ):
+        _register_fla_prefill_warmup(vllm_config)
 
     if active_backend == "flashinfer":
         self._forward_method = self.forward_cuda

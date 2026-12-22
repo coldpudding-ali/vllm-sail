@@ -182,7 +182,7 @@ def _register_ppu_sampler_warmups(worker) -> None:
     registry = getattr(runner, "jit_warmup_registry", None)
     if registry is None:
         return
-    from vllm.v1.sample.ops.topk_topp_sampler import register_top_k_top_p_warmups
+    from vllm.v1.worker.gpu.sample.topk_topp_sampler import register_top_k_top_p_warmups
 
     with registry.activate():
         register_top_k_top_p_warmups()

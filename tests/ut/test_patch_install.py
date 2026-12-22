@@ -170,12 +170,12 @@ def test_integer_kv_patches_actually_land(
 @pytest.mark.requires_runtime
 def test_sparse_topk_topp_histogram_patch(installed_patches) -> None:
     from vllm.platforms import current_platform
-    from vllm.v1.sample.ops import topk_topp_triton
+    from vllm.v1.worker.gpu.sample import topk_topp_triton
 
     from vllm_sail.patch.performance import topk_topp_sparse_histogram
     from vllm_sail.patch.utils import original_of
 
-    target = "vllm.v1.sample.ops.topk_topp_triton._histogram"
+    target = "vllm.v1.worker.gpu.sample.topk_topp_triton._histogram"
     records = [record for record in installed_patches if record.target == target]
     config = (topk_topp_triton.BINS, topk_topp_triton.ROUNDS, topk_topp_triton.WARPS)
     on_m890 = (

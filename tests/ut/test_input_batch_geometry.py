@@ -252,6 +252,7 @@ def test_real_new_request_pickle_keeps_prefill_alias_and_worker_token_boundaries
     mode,
 ):
     import pickle
+    from array import array
 
     state = _token_request_boundary(modules, upstream_source_root)
     kwargs = {}
@@ -270,7 +271,7 @@ def test_real_new_request_pickle_keeps_prefill_alias_and_worker_token_boundaries
         request.append_output_token_ids([40, 50])
     data = state.output.NewRequestData.from_request(
         request,
-        (list(range(300)),),
+        (array("i", range(300)),),
         prefill_token_ids=request.prefill_token_ids,
     )
     assert data.prompt_token_ids is request.prompt_token_ids
@@ -305,7 +306,11 @@ def test_real_new_request_pickle_keeps_prefill_alias_and_worker_token_boundaries
     assert (received.prompt_token_ids is received.prefill_token_ids) is alias
     assert received.prefill_token_ids is not data.prefill_token_ids
     assert received.prompt_len == 3
-    assert any(value is received.block_ids[0] for value in state.gc_calls)
+    assert "_block_id_lists" not in vars(received)
+    assert received.packed_block_ids == (array("i", range(300)),)
+    block_ids = received.block_ids
+    assert block_ids == (list(range(300)),)
+    assert any(value is block_ids[0] for value in state.gc_calls)
     assert not any(
         value is received.prefill_token_ids or value is received.prompt_token_ids
         for value in state.gc_calls
@@ -330,7 +335,9 @@ def test_real_new_request_pickle_keeps_prefill_alias_and_worker_token_boundaries
         model_state=NS(
             add_request=noop, get_mrope_position_delta=noop, apply_staged_writes=noop
         ),
-        block_tables=NS(append_block_ids=noop),
+        block_tables=NS(
+            append_block_ids=lambda index, ids, *, overwrite: recorded.append(ids)
+        ),
         lora_state=NS(add_request=noop),
         is_last_pp_rank=False,
         sampler=None,
@@ -341,6 +348,7 @@ def test_real_new_request_pickle_keeps_prefill_alias_and_worker_token_boundaries
         {},
     )
     add(owner, NS(scheduled_new_reqs=[received]))
+    assert recorded[1] is received.packed_block_ids
     assert recorded[0]["prompt_len"] == 3
     assert recorded[0]["all_token_ids"] is received.prefill_token_ids
     assert recorded[0]["num_computed_tokens"] == received.num_computed_tokens

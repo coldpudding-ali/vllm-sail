@@ -2,6 +2,7 @@
 """MLA profiling reserves workspace and honors the selected output quantizer."""
 
 import ast
+import runpy
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -62,6 +63,7 @@ def _make_case(ppu, quantized):
         "_detect_output_quant_key": lambda *args: "static" if quantized else None,
     }
     layer = NS(
+        _take_deferred_rope_kv_cache=lambda: None,
         num_heads=2,
         v_head_dim=4,
         qk_nope_head_dim=2,
@@ -72,27 +74,104 @@ def _make_case(ppu, quantized):
     return layer, namespace, output, events, allocated
 
 
-def check_profile(path, name, ppu, quantized, copied):
+def _install_mla_patch(modules, namespace, reserve, layer):
+    class MLAAttention(NS):
+        reserve_profile_memory = reserve
+
+        def forward_impl(self):
+            raise AssertionError("expected patched forward_impl")
+
+    class DeepseekV32Attention(MLAAttention):
+        pass
+
+    modules("vllm.platforms", current_platform=namespace["current_platform"])
+    modules(
+        "vllm.model_executor.layers.attention.mla_attention",
+        MLAAttention=MLAAttention,
+        _get_kv_b_proj_input_dtype=lambda *args: None,
+        **namespace,
+    )
+    runpy.run_path(str(Path(__file__).resolve().parents[2] / PATCH))
+    return DeepseekV32Attention(**vars(layer))
+
+
+@pytest.mark.parametrize(
+    "ppu, use_shardq, world_size, expected",
+    [
+        (True, False, 2, ["reserve"]),
+        (True, True, 1, ["reserve"]),
+        (True, True, 2, ["reserve", "shardq"]),
+        (False, True, 2, ["upstream"]),
+    ],
+)
+def test_inherited_reserve_profile_memory(
+    modules, ppu, use_shardq, world_size, expected
+):
+    layer, namespace, output, events, _ = _make_case(ppu, False)
+
+    def upstream(self, like):
+        assert self is attention and like is output
+        events.append("upstream")
+
+    def reserve_shardq(owner, device):
+        assert owner is attention and device == output.device
+        events.append("shardq")
+
+    modules(
+        "vllm.v1.attention.ops.dcp_shardq.context",
+        reserve_dcp_shardq=reserve_shardq,
+    )
+    attention = _install_mla_patch(modules, namespace, upstream, layer)
+    attention.use_shardq = use_shardq
+    attention.impl = NS(
+        dcp_world_size=world_size, reserve_workspace=lambda: events.append("reserve")
+    )
+    attention.reserve_profile_memory(output)
+    assert events == expected
+
+
+def check_profile(modules, ppu, quantized, copied, provider=None):
     layer, namespace, output, events, allocated = _make_case(ppu, quantized)
     tensor = Tensor()
-    result = function(path, name, namespace)(
-        layer, tensor, tensor, tensor, tensor, None, output
-    )
+    tensor.new_empty = lambda shape: namespace["torch"].empty(shape, dtype=tensor.dtype)
+    layer.qk_rope_head_dim = 3
+    if provider is None:
+
+        def reserve(self, like):
+            assert like is tensor
+            events.append(("profile",))
+            self.impl.reserve_workspace()
+
+    else:
+        reserve = function(provider, "MLAAttention.reserve_profile_memory", namespace)
+    if copied:
+        layer = _install_mla_patch(modules, namespace, reserve, layer)
+    else:
+        layer.reserve_profile_memory = reserve.__get__(layer)
+        layer.forward_impl = function(
+            provider, "MLAAttention.forward_impl", namespace
+        ).__get__(layer)
+    result = layer.forward_impl(tensor, tensor, tensor, tensor, None, output)
     assert result is output
     assert [e[0] for e in events][-2:] == ["reserve", "fill"]
     assert events[-1] == ("fill", output, 0)
     assert sum(e[0] == "reserve" for e in events) == 1
     # Keep the existing PPU scratch-allocation workaround. The provider has no
     # such workaround, but both bodies must still reserve backend workspace.
-    assert len(allocated) == int(quantized) + int(not (copied and ppu))
-    if not (copied and ppu):
-        assert allocated[-1].shape == (128, 2, 6)
+    expects_scratch = not (copied and ppu)
+    if provider is None:
+        assert events.count(("profile",)) == int(expects_scratch)
+        assert len(allocated) == int(quantized)
+    else:
+        assert len(allocated) == int(quantized) + 2 * int(expects_scratch)
+        if expects_scratch:
+            assert [t.shape for t in allocated[-2:]] == [(128, 2, 6), (128, 2, 5)]
 
 
 @pytest.mark.parametrize("ppu", [False, True])
 @pytest.mark.parametrize("quantized", [False, True])
-def test_profile_reserves_before_zero_fill(ppu, quantized):
-    check_profile(PATCH, "_forward_impl_body", ppu, quantized, True)
+def test_profile_reserves_before_zero_fill(modules, ppu, quantized):
+    check_profile(modules, ppu, quantized, True)
 
 
 @pytest.mark.upstream_source
@@ -100,11 +179,9 @@ def test_profile_reserves_before_zero_fill(ppu, quantized):
 @pytest.mark.parametrize("ppu", [False, True])
 @pytest.mark.parametrize("quantized", [False, True])
 def test_actual_profile_workspace_lifecycle(
-    upstream_source_root, copied, ppu, quantized
+    modules, upstream_source_root, copied, ppu, quantized
 ):
-    path = PATCH if copied else upstream_source_root / UPSTREAM
-    name = "_forward_impl_body" if copied else "MLAAttention.forward_impl"
-    check_profile(path, name, ppu, quantized, copied)
+    check_profile(modules, ppu, quantized, copied, upstream_source_root / UPSTREAM)
 
 
 def check_quantization(path, name, aiter):
@@ -141,7 +218,11 @@ def check_quantization(path, name, aiter):
         kFp8StaticTensorSym="static",
     )
     metadata = NS(
-        num_actual_tokens=2, num_decodes=0, num_prefills=1, num_decode_tokens=0
+        pcp_partitioned=False,
+        num_actual_tokens=2,
+        num_decodes=0,
+        num_prefills=1,
+        num_decode_tokens=0,
     )
     q = Tensor((4, 2, 4))
     result = function(path, name, namespace)(
@@ -195,7 +276,11 @@ def test_grouped_quantizer_uses_platform_bounds_without_provider_alias(modules):
         kFp8Dynamic64Sym="fp8-64",
     )
     metadata = NS(
-        num_actual_tokens=2, num_decodes=0, num_prefills=1, num_decode_tokens=0
+        pcp_partitioned=False,
+        num_actual_tokens=2,
+        num_decodes=0,
+        num_prefills=1,
+        num_decode_tokens=0,
     )
     q = Tensor((4, 2, 4))
     scale = Tensor((4, 1), dtype="fp32", events=events)
@@ -231,22 +316,13 @@ def test_actual_per_tensor_quantizer_contract(upstream_source_root, copied, aite
 
 
 @pytest.mark.upstream_source
-def test_complete_forward_body_preserves_only_ppu_profile_region(upstream_source_root):
+def test_forward_matches_upstream_except_fp8_bounds_import(upstream_source_root):
     copied = definition(
         Path(__file__).resolve().parents[2] / PATCH, "_forward_impl_body"
     )
     original = definition(upstream_source_root / UPSTREAM, "MLAAttention.forward_impl")
     copied.name = original.name
     copied.decorator_list = original.decorator_list = []
-    profile = next(
-        node
-        for node in copied.body
-        if isinstance(node, ast.If)
-        and ast.unparse(node.test) == "attn_metadata is None"
-    )
-    assert isinstance(profile.body[0], ast.If)
-    assert ast.unparse(profile.body[0].test) == "not current_platform.is_ppu()"
-    profile.body[:1] = profile.body[0].body
     for node in ast.walk(copied):
         if isinstance(node, ast.If):
             node.body = [
@@ -270,6 +346,7 @@ def sparse_forward_case(upstream_source_root):
     output = torch.full((5, 8), -99.0)
     q = torch.arange(4 * 2 * 4, dtype=torch.float32).reshape(4, 2, 4)
     layer = NS(
+        _take_deferred_rope_kv_cache=lambda: None,
         num_heads=2,
         kv_b_proj=NS(),
         W_UV_dcp=None,
@@ -295,6 +372,7 @@ def sparse_forward_case(upstream_source_root):
         "_detect_output_quant_key": lambda *args: None,
     }
     metadata = NS(
+        pcp_partitioned=False,
         num_actual_tokens=4,
         num_decodes=1,
         num_prefills=1,
@@ -405,6 +483,7 @@ def test_real_dcp_merge_uses_only_lse_prefix_and_keeps_prefill_rows(
     events = []
     kv_cache = object()
     layer.use_pcp = pcp
+    metadata.pcp_partitioned = pcp
     layer.impl = NS(is_sparse=True, dcp_world_size=2, pcp_world_size=2)
 
     def attend(query, cache, used_meta, owner):

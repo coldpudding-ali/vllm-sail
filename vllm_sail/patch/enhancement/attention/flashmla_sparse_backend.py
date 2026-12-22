@@ -17,7 +17,7 @@ PPU-gated sparse FlashMLA adaptations:
   the PPU scheduler initializes from the actual query shape at the kernel call.
 * ``FlashMLASparseImpl._should_use_bf16_small_head_kernel`` returns False on
   PPU. Upstream's small-head BF16 prefill fast path slices queries to the
-  native head count (8/16/32) once the batch exceeds a token-per-SM cutoff,
+  native head count (8/16/32) on SM90 for all batch sizes,
   but the PPU flash_mla sparse prefill kernel only supports h_q == 64 or 128
   and raises "Unsupported h_q" otherwise -- in warmup autotune dummy runs and
   in runtime prefill alike. Forcing the upstream default pad-to-64 path keeps
@@ -245,8 +245,8 @@ def fp8_flash_mla_kernel(
     "FlashMLASparseImpl._should_use_bf16_small_head_kernel",
     reason=(
         "Upstream's small-head BF16 prefill fast path slices queries to the "
-        "native head count (8/16/32) when the batch exceeds a token-per-SM "
-        "cutoff. The PPU flash_mla sparse prefill kernel only supports "
+        "native head count (8/16/32) on SM90 for all batch sizes. "
+        "The PPU flash_mla sparse prefill kernel only supports "
         "h_q == 64 or 128 and raises 'Unsupported h_q' for native small head "
         "counts, in warmup autotune dummy runs and runtime prefill alike. "
         "Returning False on PPU forces the upstream default pad-to-64 path "
@@ -264,17 +264,13 @@ def fp8_flash_mla_kernel(
         "kernel's supported head counts."
     ),
 )
-def should_use_bf16_small_head_kernel(
-    self, num_tokens: int, actual_num_heads: int
-) -> bool:
+def should_use_bf16_small_head_kernel(self, actual_num_heads: int) -> bool:
     if not current_platform.is_ppu():
         if _upstream_should_use_bf16_small_head_kernel is None:
             # Variant without the fast path: nothing calls this method there,
             # so the conservative default keeps behavior unchanged.
             return False
-        return _upstream_should_use_bf16_small_head_kernel(
-            self, num_tokens, actual_num_heads
-        )
+        return _upstream_should_use_bf16_small_head_kernel(self, actual_num_heads)
 
     # PPU MODIFICATION: begin
     # The PPU flash_mla sparse prefill kernel only accepts h_q 64/128. Force

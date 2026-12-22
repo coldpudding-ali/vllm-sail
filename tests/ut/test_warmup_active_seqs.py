@@ -19,6 +19,9 @@ def test_sizing_matches_scheduler_and_still_fills_token_budget(
     from vllm.v1.worker.gpu import warmup
 
     runner = NS(
+        block_tables=NS(redirect_writes_to_null_block=False),
+        req_states=NS(req_id_to_index={}),
+        kv_block_zeroer=None,
         max_num_reqs=1024,
         max_num_tokens=1024,
         max_model_len=16384,
@@ -49,7 +52,10 @@ def test_sizing_matches_scheduler_and_still_fills_token_budget(
     monkeypatch.setattr(warmup.torch.accelerator, "synchronize", lambda: None)
 
     outputs = []
-    warmup.run_kv_cache_sizing_warmup(runner, outputs.append, lambda grammar: None)
+    with warmup.preserve_serving_state(runner):
+        assert runner.block_tables.redirect_writes_to_null_block
+        warmup.run_kv_cache_sizing_warmup(runner, outputs.append, lambda grammar: None)
+    assert not runner.block_tables.redirect_writes_to_null_block
 
     full_steps = [o for o in outputs if o.total_num_scheduled_tokens == 1024]
     counts = [len(o.num_scheduled_tokens) for o in full_steps]

@@ -91,15 +91,15 @@ def _fused_qnorm_rope_kv_insert(self, q, kv, positions, attn_metadata):
 
     # PPU MODIFICATION: begin
     # Floating-point PCP retains the upstream flow; integer records require gathered KV and write-side metadata.
-    if self.use_pcp and kv_cache.dtype != torch.int8:
+    swa_metadata = attn_metadata[cache_layer.prefix]
+    if swa_metadata.pcp_partitioned and kv_cache.dtype != torch.int8:
         return original(self, q, kv, positions, attn_metadata)
 
-    swa_metadata = attn_metadata[cache_layer.prefix]
     block_size = swa_metadata.block_size
     slot_mapping = swa_metadata.slot_mapping
     cos_sin_cache = self.rotary_emb.cos_sin_cache
     cache_kv, cache_positions, cache_slots = kv, positions, slot_mapping
-    if self.use_pcp:
+    if swa_metadata.pcp_partitioned:
         from vllm.distributed import get_pcp_group
 
         assert swa_metadata.cache_slot_mapping is not None

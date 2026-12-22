@@ -158,11 +158,15 @@ for PR and Nightly policy coverage.
 The runner administrator must
 set `PPU_CI_PRIVATE_RESULTS_ROOT` in the runner service environment on every
 eligible runner to retain private results after the runtime container exits.
-Provision a persistent root outside the job workspace and temporary storage with
-mode `0700` or `0755`. The `vllm-sail` subdirectory must be `0700` and writable
-by the runner service identity. Pre-create it if the runner cannot write to the
-root. Mode `0755` allows others to list the root, not to enter the private
-subdirectory. Retained directories and files use modes `0700` and `0600`.
+Provision a persistent root that does not overlap with the job workspace or
+temporary storage. Results are retained under
+`<root>/vllm/logs/vllm-sail/<run_id>-<attempt>/<tier>/<model_key>/`.
+The root and the `vllm` and `logs` prefix directories may use mode `0700` or
+`0755`. The `vllm-sail` directory and all directories beneath it must use mode
+`0700`; retained files use mode `0600`. The `vllm-sail` directory must be
+writable by the runner service identity. Pre-create any directories the runner
+cannot create. If the configured root resolves to a path ending in `/vllm/logs`,
+`vllm-sail` is placed directly inside it without duplicating `vllm/logs`.
 Set an operator-managed cleanup policy based on the baseline comparison window
 and available space; remove expired run attempts and abandoned staging directories
 only when no writer is active.
@@ -170,7 +174,7 @@ only when no writer is active.
 For K8s pin UT failures, mount the same private results storage and set
 `PPU_CI_PRIVATE_RESULTS_ROOT` inside the Actions job container. Failed
 attempts retain available worker and cluster logs under
-`vllm-sail/<run_id>-<attempt>/pin_ut/main-verified/` in that root.
+`<root>/vllm/logs/vllm-sail/<run_id>-<attempt>/pin_ut/main-verified/` by default.
 
 The console, job summary, and downloadable summary report the recipe outcome,
 retention status (`retained`, `not_configured`, or `failed`), and an allowlisted
@@ -211,7 +215,9 @@ The gate rejects missing files, shards or ranks, unexpected skips, and files
 without passing tests.
 
 The authorized `/ci run` dispatcher loads workflows from the default branch.
-Use `ci-preview` to verify workflow changes before merge. Older release
+Use `ci-preview` to verify workflow changes before merge. On `main` PRs,
+a [verified preview](../../CONTRIBUTING.md#when-a-preview-counts-toward-ppu-ci)
+can satisfy `PPU CI` without a separate `/ci run`. Older release
 branches keep their single-card launcher or skip reuse if they predate it.
 
 ## 3. Run device correctness tests

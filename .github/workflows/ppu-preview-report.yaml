@@ -1,0 +1,74 @@
+name: Report PPU preview
+
+on:
+  workflow_run:
+    workflows: [PPU build and test]
+    types: [in_progress, completed]
+  pull_request_target:
+    branches: [main]
+    types: [labeled]
+
+permissions: {}
+cache-mode: none
+
+jobs:
+  # Fork runs can have no associated pull_requests. Use the same PR number
+  # the controller will parse again under the shared status writer lock.
+  resolve-pr:
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.path == '.github/workflows/ppu-build-and-test.yaml' &&
+      startsWith(github.event.workflow_run.display_title, 'PPU preview PR #')
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      pr_number: ${{ steps.resolve.outputs.pr_number }}
+    steps:
+      - id: resolve
+        shell: bash
+        env:
+          PREVIEW_TITLE: ${{ github.event.workflow_run.display_title }}
+        run: |
+          pattern='^PPU preview PR #([1-9][0-9]*) @ [0-9a-f]{40} \((pr|all)\)$'
+          if [[ "$PREVIEW_TITLE" =~ $pattern ]]; then
+            printf 'pr_number=%s\n' "${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          fi
+
+  preview:
+    needs: resolve-pr
+    if: >-
+      ${{ !cancelled() &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      ((github.event_name == 'pull_request_target' && github.event.label.name == 'ready-run-all-tests' &&
+      github.event.pull_request.number) ||
+      (needs.resolve-pr.result == 'success' && needs.resolve-pr.outputs.pr_number != '')) }}
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      statuses: write
+    concurrency:
+      group: ppu-ci-command-${{ github.event.pull_request.number || needs.resolve-pr.outputs.pr_number }}
+      cancel-in-progress: false
+      queue: max
+    steps:
+      # Never check out the PR or consume a preview artifact with this token.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+      - name: Verify the preview and report on the tested PR head
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -m scripts.ci.ppu_ci_command preview

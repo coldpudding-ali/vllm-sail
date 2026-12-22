@@ -1183,6 +1183,7 @@ def apply(
     num_tokens_post_padded_lora = None
     token_lora_mapping = None
     lora_context = self._lora_context
+    aux_stream = lora_context and lora_context.aux_stream_for(num_tokens)
     if lora_unquantized_hidden_states is not None:
         lora_x = lora_unquantized_hidden_states
     elif (
@@ -1241,7 +1242,7 @@ def apply(
             # PPU MODIFICATION: end
         )
 
-    if lora_context is not None and lora_context.aux_stream is not None:
+    if lora_context is not None and aux_stream is not None:
         # add_inputs=False: kernel overwrites lora_delta_w13. zeros (not
         # empty) so untouched rows -- e.g. blocks where every program
         # early-exits because lora_id<0 -- stay at zero and the trailing
@@ -1269,7 +1270,7 @@ def apply(
             _lora_w13_fn,
             lora_context.events[0],
             lora_context.events[1],
-            lora_context.aux_stream,
+            aux_stream,
         )
         (
             sorted_token_ids_lora,
@@ -1405,7 +1406,7 @@ def apply(
             # PPU MODIFICATION: end
         )
 
-    if lora_context is not None and lora_context.aux_stream is not None:
+    if lora_context is not None and aux_stream is not None:
         lora_delta_w2 = torch.zeros_like(intermediate_cache3)
 
         def _lora_w2_fn():
@@ -1431,7 +1432,7 @@ def apply(
             _lora_w2_fn,
             lora_context.events[2],
             lora_context.events[3],
-            lora_context.aux_stream,
+            aux_stream,
         )
         intermediate_cache3.add_(lora_delta_w2)
     else:

@@ -130,12 +130,20 @@ def _forward_kv(self, positions, hidden_states):
     cache = _mxfp8_swa_cache(self)
     # PPU MODIFICATION: begin
     # Floating-point PCP retains the upstream flow; gather integer SWA and compressed KV in upstream order.
-    if cache is None or (self.use_pcp and cache.dtype != torch.int8):
+    if cache is None:
         return original(self, positions, hidden_states)
     # PPU MODIFICATION: end
 
     attn_metadata = get_forward_context().attn_metadata
     cache_layer = self.swa_cache_layer
+    # PPU MODIFICATION: begin
+    pcp_partitioned = (
+        isinstance(attn_metadata, dict)
+        and attn_metadata[cache_layer.prefix].pcp_partitioned
+    )
+    if pcp_partitioned and cache.dtype != torch.int8:
+        return original(self, positions, hidden_states)
+    # PPU MODIFICATION: end
     qr_kv, kv_score, _ = self._run_parallel_input_projections(hidden_states)
     _, _, kv = self._split_qkv_and_norm(qr_kv)
     cache_positions = positions
@@ -143,7 +151,7 @@ def _forward_kv(self, positions, hidden_states):
         swa_metadata = attn_metadata[cache_layer.prefix]
         cache_kv, slot_mapping = kv, swa_metadata.slot_mapping
         # PPU MODIFICATION: begin
-        if self.use_pcp:
+        if pcp_partitioned:
             from vllm.distributed import get_pcp_group
 
             assert swa_metadata.cache_slot_mapping is not None
@@ -163,7 +171,7 @@ def _forward_kv(self, positions, hidden_states):
     if self.compressor is not None:
         latent = self.compressor(kv_score, positions)
         # PPU MODIFICATION: begin
-        if self.use_pcp and latent is not None:
+        if pcp_partitioned and latent is not None:
             from vllm.distributed import get_pcp_group
 
             latent = get_pcp_group().all_gather(latent, dim=0)

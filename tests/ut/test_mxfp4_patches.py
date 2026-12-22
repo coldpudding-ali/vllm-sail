@@ -225,14 +225,15 @@ def _build_stub_vllm(
 
         @classmethod
         def from_config(cls, config):
-            return cls()
+            return cls((config or {}).get("modules_to_not_convert"))
 
         def get_quant_method(self, layer, prefix):
             state.upstream_get_quant_method.append((layer, prefix))
             return "upstream-method"
 
         def apply_vllm_mapper(self, mapper):
-            pass
+            if self.ignored_layers:
+                self.ignored_layers = mapper.apply_list(self.ignored_layers)
 
     class GptOssMxfp4Config(Mxfp4Config):
         pass
@@ -551,7 +552,14 @@ def test_mapper_remaps_ignored_layers_without_mutating_input(
     monkeypatch.setattr(_Platform, "ppu", ppu)
     mxfp4_module.install()
     ignored = ["model.layers.88.moe.experts.w2_weight", "lm_head"]
-    config = modules["quant_mxfp4"].Mxfp4Config(ignored_layers=ignored)
+    config_cls = modules["quant_mxfp4"].Mxfp4Config
+    assert (
+        config_cls.from_config({"modules_to_not_convert": ignored}).ignored_layers
+        == ignored
+    )
+    config = config_cls.from_config(
+        {"modules_to_not_convert": ignored[:1], "ignore": ignored}
+    )
     config.apply_vllm_mapper(
         SimpleNamespace(apply_list=lambda names: [f"language_model.{n}" for n in names])
     )

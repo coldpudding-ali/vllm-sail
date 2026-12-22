@@ -219,7 +219,7 @@ def run_mixed_prefill_decode_warmup(
             mm_features=[],
             sampling_params=sampling_params,
             pooling_params=None,
-            block_ids=blocks.alloc(decode_prefill_block_counts),
+            packed_block_ids=blocks.alloc(decode_prefill_block_counts),
             num_computed_tokens=0,
             lora_request=None,
             prefill_token_ids=decode_token_ids,
@@ -236,7 +236,7 @@ def run_mixed_prefill_decode_warmup(
     cached_decode_req.num_computed_tokens = [decode_prompt_len]
     cached_decode_req.num_output_tokens = [1]
     cached_decode_req.new_block_ids = [
-        decode_new_blocks if any(decode_block_deltas) else None
+        tuple(map(list, decode_new_blocks)) if any(decode_block_deltas) else None
     ]
 
     mixed_output = SchedulerOutput.make_empty()
@@ -270,7 +270,7 @@ def run_mixed_prefill_decode_warmup(
                 mm_features=[],
                 sampling_params=prefill_sampling_params,
                 pooling_params=None,
-                block_ids=blocks.alloc(block_counts),
+                packed_block_ids=blocks.alloc(block_counts),
                 num_computed_tokens=0,
                 lora_request=None,
                 prefill_token_ids=prefill_token_ids,

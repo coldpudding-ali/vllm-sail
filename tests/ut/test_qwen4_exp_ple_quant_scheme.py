@@ -423,10 +423,17 @@ def test_pinned_upstream_drops_the_scheme(upstream_source_root) -> None:
     )
 
     class Config:
-        def __init__(self):
-            pass
+        @staticmethod
+        def get_from_keys_or(config, keys, default):
+            return next((config[k] for k in keys if k in config), default)
 
-    instance = from_config(Config, {"ple_quant_scheme": "fp8_pertensor"})
+        def __init__(self, ignored_layers):
+            self.ignored_layers = ignored_layers
+
+    instance = from_config(
+        Config, {"ple_quant_scheme": "fp8_pertensor", "modules_to_not_convert": ["mtp"]}
+    )
+    assert instance.ignored_layers == ["mtp"]
     assert not hasattr(instance, "ple_quant_scheme")
 
     for name in (

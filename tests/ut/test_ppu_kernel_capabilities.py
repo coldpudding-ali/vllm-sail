@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import sys
 import types
 from abc import abstractmethod
@@ -231,6 +232,10 @@ def test_qwen35_real_budget_blocks_flashinfer_and_preserves_norm_fallback(
             calls.append("norm_quant")
             return codes, None, normed
 
+        modules(
+            "vllm.models.qwen3_5.nvidia.ops.fused_allreduce_norm_quant",
+            fused_allreduce_gemma_rms_norm_quant=compute,
+        )
         forward = function(
             source / "models/qwen3_5/nvidia/model.py",
             "Qwen3_5RMSNorm.forward_fused",
@@ -240,7 +245,7 @@ def test_qwen35_real_budget_blocks_flashinfer_and_preserves_norm_fallback(
                 kFp8DynamicTokenSym="dynamic_fp8",
                 kFp8Dynamic128Sym="block_fp8",
                 kInt8DynamicTokenSym="dynamic_int8",
-                fused_allreduce_gemma_rms_norm_quant=compute,
+                __package__="vllm.models.qwen3_5.nvidia",
                 tensor_model_parallel_all_reduce=allreduce,
                 gemma_add_rms_norm_quant=norm_quant,
                 QuantizedActivation=ns,
@@ -433,6 +438,8 @@ def complete_warmup_contract(modules, provider, worker, platform, *, entered=Non
     if not hasattr(config, "enable_cutedsl_warmup"):
         config.enable_cutedsl_warmup = False
     config.enable_flashinfer_autotune = False
+    config.enable_triton_autotune = False
+    provider.startup_timing = ns(phase=contextlib.nullcontext)
 
     def registry_warmup():
         entered()
@@ -488,6 +495,7 @@ def complete_warmup_contract(modules, provider, worker, platform, *, entered=Non
 @pytest.mark.parametrize(
     "cute_consumer",
     [
+        "vllm.models.deepseek_v32.nvidia.glm53_decode",
         "vllm.models.deepseek_v4.common.ops.cache_utils",
         "vllm.models.glm5next.nvidia.sparse_indexer",
     ],
@@ -767,7 +775,7 @@ def test_warmup_excludes_cutedsl_only_on_ppu(
         registrations[SamplerKernel()] = [((), {})]
 
     modules(
-        "vllm.v1.sample.ops.topk_topp_sampler",
+        "vllm.v1.worker.gpu.sample.topk_topp_sampler",
         register_top_k_top_p_warmups=register_top_k_top_p_warmups,
     )
     worker = ns(
@@ -1003,7 +1011,7 @@ def _run_ppu_warmup(modules, ppu, arch, registrations):
         VllmCuTeDSLJitKernel=type("VllmCuTeDSLJitKernel", (), {}),
     )
     modules(
-        "vllm.v1.sample.ops.topk_topp_sampler",
+        "vllm.v1.worker.gpu.sample.topk_topp_sampler",
         register_top_k_top_p_warmups=lambda: None,
     )
     worker = ns(

@@ -6,7 +6,7 @@
 # tiers. vllm_sail/native/stubs.py registers each one so a call fails
 # with a named NotImplementedError instead of an AttributeError, and so
 # capability probes answer False instead of raising.
-# Upstream vLLM 86057816a993ee69884bd171e6dc5def9497b5ac; compiled tiers a.
+# Upstream vLLM 640494691105186c785f5d8839e9903379a0d2d1; compiled tiers a.
 
 [[op]]
 namespace = "_C_custom_ar"
@@ -75,7 +75,7 @@ reason = "not declared in csrc/upstream/manifest.toml"
 [[op]]
 namespace = "_C_cache_ops"
 name = "cp_gather_and_upconvert_nvfp4_kv_cache"
-schema = "cp_gather_and_upconvert_nvfp4_kv_cache(Tensor src_cache, Tensor! dst, Tensor block_table, Tensor workspace_starts, int batch_size, Tensor? seq_starts=None) -> ()"
+schema = "cp_gather_and_upconvert_nvfp4_kv_cache(Tensor src_cache, Tensor! dst, Tensor block_table, Tensor workspace_starts, int batch_size, Tensor? seq_starts=None, str kv_cache_dtype=\"nvfp4_ds_mla\", Tensor? scale=None) -> ()"
 kind = "compute"
 tier = "unclaimed"
 reason = "not declared in csrc/upstream/manifest.toml"
@@ -716,6 +716,14 @@ reason = "not declared in csrc/upstream/manifest.toml"
 namespace = "_C"
 name = "sm100_cutlass_mla_get_workspace_size"
 schema = "sm100_cutlass_mla_get_workspace_size(int max_seq_len, int num_batches,                                     int sm_count, int num_kv_splits) -> int"
+kind = "compute"
+tier = "unclaimed"
+reason = "not declared in csrc/upstream/manifest.toml"
+
+[[op]]
+namespace = "_C"
+name = "top_k_per_row_decode_remap"
+schema = "top_k_per_row_decode_remap(Tensor logits, Tensor seq_lens, Tensor! indices, Tensor positions, int block) -> ()"
 kind = "compute"
 tier = "unclaimed"
 reason = "not declared in csrc/upstream/manifest.toml"

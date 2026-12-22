@@ -203,6 +203,7 @@ def test_kernel_warmup_delegates_off_ppu_and_runs_ppu_warmup_on_ppu(
             kernel_config=types.SimpleNamespace(
                 enable_jit_warmup=False,
                 enable_cutedsl_warmup=False,
+                enable_triton_autotune=False,
                 enable_flashinfer_autotune=False,
             ),
             compilation_config=types.SimpleNamespace(cudagraph_capture_sizes=[]),
@@ -311,7 +312,7 @@ def test_register_ppu_sampler_warmups_gating(monkeypatch, installed):
     """The sampler registration mirrors upstream's ROCm gate, on PPU."""
     from types import SimpleNamespace
 
-    import vllm.v1.sample.ops.topk_topp_sampler as sampler_mod
+    import vllm.v1.worker.gpu.sample.topk_topp_sampler as sampler_mod
     from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry, VllmJitKernel
 
     from vllm_sail.patch.enhancement.kernel_warmup import (

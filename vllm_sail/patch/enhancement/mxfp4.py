@@ -212,7 +212,10 @@ def install() -> None:
         # upstream (or an earlier replacement) attached to the instance.
         instance = _upstream_from_config.__func__(cls, config)
         if isinstance(config, dict):
-            instance.ignored_layers = config.get("ignore")
+            # Keep the upstream exclusion list and the SAIL checkpoint aliases.
+            if config.get("ignore"):
+                ignored = [*(instance.ignored_layers or []), *config["ignore"]]
+                instance.ignored_layers = list(dict.fromkeys(ignored))
             # Upstream from_config drops this key; the PLE FP8 dispatch in
             # bugfix/qwen4_exp_ple_quant_scheme reads it off the instance.
             # One patch per target, so the attachment lives here.
@@ -295,10 +298,6 @@ def install() -> None:
         _upstream_apply_mapper(self, hf_to_vllm_mapper)
         from vllm.platforms import current_platform
 
-        # Upstream's inherited mapper is a no-op; the VL/MTP renames must reach
-        # the ignore list too, or BF16 layers are allocated as packed FP4.
-        if self.ignored_layers:
-            self.ignored_layers = hf_to_vllm_mapper.apply_list(self.ignored_layers)
         if current_platform.is_ppu() and self.fp8_channelwise_layers:
             self.fp8_channelwise_layers = hf_to_vllm_mapper.apply_list(
                 self.fp8_channelwise_layers

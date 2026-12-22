@@ -445,6 +445,7 @@ def test_selected_upstream_producer_preserves_the_same_table(
 
     block_table = object()
     common = NS(
+        pcp_partitioned=False,
         num_reqs=1,
         num_actual_tokens=1,
         query_start_loc=object(),

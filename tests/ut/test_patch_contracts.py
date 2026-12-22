@@ -945,7 +945,7 @@ def test_declared_targets_and_calls_fit_pinned_source(upstream_source_root):
 def test_sparse_topk_topp_upstream_bin_contract(
     upstream_source_root, name, signature, expression
 ):
-    source = upstream_source_root / "vllm/v1/sample/ops/topk_topp_triton.py"
+    source = upstream_source_root / "vllm/v1/worker/gpu/sample/topk_topp_triton.py"
     node = definition(source, name)
     assert tuple(arg.arg for arg in node.args.args) == signature
     annotation = node.args.args[-1].annotation

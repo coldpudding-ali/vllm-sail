@@ -45,6 +45,7 @@ REASONS = {
     "golden_identity_mismatch",
     "gsm8k_gate_failed",
     "mla_metadata_shape_mismatch",
+    "private_retention_failed",
     "runtime_setup_failed",
     "server_not_ready",
     "unknown",
@@ -328,62 +329,61 @@ class NightlyController(Controller):
         )
 
     def _latest_case_jobs(self, current_attempt):
-        if current_attempt <= 1:
-            return {}
-        run_id = self.env.get("GITHUB_RUN_ID", "")
-        if not run_id:
-            return {}
-        jobs = best_effort(
-            lambda: list(
-                self.pages(f"/actions/runs/{run_id}/jobs", "jobs", filter="latest")
-            )
-        )
-        if not jobs:
-            return {}
-        mapping = {}
-        for job in jobs:
-            if not isinstance(job, dict):
-                continue
-            name = job.get("name")
-            attempt = job.get("run_attempt")
-            if (
-                not isinstance(name, str)
-                or type(attempt) is not int
-                or not 1 <= attempt <= current_attempt
-            ):
-                continue
-            leaf = name.rsplit("/", 1)[-1].strip()
-            if leaf.startswith("Model sanity & micro-E2E "):
-                case = leaf.removeprefix("Model sanity & micro-E2E ").strip()
-            else:
-                continue
-            if valid_case(case):
-                prev = mapping.get(case)
-                if prev is None or attempt >= prev[0]:
-                    mapping[case] = (attempt, job.get("conclusion"))
-        return mapping
+        run_id = self.env.get("GITHUB_RUN_ID")
+        if current_attempt <= 1 or not run_id:
+            return None
 
-    def _resolve_case_summary(self, case, recipe_result, current_attempt, latest_jobs):
-        job_info = latest_jobs.get(case)
-        if job_info is not None:
+        def scan():
+            executions, mapping = {}, {}
+            prefix = "Model sanity & micro-E2E "
+            for number in range(1, current_attempt + 1):
+                seen = set()
+                for job in self.pages(
+                    f"/actions/runs/{run_id}/attempts/{number}/jobs", "jobs"
+                ):
+                    if not isinstance(job, dict) or not isinstance(
+                        job.get("name"), str
+                    ):
+                        raise TypeError("Expected a named job object")
+                    started_at = job.get("started_at")
+                    completed_at = job.get("completed_at")
+                    conclusion = job.get("conclusion")
+                    if any(
+                        value is not None and not isinstance(value, str)
+                        for value in (started_at, completed_at, conclusion)
+                    ):
+                        raise TypeError("Expected string or null job metadata")
+                    leaf = job["name"].rsplit("/", 1)[-1].strip()
+                    case = leaf.removeprefix(prefix).strip()
+                    if not leaf.startswith(prefix) or not valid_case(case):
+                        continue
+                    if case in seen:
+                        raise ValueError("Ambiguous job name")
+                    seen.add(case)
+                    timestamps = (started_at, completed_at)
+                    # Partial reruns can give reused jobs new IDs and attempt numbers.
+                    if (
+                        started_at
+                        and completed_at
+                        and executions.get(case) == (timestamps, conclusion)
+                    ):
+                        continue
+                    executions[case] = (timestamps, conclusion)
+                    mapping[case] = (number, conclusion)
+            # Only include cases observed in the last snapshot.
+            return {case: mapping[case] for case in seen}
+
+        return best_effort(scan)
+
+    def _resolve_case_summary(self, case, current_attempt, latest_jobs):
+        if latest_jobs is None:
+            attempt, conclusion = current_attempt, None
+        else:
+            job_info = latest_jobs.get(case)
+            if job_info is None:
+                return (None,) * 5, None
             attempt, conclusion = job_info
-            result = public_result(self._summary_path(case, attempt=attempt))
-            return result, conclusion
-        result = public_result(self._summary_path(case, attempt=current_attempt))
-        if (
-            any(item is not None for item in result)
-            or current_attempt <= 1
-            or recipe_result != "success"
-            or not self.env.get("SUMMARY_DIR")
-        ):
-            return result, None
-        # Fallback only when job metadata is unavailable and Recipe succeeded:
-        # accept only the latest prior passing summary, never a stale failure.
-        for attempt in range(current_attempt - 1, 0, -1):
-            candidate = public_result(self._summary_path(case, attempt=attempt))
-            if candidate[0] == "pass":
-                return candidate, None
-        return result, None
+        return public_result(self._summary_path(case, attempt=attempt)), conclusion
 
     def report(self):
         inputs = self.inputs()
@@ -423,7 +423,7 @@ class NightlyController(Controller):
         latest_jobs = (
             self._latest_case_jobs(current_attempt)
             if not setup_failed and recipe_cases
-            else {}
+            else None
         )
         if setup_failed or not recipe_cases:
             lines = [
@@ -435,7 +435,7 @@ class NightlyController(Controller):
             _, reason, score, samples, micro = (None,) * 5
             if outcome in ("Passed", "Failed"):
                 (_, reason, score, samples, micro), _ = self._resolve_case_summary(
-                    case, recipe_result, current_attempt, latest_jobs
+                    case, current_attempt, latest_jobs
                 )
             lines = [
                 f"PR Nightly `{case}` at `{sha}` — **{outcome}**",
@@ -461,9 +461,7 @@ class NightlyController(Controller):
                     (
                         (status, reason, score, samples, micro),
                         conclusion,
-                    ) = self._resolve_case_summary(
-                        case, recipe_result, current_attempt, latest_jobs
-                    )
+                    ) = self._resolve_case_summary(case, current_attempt, latest_jobs)
                 else:
                     status, reason, score, samples, micro = (None,) * 5
                 if status is None:

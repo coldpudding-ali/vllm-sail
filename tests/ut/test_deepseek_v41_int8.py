@@ -1604,6 +1604,7 @@ def swa_writers(modules, patch_utils_module, swa_kv_ops):
         dtype="int8", shape=(3, 32, 528), dim=lambda: 3, device="cuda"
     )
     metadata = types.SimpleNamespace(
+        pcp_partitioned=True,
         block_size=32,
         slot_mapping=Tensor([0, 1], dtype="int64"),
         cache_positions=positions,
@@ -1742,7 +1743,7 @@ def test_swa_patch_entries_share_ops_preparation_and_log_rows(
     assert (
         s.target.write_swa_kv is s.producer.write_swa_kv is swa_kv_ops.ops.write_swa_kv
     )
-    s.layer.use_pcp = False
+    s.metadata.pcp_partitioned = False
     s.layer.swa_cache_layer.kv_cache.dtype = cache_dtype
     kv = swa_kv_ops.Tensor([10, 11, 12], dtype="fp32", width=512, contiguous=False)
     slots = swa_kv_ops.Tensor([0, -1, 32, -1], dtype="int64", contiguous=False)
@@ -1787,7 +1788,7 @@ def test_swa_patch_entries_share_ops_preparation_and_log_rows(
 @pytest.mark.parametrize("pad", [False, True])
 def test_integer_target_writer_preserves_pcp_cache_and_local_q(swa_writers, pcp, pad):
     s = swa_writers
-    s.layer.use_pcp = pcp
+    s.metadata.pcp_partitioned = pcp
     s.layer.n_local_heads = 32 if pad else 64
     q = object()
     result = s.attention.DeepseekV4Attention._fused_qnorm_rope_kv_insert(
@@ -1818,7 +1819,7 @@ def test_integer_forward_kv_gathers_compressed_latent_and_positions(
     swa_writers, pcp, has_latent
 ):
     s = swa_writers
-    s.layer.use_pcp = pcp
+    s.metadata.pcp_partitioned = pcp
 
     class Compressor:
         def __call__(self, score, positions):

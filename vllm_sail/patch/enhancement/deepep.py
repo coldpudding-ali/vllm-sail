@@ -461,6 +461,7 @@ _CONSUMERS = {
         "vllm.model_executor.layers.fused_moe.oracle.base",
         "vllm.model_executor.layers.quantization.utils.humming.moe",
         "vllm.model_executor.layers.quantization.modelopt_block_quant",
+        "vllm.model_executor.layers.quantization.modelopt_prq",
     ],
     "maybe_roundup_layer_hidden_size": [],
 }

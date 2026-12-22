@@ -60,7 +60,11 @@ def row_shard_case():
         compressed_calls, shard_calls = [], []
         table, slot_mapping, compressed_slots = object(), object(), object()
         config = NS(
-            attention_config=NS(sparse_mla_shard_q_min_tokens=4, hisparse_config=None),
+            attention_config=NS(
+                sparse_mla_shard_q_min_tokens=4,
+                sparse_mla_shard_q_min_avg_context=None,
+                hisparse_config=None,
+            ),
             compilation_config=NS(),
             speculative_config=None,
             model_config=NS(hf_text_config=NS(index_topk=8)),
@@ -88,6 +92,7 @@ def row_shard_case():
         )
         build_split = function(shard_path, "build_shardq_split", shard_namespace)
         common = NS(
+            pcp_partitioned=False,
             num_reqs=1,
             num_actual_tokens=8,
             query_start_loc=Values([0, 8]),

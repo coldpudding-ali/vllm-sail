@@ -72,9 +72,11 @@ def test_upstream_activation_config_precedence(upstream_source_root):
         swiglu_beta=0.3,
         activation_situ_beta=1.2,
         activation_situ_linear_beta=-0.8,
+        activation_clamped_relu2_limit=3.0,
     )
     quant = SimpleNamespace(gemm1_clamp_limit=None, gemm1_alpha=None, gemm1_beta=None)
     model = config.from_configs(moe, quant)
+    assert model.activation_clamped_relu2_limit == 3.0
     assert (model.clamp_limit, model.alpha, model.beta) == (7.0, 1.7, 0.3)
     quant.gemm1_clamp_limit, quant.gemm1_alpha, quant.gemm1_beta = 4.0, 0.0, 0.0
     override = config.from_configs(moe, quant)
