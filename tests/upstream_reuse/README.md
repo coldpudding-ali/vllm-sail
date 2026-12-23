@@ -68,7 +68,48 @@ An invalid or empty module, missing file, duplicate assignment, unknown key,
 undeclared skip, zero collection, all-skipped file, deselection, crash or
 timeout fails the gate. The default 600-second timeout applies separately to
 each file. The runner terminates its process group and continues with the next
-file while the overall budget permits.
+file while the shard has test time remaining.
+
+## PPU test execution
+
+Each [pytest process](../../scripts/ci/ppu_reuse_pytest.py), including every
+distributed rank, loads the SAIL general plugin before collecting PPU tests.
+This lets tests that import functions by value see the patched implementations.
+Missing patch, registry or model registration fails the file. Each PPU rank
+must also report successful registration to the summary. CPU files keep their
+existing startup path.
+
+When qualifying a file or updating the pin, check which implementation the
+inputs exercise. A loaded plugin can still select an upstream fallback.
+The runner adapts the execution environment for three PPU files.
+
+- `tests/v1/spec_decode/test_mtp.py` runs the test body under
+  `torch.inference_mode()` to match model execution. Collection, fixture setup
+  and teardown keep their normal behavior.
+- `tests/kernels/moe/test_grouped_topk.py` runs in a fresh process. The runner
+  removes only this file from the upstream MoE per-case cleanup list for that
+  process. It preserves workspace resets and full cleanup on file entry and
+  distributed initialization. Recheck this exception when upstream changes
+  the MoE cleanup hook and remove it when upstream drops the entry.
+- On one PPU, `tests/kernels/quantization/test_per_token_group_quant.py` uses
+  upstream's `skip_global_cleanup` marker between consecutive shapes of
+  `test_per_token_group_quant_fp8` with otherwise identical parameters. The
+  last shape keeps full cleanup, including Python garbage collection. Every
+  shape still runs its assertions and resets the default torch device.
+  Distributed tests and other functions keep their original cleanup.
+
+## Runtime dependencies
+
+CPU and PPU reuse install only the verified local vLLM and SAIL wheels with
+`--no-index --no-deps`. The runtime image must already provide
+`pytest>=9.1,<10`, `tblib` and a Transformers version satisfying every active
+requirement from the SAIL wheel. This accepts both the existing pytest 9.1
+image and pytest 9.2. Prefer pytest 9.2 for new images to match upstream.
+Missing or incompatible dependencies fail before collection. Update the image
+to fix them. Reuse records the Numba version when installed. A test that needs
+Numba still has to pass on the selected image.
+
+CI still checks out the pinned sources and transfers build and test artifacts.
 
 ## Local verification
 
@@ -87,8 +128,9 @@ python -I "$runner" plan --upstream "$UPSTREAM" --scope all --output all.json
 ```
 
 For an individual CPU module, the runner writes its local plan alongside the
-results. For an individual PPU group set `VLLM_PLUGINS=ppu` and `REUSE_CARDS`
-to the number of assigned devices, and unset `VLLM_TARGET_DEVICE`.
+results. For an individual PPU group set `REUSE_CARDS` to the number of assigned
+devices and unset `VLLM_TARGET_DEVICE`. The runner sets `VLLM_PLUGINS=ppu` for
+each PPU test process.
 
 ```bash
 VLLM_PLUGINS='' VLLM_TARGET_DEVICE=cpu CUDA_VISIBLE_DEVICES='' REUSE_CARDS=0 \
@@ -109,17 +151,27 @@ A local run without these checks only diagnoses test behavior.
 The planner balances measured durations independently for each resource shape,
 assigning the longest file to the least loaded shard. CPU shards share one
 runner and default to two. The reusable workflow accepts `ppu_shards` per shape
-and `ppu_parallel` across shapes. PR timing starts when wheels are ready.
-Aim for less than 10 minutes on CPU and 20 minutes overall. The PR gate
-enforces a 30-minute maximum, including transfer and summary. Each PR job
-stores its execution attempt and budget start in `attempt.json` alongside the
-shard reports. On a partial retry, inherited shards keep their original limits.
-When only the summary reruns, the budget still includes the time from the
-latest test attempt's budget start through the last shard completion. It also
-includes queueing, transfer and summary time from the start of the current
-workflow attempt. The wait between those two intervals is excluded.
-`elapsed_s` and `wheel_to_tests_s` always measure from wheel readiness.
-`budget_elapsed_s` measures the active PR window.
+and `ppu_parallel` across shapes. Aim for less than 10 minutes on CPU and
+20 minutes overall from wheel readiness.
+
+Each PR shard gets 30 minutes from the start of its first test file. Files
+share that time and each has a 600-second limit. The runner stops a file at
+the earlier limit. Planning, queueing, setup, artifact transfer and summary
+do not consume test time. For example, a PPU shard waiting 16 minutes for
+a card still has 30 minutes for tests, even when CPU tests have finished.
+
+PR CPU jobs have a 45-minute outer timeout. PR PPU jobs allow 60 minutes for
+scheduling and 45 minutes after scheduling, including pod startup and preflight.
+The enclosing PPU job has a 120-minute timeout. Nightly keeps its existing
+job and file limits without the PR shard budget.
+
+The gate checks each shard, including results inherited on a retry. The
+`budget_start` field in `attempt.json` identifies the attempt's time window
+for validating receipts and measuring queue time. A summary-only retry
+preserves the original test durations. In `reuse-summary.json`,
+`budget_elapsed_s` is the longest shard's test duration (zero for an empty
+deletion-only plan). `elapsed_s` and `wheel_to_tests_s` still measure from
+wheel readiness.
 
 Read `reuse-summary.json` for module totals, failed paths and resource timings.
 Match a log or XML filename to its file in `report-<shard>.json`. The primary
@@ -136,7 +188,20 @@ gh workflow run ppu-accuracy-nightly.yaml --ref "$BRANCH" \
   -f models=upstream_reuse -f notify=false
 ```
 
-## Qualification at the pinned revision
+## KV Transfer qualification at `6404946911`
+
+The CPU inventory covers TP slicing and hybrid Mooncake transfers.
+[`test_kv_load_failure_recovery.py`](https://github.com/vllm-project/vllm/blob/640494691105186c785f5d8839e9903379a0d2d1/tests/v1/kv_connector/unit/test_kv_load_failure_recovery.py#L1025-L1065)
+is temporarily excluded in full. Its four new recomputation cases start an
+OPT engine. The engine requests 160 MiB of shared memory and the CPU runner
+provides 64 MiB. The other 38 cases passed, but reuse requires the whole file
+to pass.
+
+To restore the file, run all 42 cases offline with sufficient shared memory
+and a complete `facebook/opt-125m` snapshot, including weights and tokenizer.
+Remove the config-only redirect for this file when using the snapshot.
+
+## Earlier qualification at `974bded893`
 
 At [`974bded893`](https://github.com/vllm-project/vllm/tree/974bded893a932e06b62e25f64b61b079d642c52),
 the two qualification rounds covered 72 candidate files with the PR image
@@ -154,7 +219,7 @@ skipped file stays outside the inventories until the entire file qualifies.
 | GDN | 2 | 0 | 2 | 52 | 0 |
 | Quantization | 2 | 0 | 2 | 1138 | 0 |
 
-KV Transfer exercises TP shard reconstruction and failed receive recovery
+KV Transfer covered TP shard reconstruction and failed receive recovery
 on CPU. MoE Routing checks router outputs and per-expert token counts on a
 single M890. Cross-host transport and expert communication require separate
 integration tests. The GDN files compare packed decode and gating updates

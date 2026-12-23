@@ -2,6 +2,7 @@
 """MLA profiling reserves workspace and honors the selected output quantizer."""
 
 import ast
+import runpy
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -73,26 +74,84 @@ def _make_case(ppu, quantized):
     return layer, namespace, output, events, allocated
 
 
-def check_profile(path, name, ppu, quantized, copied, provider=None):
+def _install_mla_patch(modules, namespace, reserve, layer):
+    class MLAAttention(NS):
+        reserve_profile_memory = reserve
+
+        def forward_impl(self):
+            raise AssertionError("expected patched forward_impl")
+
+    class DeepseekV32Attention(MLAAttention):
+        pass
+
+    modules("vllm.platforms", current_platform=namespace["current_platform"])
+    modules(
+        "vllm.model_executor.layers.attention.mla_attention",
+        MLAAttention=MLAAttention,
+        _get_kv_b_proj_input_dtype=lambda *args: None,
+        **namespace,
+    )
+    runpy.run_path(str(Path(__file__).resolve().parents[2] / PATCH))
+    return DeepseekV32Attention(**vars(layer))
+
+
+@pytest.mark.parametrize(
+    "ppu, use_shardq, world_size, expected",
+    [
+        (True, False, 2, ["reserve"]),
+        (True, True, 1, ["reserve"]),
+        (True, True, 2, ["reserve", "shardq"]),
+        (False, True, 2, ["upstream"]),
+    ],
+)
+def test_inherited_reserve_profile_memory(
+    modules, ppu, use_shardq, world_size, expected
+):
+    layer, namespace, output, events, _ = _make_case(ppu, False)
+
+    def upstream(self, like):
+        assert self is attention and like is output
+        events.append("upstream")
+
+    def reserve_shardq(owner, device):
+        assert owner is attention and device == output.device
+        events.append("shardq")
+
+    modules(
+        "vllm.v1.attention.ops.dcp_shardq.context",
+        reserve_dcp_shardq=reserve_shardq,
+    )
+    attention = _install_mla_patch(modules, namespace, upstream, layer)
+    attention.use_shardq = use_shardq
+    attention.impl = NS(
+        dcp_world_size=world_size, reserve_workspace=lambda: events.append("reserve")
+    )
+    attention.reserve_profile_memory(output)
+    assert events == expected
+
+
+def check_profile(modules, ppu, quantized, copied, provider=None):
     layer, namespace, output, events, allocated = _make_case(ppu, quantized)
     tensor = Tensor()
     tensor.new_empty = lambda shape: namespace["torch"].empty(shape, dtype=tensor.dtype)
     layer.qk_rope_head_dim = 3
     if provider is None:
 
-        def reserve(like):
+        def reserve(self, like):
             assert like is tensor
             events.append(("profile",))
-            layer.impl.reserve_workspace()
+            self.impl.reserve_workspace()
 
-        layer.reserve_profile_memory = reserve
     else:
-        layer.reserve_profile_memory = function(
-            provider, "MLAAttention.reserve_profile_memory", namespace
+        reserve = function(provider, "MLAAttention.reserve_profile_memory", namespace)
+    if copied:
+        layer = _install_mla_patch(modules, namespace, reserve, layer)
+    else:
+        layer.reserve_profile_memory = reserve.__get__(layer)
+        layer.forward_impl = function(
+            provider, "MLAAttention.forward_impl", namespace
         ).__get__(layer)
-    result = function(path, name, namespace)(
-        layer, tensor, tensor, tensor, tensor, None, output
-    )
+    result = layer.forward_impl(tensor, tensor, tensor, tensor, None, output)
     assert result is output
     assert [e[0] for e in events][-2:] == ["reserve", "fill"]
     assert events[-1] == ("fill", output, 0)
@@ -111,8 +170,8 @@ def check_profile(path, name, ppu, quantized, copied, provider=None):
 
 @pytest.mark.parametrize("ppu", [False, True])
 @pytest.mark.parametrize("quantized", [False, True])
-def test_profile_reserves_before_zero_fill(ppu, quantized):
-    check_profile(PATCH, "_forward_impl_body", ppu, quantized, True)
+def test_profile_reserves_before_zero_fill(modules, ppu, quantized):
+    check_profile(modules, ppu, quantized, True)
 
 
 @pytest.mark.upstream_source
@@ -120,11 +179,9 @@ def test_profile_reserves_before_zero_fill(ppu, quantized):
 @pytest.mark.parametrize("ppu", [False, True])
 @pytest.mark.parametrize("quantized", [False, True])
 def test_actual_profile_workspace_lifecycle(
-    upstream_source_root, copied, ppu, quantized
+    modules, upstream_source_root, copied, ppu, quantized
 ):
-    path = PATCH if copied else upstream_source_root / UPSTREAM
-    name = "_forward_impl_body" if copied else "MLAAttention.forward_impl"
-    check_profile(path, name, ppu, quantized, copied, upstream_source_root / UPSTREAM)
+    check_profile(modules, ppu, quantized, copied, upstream_source_root / UPSTREAM)
 
 
 def check_quantization(path, name, aiter):
@@ -259,22 +316,13 @@ def test_actual_per_tensor_quantizer_contract(upstream_source_root, copied, aite
 
 
 @pytest.mark.upstream_source
-def test_complete_forward_body_preserves_only_ppu_profile_region(upstream_source_root):
+def test_forward_matches_upstream_except_fp8_bounds_import(upstream_source_root):
     copied = definition(
         Path(__file__).resolve().parents[2] / PATCH, "_forward_impl_body"
     )
     original = definition(upstream_source_root / UPSTREAM, "MLAAttention.forward_impl")
     copied.name = original.name
     copied.decorator_list = original.decorator_list = []
-    profile = next(
-        node
-        for node in copied.body
-        if isinstance(node, ast.If)
-        and ast.unparse(node.test) == "attn_metadata is None"
-    )
-    assert isinstance(profile.body[0], ast.If)
-    assert ast.unparse(profile.body[0].test) == "not current_platform.is_ppu()"
-    profile.body[:1] = profile.body[0].body
     for node in ast.walk(copied):
         if isinstance(node, ast.If):
             node.body = [

@@ -275,6 +275,8 @@ def local_plan(args):
 def run_command(args):
     from concurrent.futures import ThreadPoolExecutor
 
+    if args.budget:
+        positive(args.budget, "budget")
     if args.module:
         plan = local_plan(args)
         shards = plan["shards"]
@@ -323,6 +325,7 @@ def run_command(args):
                 positive(args.timeout, "timeout"),
                 args.deadline,
                 check_cancelled=check_cancelled,
+                test_budget=args.budget,
             )
             for s in shards
         ]
@@ -338,7 +341,7 @@ def verify_record(file, row, shard):
     if [r["rank"] for r in row["ranks"]] != list(range(ranks)):
         raise ValueError("Missing rank or duplicate/out-of-order receipt")
     for receipt in row["ranks"]:
-        runner.validate_counts(file, receipt)
+        runner.validate_counts(file, receipt, cards=shard["cards_per_node"])
     if not 0 <= row["seconds"] < float("inf"):
         raise ValueError("Invalid duration")
 
@@ -400,7 +403,10 @@ def summarize(plan, results, *, run_attempt=0, ready_epoch=0):
                 verify_identity(plan, shard, roots[key])
             except (KeyError, OSError, ValueError) as exc:
                 errors.append(f"{key}: {exc}")
-            started = report["started"]
+            started = positive(report["started"], "test start")
+            finished = positive(report["finished"], "test finish")
+            if not ready_epoch <= started <= finished:
+                errors.append(f"{key}: invalid test interval")
             runtime = report["runtime_started"] or started
             dispatched = report["dispatched"] or runtime
             timing = {}
@@ -411,7 +417,7 @@ def summarize(plan, results, *, run_attempt=0, ready_epoch=0):
                     start = positive(stamp["budget_start"], "budget_start")
                     if (
                         attempt > run_attempt
-                        or not ready_epoch <= start <= started <= report["finished"]
+                        or not ready_epoch <= start <= started
                         or attempt_starts.setdefault(attempt, start) != start
                     ):
                         raise ValueError("Inconsistent execution timing")
@@ -430,8 +436,8 @@ def summarize(plan, results, *, run_attempt=0, ready_epoch=0):
                 "cards_per_node": shard["cards_per_node"],
                 "queue_s": max(0, host - planned) + max(0, runtime - dispatched),
                 "prepare_s": max(0, dispatched - host) + max(0, started - runtime),
-                "execute_s": report["finished"] - started,
-                "finished": report["finished"],
+                "execute_s": finished - started,
+                "finished": finished,
             }
             usage = roots[key] / "cluster-hours.txt"
             if shard["cards_per_node"] and usage.exists():
@@ -500,8 +506,7 @@ def summary_command(args):
         (r["finished"] for r in resources.values()), default=args.ready_epoch
     )
     retry_gap = 0
-    # A summary-only retry keeps the previous execution cost and pays for
-    # queueing and transfer from the start of the current workflow attempt.
+    # Exclude idle time between attempts from the summary timing metric.
     if (
         args.budget
         and (args.run_attempt or 1) > 1
@@ -515,25 +520,23 @@ def summary_command(args):
         result["summary_s"] = max(0, now - finished - retry_gap)
     if args.ready_epoch:
         result["elapsed_s"] = now - args.ready_epoch
-        latest = args.ready_epoch
+        if args.budget and args.ready_epoch > now:
+            result["errors"].append("Wheel readiness in the future")
         lanes = {}
         for key, data in resources.items():
             lane = "PPU" if data["cards_per_node"] else "CPU"
             lanes[lane] = max(lanes.get(lane, 0), data["finished"] - args.ready_epoch)
-            if "budget_start" in data:
-                start = data["budget_start"]
-                latest = max(latest, start)
-                if data["finished"] > min(now, start + args.budget):
-                    result["errors"].append(
-                        f"{key}: completion outside execution budget"
-                    )
+            if args.budget and data["finished"] > now:
+                result["errors"].append(f"{key}: test completion in the future")
+            if args.budget and data["execute_s"] > args.budget:
+                result["errors"].append(
+                    f"{key}: exceeded {args.budget}s test budget: {data['execute_s']}s"
+                )
         result["wheel_to_tests_s"] = lanes
-        elapsed = now - latest - retry_gap
         if args.budget:
-            result["budget_elapsed_s"] = elapsed
-        if args.budget and not 0 <= elapsed <= args.budget:
-            result["errors"].append(
-                f"Reuse exceeded its {args.budget}s budget: {elapsed}s"
+            # Shards may start at different times or belong to earlier attempts.
+            result["budget_elapsed_s"] = max(
+                (r["execute_s"] for r in resources.values()), default=0
             )
     args.output.write_text(json.dumps(result, indent=2) + "\n")
     lines = [
@@ -566,8 +569,11 @@ def summary_command(args):
         lines.append("\nRemoved modules: " + ", ".join(result["removed"]))
     if args.ready_epoch:
         lines.append(f"\nWheel ready to summary: {result['elapsed_s']}s")
-        if args.budget and result["budget_elapsed_s"] != result["elapsed_s"]:
-            lines.append(f"\nTime charged to PR budget: {result['budget_elapsed_s']}s")
+        if args.budget:
+            lines.append(
+                f"\nLongest shard test time: {result['budget_elapsed_s']}s "
+                f"(limit {args.budget}s)"
+            )
         for lane, duration in result["wheel_to_tests_s"].items():
             lines.append(f"\nWheel ready to {lane} test completion: {duration}s")
     print("\n".join(lines))
@@ -608,7 +614,6 @@ def main(argv=None):
     summary.set_defaults(func=summary_command)
     summary.add_argument("--output", type=Path, default=Path("summary.json"))
     summary.add_argument("--ready-epoch", type=int, default=0)
-    summary.add_argument("--budget", type=int, default=0)
     summary.add_argument(
         "--attempt-start",
         type=int,
@@ -625,6 +630,9 @@ def main(argv=None):
         command.add_argument("--upstream", type=Path, required=True)
     summary.add_argument("--plan", type=Path, default=Path("plan.json"))
     for command in (run, summary):
+        command.add_argument(
+            "--budget", type=int, default=0, help="Test seconds per shard (0 disables)"
+        )
         command.add_argument("--results", type=Path, required=True)
     args = parser.parse_args(argv)
     for key in ("source", "upstream", "results"):

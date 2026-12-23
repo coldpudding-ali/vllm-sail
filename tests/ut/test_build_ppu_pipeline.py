@@ -1388,7 +1388,6 @@ def test_runtime_scripts_capture_same_image_stack_before_installing_wheels(scrip
     ("script", "package", "extra"),
     [
         ("ppu_e2e_smoke.sh", "transformers", ""),
-        ("ppu_upstream_reuse.sh", "transformers", ""),
         ("ppu_pin_ut.sh", "nvtx", "profiling"),
     ],
 )
@@ -1458,12 +1457,6 @@ def test_runtime_lanes_check_wheel_dependencies_before_verifying_image_stack(
     assert all("--force-reinstall" in args for args, _ in installed_wheels)
 
     extra_args = {
-        "ppu_upstream_reuse.sh": [
-            "--no-cache-dir",
-            "pytest==9.1.0",
-            "tblib==3.1.0",
-            "numba>=0.65",
-        ],
         "ppu_pin_ut.sh": ["-r", str(ROOT / "requirements/dev.txt")],
     }.get(script, [])
     selected = {
@@ -1478,6 +1471,92 @@ def test_runtime_lanes_check_wheel_dependencies_before_verifying_image_stack(
     assert recorded[metadata_index + 1 : -1] == [
         [args, constraint] for args in expected
     ]
+
+
+@pytest.mark.parametrize(
+    ("package", "installed", "error"),
+    [
+        ("pytest", "9.1.0", None),
+        ("pytest", "9.2.0", None),
+        ("pytest", "9.0.0", "needs pytest"),
+        ("pytest", "10.0.0", "needs pytest"),
+        ("pytest", None, "missing pytest"),
+        ("tblib", "3.2.0", None),
+        ("tblib", None, "missing tblib"),
+        ("transformers", None, "missing transformers"),
+        ("transformers", "5.17.0", "needs transformers>=5.18"),
+        ("transformers", "5.20.0", "needs transformers<5.20"),
+    ],
+)
+def test_reuse_checks_only_installed_dependencies_offline(
+    tmp_path, package, installed, error
+):
+    import packaging
+
+    # Run the real wheel metadata reader and preflight without host site-packages.
+    (tmp_path / "packaging").symlink_to(Path(packaging.__file__).parent)
+    versions = {"pytest": "9.1.0", "tblib": "3.1.0", "transformers": "5.19.0"}
+    versions[package] = installed
+    for name, value in {"vllm-sail": "1.0", **versions}.items():
+        if value is None:
+            continue
+        dist = tmp_path / f"{name.replace('-', '_')}-{value}.dist-info"
+        dist.mkdir()
+        metadata = f"Name: {name}\nVersion: {value}\n"
+        if name == "vllm-sail":
+            metadata += (
+                "Requires-Dist: transformers>=5.18\n"
+                "Requires-Dist: transformers<5.20\n"
+                'Requires-Dist: transformers==0; extra == "unrelated"\n'
+            )
+        (dist / "METADATA").write_text(metadata)
+
+    script = (ROOT / "scripts/ci/ppu_upstream_reuse.sh").read_text()
+    start = script.index("export PIP_NO_INDEX=")
+    end = script.index("\n\n", script.index('ppu_image_stack.py" verify', start))
+    result = subprocess.run(
+        [
+            "bash",
+            "-euc",
+            """
+source "$CI_DEPS"
+python() {
+    if [[ "$1" == "-" ]]; then
+        "$TEST_PYTHON" -S "$@"
+    elif [[ "$1" == */ppu_image_stack.py ]]; then
+        echo "$2" >> calls
+    else
+        echo "$PIP_NO_INDEX $*" >> calls
+    fi
+}
+"""
+            + script[start:end],
+        ],
+        cwd=tmp_path,
+        env={
+            "PATH": os.environ["PATH"],
+            "BASH_ENV": "/dev/null",
+            "CI_DEPS": str(ROOT / "scripts/ci/ppu_ci_deps.sh"),
+            "TEST_PYTHON": sys.executable,
+            "ROOT_DIR": str(ROOT),
+            "REUSE_RESULTS_DIR": str(tmp_path),
+            "WHEELS_DIR": "wheels",
+        },
+        capture_output=True,
+        text=True,
+    )
+    expected_calls = [
+        "1 -m pip install --no-index --no-deps --force-reinstall "
+        "wheels/vllm/*.whl wheels/vllm-sail/*.whl"
+    ]
+    if error:
+        assert result.returncode != 0
+        assert error in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        assert f"{package}=={installed}" in result.stdout
+        expected_calls.append("verify")
+    assert (tmp_path / "calls").read_text().splitlines() == expected_calls
 
 
 @pytest.mark.parametrize(

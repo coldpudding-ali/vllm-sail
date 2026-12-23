@@ -69,21 +69,37 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+# Reuse only installs the two verified local wheels. The image supplies test tools.
+export PIP_NO_INDEX=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 python -m pip install --no-index --no-deps --force-reinstall \
     "${WHEELS_DIR}"/vllm/*.whl "${WHEELS_DIR}"/vllm-sail/*.whl
-PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    PIP_RETRIES=2 PIP_DEFAULT_TIMEOUT=10 \
-    ppu_ci_install_wheel_dependency transformers '' --no-cache-dir \
-        'pytest==9.1.0' 'tblib==3.1.0' 'numba>=0.65'
+transformers_requirements="$(ppu_ci_wheel_requirements transformers '')"
+python - "$transformers_requirements" <<'PY'
+import sys
+from importlib.metadata import PackageNotFoundError, version
+
+from packaging.requirements import Requirement
+
+# Check installed distributions directly. A local pip candidate is not sufficient.
+for spec in ("pytest>=9.1,<10", "tblib", *sys.argv[1].splitlines()):
+    requirement = Requirement(spec)
+    try:
+        installed = version(requirement.name)
+    except PackageNotFoundError:
+        raise SystemExit(f"Reuse runtime image is missing {requirement}")
+    if installed not in requirement.specifier:
+        raise SystemExit(f"Reuse runtime image needs {requirement}, found {installed}")
+    print(f"Reuse runtime: {requirement.name}=={installed}")
+PY
 python "${ROOT_DIR}/scripts/ci/ppu_image_stack.py" verify \
     --sdk /usr/local/PPU_SDK --output "${REUSE_RESULTS_DIR}/image-stack.json"
 
 python - <<'PY'
 import json
 import os
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
-import numba
 import tblib
 import torch
 import torchvision
@@ -114,6 +130,11 @@ paths = {"torch": torch.__file__, "vllm": vllm.__file__, "vllm_sail": vllm_sail.
 for package, path in paths.items():
     resolved = Path(path).resolve()
     assert not any(resolved.is_relative_to(root) for root in (Path("/source"), Path("/upstream"))), (package, path)
+# Numba is optional for these tests. Keep the version in the receipt when present.
+try:
+    numba_version = version("numba")
+except PackageNotFoundError:
+    numba_version = None
 identity = {
     "tested_sha": os.environ["TESTED_SAIL_COMMIT"],
     "wheel_source_sha": os.environ["EXPECTED_SAIL_COMMIT"],
@@ -129,7 +150,7 @@ identity = {
     "cuda_available": torch.cuda.is_available(),
     "torch_version": str(torch.__version__),
     "torchvision_version": str(torchvision.__version__),
-    "numba_version": str(numba.__version__),
+    "numba_version": numba_version,
     "tblib_version": str(tblib.__version__),
     "imports": paths,
     "810e": "skipped: runner unavailable",
@@ -154,4 +175,5 @@ fi
 "${executor[@]}" run --plan "${REUSE_PLAN:?Missing plan}" \
     --shard "${REUSE_SHARD:?Missing shard}" --upstream "${VLLM_SOURCE_ROOT}" \
     --results "${REUSE_RESULTS_DIR}" --deadline "${REUSE_DEADLINE:-0}" \
+    --budget "${REUSE_TEST_BUDGET:-0}" \
     2>&1 | tee "${REUSE_RESULTS_DIR}/pytest.log"

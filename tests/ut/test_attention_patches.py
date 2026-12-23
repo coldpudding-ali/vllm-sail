@@ -92,6 +92,10 @@ _ATTENTION_TARGETS = (
     ),
     (
         "vllm.model_executor.layers.attention.mla_attention",
+        "MLAAttention.reserve_profile_memory",
+    ),
+    (
+        "vllm.model_executor.layers.attention.mla_attention",
         "MLAAttention.forward_impl",
     ),
     (

@@ -2524,6 +2524,7 @@ def test_ci_reuse_files_cover_controller_and_reachable_reusable_workflows():
         "scripts/ci/ppu_image_stack.py",
         "scripts/ci/ppu_ci_deps.sh",
         "scripts/ci/ppu_upstream_reuse.py",
+        "scripts/ci/ppu_reuse_pytest.py",
         "scripts/ci/ppu_reuse_runner.py",
     ],
 )
@@ -4015,6 +4016,7 @@ REUSE_LAUNCHER = "scripts/ci/ppu_upstream_reuse.sh"
         ("tests/upstream_reuse/modules/spec_decode.json.bak", "false"),
         ("tests/upstream_reuse/config_fixtures/org/model/config.json", "false"),
         ("tests/upstream_reuse/config_fixtures/helper.py", "false"),
+        ("scripts/ci/ppu_reuse_pytest.py", "false"),
         ("scripts/ci/ppu_reuse_runner.py", "false"),
         ("tests/conftest.py", "false"),
         ("vllm_sail/platform.py", "false"),

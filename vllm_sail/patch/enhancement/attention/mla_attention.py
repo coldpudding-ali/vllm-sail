@@ -3,7 +3,8 @@
 # Copied bodies resolve globals in their upstream module through bind_body.
 """PPU MLA profile allocation and INT8 input-dtype handling.
 
-The copied forward body preserves SAIL's profile-run allocation workaround.
+The shared profile hook covers both MLA and direct calls from subclasses.
+The copied forward body resolves FP8 bounds on older providers.
 vLLM 0.30 centralizes projection input casting in a helper; patching that helper
 keeps floating activations for ACEXT across all prefill paths.
 """
@@ -20,6 +21,34 @@ _MODULE = "vllm.model_executor.layers.attention.mla_attention"
 
 def _with_target_globals(fn):
     return bind_body(fn, _mla_attention)
+
+
+_upstream_reserve_profile_memory = _mla_attention.MLAAttention.reserve_profile_memory
+
+
+@patch(
+    _MODULE,
+    "MLAAttention.reserve_profile_memory",
+    reason=(
+        "Skip the kv_nope and k scratch allocations that can cause PPU DP + EP "
+        "profiling OOMs, including direct calls from DeepseekV32Attention."
+    ),
+    remove_when=(
+        "Upstream allows PPU to skip chunked-prefill scratch allocations while "
+        "reserving backend and DCP ShardQ workspaces."
+    ),
+)
+def reserve_profile_memory(self, like: torch.Tensor) -> None:
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_ppu():
+        return _upstream_reserve_profile_memory(self, like)
+
+    self.impl.reserve_workspace()
+    if self.use_shardq and self.impl.dcp_world_size > 1:
+        from vllm.v1.attention.ops.dcp_shardq.context import reserve_dcp_shardq
+
+        reserve_dcp_shardq(self, like.device)
 
 
 def _forward_impl_body(
@@ -59,20 +88,7 @@ def _forward_impl_body(
         )
 
     if attn_metadata is None:
-        # PPU MODIFICATION: begin
-        # Keep the DP + EP workaround for oversized scratch allocations on
-        # PPU, but reserve the backend and ShardQ workspaces in either case.
-        if not current_platform.is_ppu():
-            self.reserve_profile_memory(k_c_normed)
-        else:
-            self.impl.reserve_workspace()
-            if self.use_shardq and self.impl.dcp_world_size > 1:
-                from vllm.v1.attention.ops.dcp_shardq.context import (
-                    reserve_dcp_shardq,
-                )
-
-                reserve_dcp_shardq(self, k_c_normed.device)
-        # PPU MODIFICATION: end
+        self.reserve_profile_memory(k_c_normed)
         # The zero fill is required when used with DP + EP
         # to ensure all ranks within a DP group compute the
         # same expert outputs.
@@ -346,14 +362,12 @@ patch(
     _MODULE,
     "MLAAttention.forward_impl",
     reason=(
-        "PPU FIXME: WA for deepseek dp + ep OOM on PPU — the fork skips the "
-        "profile-run torch.empty scratch allocation in forward_impl. The "
-        "allocation is mid-method, so this is a verbatim upstream body with "
-        "only the fork's change marked."
+        "Resolve get_fp8_min_max locally for grouped FP8 output quantization "
+        "on providers that do not bind it in mla_attention."
     ),
     remove_when=(
-        "the PPU OOM workaround is root-caused upstream-side, or upstream stops "
-        "allocating the profile-run scratch buffer."
+        "All supported vLLM providers expose get_fp8_min_max in mla_attention "
+        "or handle grouped FP8 bounds without it."
     ),
 )(_with_target_globals(_forward_impl_body))
 

@@ -4795,7 +4795,10 @@ def test_upstream_reuse_script_protects_image_and_wheel_imports_and_is_fail_clos
     assert 'ppu_image_stack.py" capture' in text
     assert 'ppu_image_stack.py" verify' in text
     assert "trap cleanup EXIT" in text
-    assert "ppu_ci_install_wheel_dependency transformers '' --no-cache-dir" in text
+    assert "ppu_ci_wheel_requirements transformers ''" in text
+    assert "ppu_ci_install" not in text
+    assert "PIP_INDEX_URL" not in text
+    assert text.count("python -m pip install") == 1
     assert "requirements/dev.txt" not in text
     assert "current_platform.is_ppu()" in text
     assert "VLLM_TARGET_DEVICE=cpu" in text
@@ -4814,7 +4817,7 @@ def test_upstream_reuse_script_protects_image_and_wheel_imports_and_is_fail_clos
     "change,reason",
     [
         ({}, None),
-        ({"count": 2, "expected": 2}, None),
+        ({"count": 2, "expected": 2, "numba_version": "0.68.0"}, None),
         ({"count": 0, "expected": 0, "is_ppu": False, "available": False}, None),
         ({"count": 0, "expected": 0}, "namespace"),
         ({"count": 2, "expected": 2, "bad_index": 1}, "non-M890"),
@@ -4832,6 +4835,15 @@ def test_upstream_reuse_script_protects_image_and_wheel_imports_and_is_fail_clos
 def test_reuse_preflight_rejects_wrong_device_and_checkout_imports(
     tmp_path, monkeypatch, change, reason
 ):
+    import importlib.metadata
+
+    def version(name):
+        assert name == "numba"
+        if "numba_version" not in change:
+            raise importlib.metadata.PackageNotFoundError(name)
+        return change["numba_version"]
+
+    monkeypatch.setattr(importlib.metadata, "version", version)
     values = {
         "is_ppu": True,
         "available": True,
@@ -4857,14 +4869,14 @@ def test_reuse_preflight_rejects_wrong_device_and_checkout_imports(
         cuda=types.SimpleNamespace(
             is_available=lambda: values["available"],
             device_count=lambda: values["count"],
-            get_device_name=lambda i: "other"
-            if i == values.get("bad_index")
-            else values["name"],
+            get_device_name=lambda i: (
+                "other" if i == values.get("bad_index") else values["name"]
+            ),
             get_device_capability=lambda _: values["capability"],
         ),
     )
     modules = {
-        "numba": types.SimpleNamespace(__version__="0.65.0"),
+        "numba": None,  # An optional package must not be imported by preflight.
         "tblib": types.SimpleNamespace(__version__="3.1.0"),
         "torchvision": types.SimpleNamespace(__version__="0.28.0"),
         "torch": torch,
@@ -4905,6 +4917,7 @@ def test_reuse_preflight_rejects_wrong_device_and_checkout_imports(
             identity["devices"]
             == [{"name": "ZW-M890P", "capability": [8, 9]}] * values["count"]
         )
+        assert identity["numba_version"] == change.get("numba_version")
         assert identity["torchvision_version"] == "0.28.0"
         assert identity["hf_home"] == "/nas_aisw/datasets/hf_cache"
         assert identity["hf_hub_cache"] == "/nas_aisw/datasets/hf_cache/hub"
@@ -6295,9 +6308,8 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
         assert with_cfg["source_dir"] == "/workspace/staged"
         timeout = with_cfg["timeout_minutes"]
         if mode == "upstream-reuse":
-            assert timeout == "${{ steps.dispatch.outputs.minutes }}"
-        else:
-            assert int(timeout) > 0
+            timeout = expression(timeout, {"inputs.pr_mode": True})
+        assert int(timeout) > 0
         assert "host_network" not in with_cfg
         assert "host_ipc" not in with_cfg
         assert f'scripts/ci/ppu_k8s_pod_entrypoint.sh" {mode}' in with_cfg["command"]
@@ -7505,29 +7517,61 @@ def test_canary_collect_bisect_rejects_non_json_and_sensitive_fields(
         assert signature not in res.stdout and signature not in res.stderr
 
 
-@pytest.mark.parametrize(
-    "left,minutes", [(None, 100), (120, 2), (1800, 30), (10, None), (-1, None)]
-)
-def test_reuse_cluster_submission_uses_remaining_budget(tmp_path, left, minutes):
-    import time
-
+def test_reuse_cluster_dispatch_only_records_the_submission_time(tmp_path):
     job = workflow("_ppu-upstream-reuse.yaml")["jobs"]["upstream-reuse"]
     step = find_step(job["steps"], id="dispatch")
     output = tmp_path / "time"
-    env = dict(
-        os.environ, DEADLINE="0" if left is None else str(int(time.time()) + left)
+    run_shell(
+        "date() { echo 3700; }\n" + step["run"],
+        output=output,
+        strict=True,
+        check=True,
     )
-    result = run_shell(step["run"], env=env, output=output, strict=True)
-    if minutes is None:
-        assert result.returncode != 0
-    else:
-        assert result.returncode == 0
-        assert int(read_github_file(output)["minutes"]) == minutes
-        expected = int(env["DEADLINE"]) - 10 if left else 0
-        assert int(read_github_file(output)["test_deadline"]) == expected
-        assert find_step(job["steps"], id="cluster")["env"]["REUSE_DEADLINE"] == (
-            "${{ steps.dispatch.outputs.test_deadline }}"
-        )
+    assert read_github_file(output) == {"epoch": "3700"}
+    cluster = find_step(job["steps"], id="cluster")
+    assert (
+        cluster["env"]["REUSE_DISPATCH_EPOCH"] == "${{ steps.dispatch.outputs.epoch }}"
+    )
+
+
+@pytest.mark.parametrize("pr_mode", [True, False])
+def test_reuse_queue_and_setup_have_separate_timeouts(tmp_path, pr_mode):
+    jobs = workflow("_ppu-upstream-reuse.yaml")["jobs"]
+    cpu = find_step(
+        jobs["cpu"]["steps"], name="Run CPU shards with no visible accelerators"
+    )
+    ppu = jobs["upstream-reuse"]
+    cluster = find_step(ppu["steps"], id="cluster")
+    summary = find_step(
+        jobs["summarize"]["steps"], name="Validate results against the original plan"
+    )
+    ctx = {"inputs.pr_mode": pr_mode}
+    budget = "1800" if pr_mode else "0"
+    for step in (cpu, cluster):
+        assert "REUSE_DEADLINE" not in step["env"]
+        assert expression(step["env"]["REUSE_TEST_BUDGET"], ctx) == budget
+    assert expression(summary["env"]["BUDGET"], ctx) == budget
+
+    # cluster-run separates scheduling from execution only with an explicit
+    # execution timeout. Nightly retains its combined, longer limit.
+    queue = expression(cluster["with"]["timeout_minutes"], ctx)
+    execution = expression(cluster["with"]["execution_timeout_minutes"], ctx)
+    assert (queue, execution) == ((60, "45") if pr_mode else (100, ""))
+    assert queue + int(execution or 0) < ppu["timeout-minutes"] == 120
+    assert expression(jobs["cpu"]["timeout-minutes"], ctx) == (45 if pr_mode else 90)
+
+    fake_ci_checkout(tmp_path, {"ppu_upstream_reuse.sh": 'echo "$REUSE_TEST_BUDGET"\n'})
+    result = run_shell(
+        cpu["run"],
+        env={
+            "PATH": os.environ["PATH"],
+            "SOURCE": str(tmp_path),
+            "REUSE_TEST_BUDGET": budget,
+        },
+        strict=True,
+        check=True,
+    )
+    assert result.stdout.strip() == budget
 
 
 def test_reuse_cpu_activates_the_runtime_without_a_login_shell(tmp_path):
@@ -7550,30 +7594,34 @@ def test_reuse_cpu_activates_the_runtime_without_a_login_shell(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "deadline,expected",
+    "settings,deadline,budget",
     [
-        ("0", "start"),
-        ("1300", "--kill-after=10s 300s 1290"),
-        ("1010", None),
-        ("999", None),
-        ("", None),
+        ({"REUSE_TEST_BUDGET": "1800"}, "0", "1800"),
+        ({"REUSE_TEST_BUDGET": "0"}, "0", "0"),
+        # A formal run still invokes the new launcher from the old workflow.
+        ({"REUSE_DEADLINE": "7300"}, "7300", "0"),
+        ({}, "0", "0"),
     ],
 )
-def test_reuse_cpu_install_and_execution_share_the_pr_deadline(
-    tmp_path, deadline, expected
+def test_reuse_launcher_forwards_execution_budget_and_legacy_deadline(
+    tmp_path, settings, deadline, budget
 ):
-    job = workflow("_ppu-upstream-reuse.yaml")["jobs"]["cpu"]
-    step = find_step(job["steps"], name="Run CPU shards with no visible accelerators")
-    fake_ci_checkout(tmp_path, {"ppu_upstream_reuse.sh": "echo start\n"})
+    script = (ROOT / "scripts/ci/ppu_upstream_reuse.sh").read_text()
+    # Capture the real executor invocation after the wheel and device checks.
     result = run_shell(
-        'date() { echo 1000; }\ntimeout() { echo "$1 $2 $REUSE_DEADLINE"; }\n'
-        + step["run"],
-        env=dict(os.environ, REUSE_DEADLINE=deadline, SOURCE=str(tmp_path)),
+        'python() { printf "%s\\n" "$@"; }\n' + script[script.index("executor=") :],
+        env={
+            "PATH": os.environ["PATH"],
+            "ROOT_DIR": str(ROOT),
+            "VLLM_SOURCE_ROOT": str(tmp_path),
+            "REUSE_RESULTS_DIR": str(tmp_path),
+            "REUSE_PLAN": "plan.json",
+            "REUSE_SHARD": "ppu-2",
+            **settings,
+        },
         strict=True,
+        check=True,
     )
-    if expected is None:
-        assert result.returncode != 0
-        assert "start" not in result.stdout
-    else:
-        assert result.returncode == 0
-        assert result.stdout.strip() == expected
+    args = result.stdout.splitlines()
+    assert args[args.index("--deadline") + 1] == deadline
+    assert args[args.index("--budget") + 1] == budget

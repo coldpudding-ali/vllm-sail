@@ -19,11 +19,8 @@ ppu_ci_install_if_missing() {
     ppu_ci_pip_install_online "$@"
 }
 
-ppu_ci_install_wheel_dependency() {
-    local package=$1 extra=$2
-    shift 2
-    local wheel_requirements spec
-    wheel_requirements="$(python - "$package" "$extra" <<'PY'
+ppu_ci_wheel_requirements() {
+    python - "$1" "$2" <<'PY'
 import sys
 from importlib.metadata import requires
 
@@ -49,7 +46,12 @@ if not requirements:
     raise SystemExit(f"Missing active {package} requirement in installed vllm-sail metadata")
 print(*requirements, sep="\n")
 PY
-    )" || return
+}
+
+ppu_ci_install_wheel_dependency() {
+    local wheel_requirements spec
+    wheel_requirements="$(ppu_ci_wheel_requirements "$1" "$2")" || return
+    shift 2
     local requirements=()
     while IFS= read -r spec; do
         requirements+=("$spec")
