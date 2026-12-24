@@ -6,6 +6,9 @@
     "prefill_16k": {
       "median_us": 416366.4375
     },
+    "prefill_32k": {
+      "median_us": 788770.375
+    },
     "prefill_4k": {
       "median_us": 124155.75
     },

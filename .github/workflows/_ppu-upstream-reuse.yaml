@@ -3,6 +3,10 @@ name: PPU upstream test reuse
 on:
   workflow_call:
     inputs:
+      image_digest:
+        description: Validated PR runtime digest in the trusted repository
+        type: string
+        default: ""
       pr_mode:
         type: boolean
         default: false
@@ -24,7 +28,7 @@ on:
         type: string
         default: '[]'
       ready_epoch:
-        description: Wall-clock start of the reuse budget, after wheel upload or donor validation
+        description: Wheel readiness timestamp for end-to-end timing and retry validation
         type: string
         default: ""
       ppu_shards:
@@ -175,6 +179,7 @@ jobs:
         uses: actions/github-script@v7
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PR_IMAGE_DIGEST: ${{ inputs.image_digest }}
         with:
           retries: 3
           script: |
@@ -202,7 +207,7 @@ jobs:
             if (keys !== 'runtime_image,schema' || parsed.schema !== 1 || typeof parsed.runtime_image !== 'string') {
               throw new Error('Invalid schema in scripts/ci/ppu_ci_images.json');
             }
-            const image = parsed.runtime_image;
+            let image = parsed.runtime_image;
             const validHost = (hostPort) => {
               let host = hostPort;
               let hasPort = false;
@@ -237,6 +242,12 @@ jobs:
             }
             if (!ok) {
               throw new Error('Invalid runtime_image in scripts/ci/ppu_ci_images.json');
+            }
+            const digest = process.env.PR_IMAGE_DIGEST;
+            if (digest) {
+              if (!/^sha256:[0-9a-f]{64}$/.test(digest)) throw new Error('Invalid PR image digest');
+              const end = image.includes('@') ? image.indexOf('@') : image.lastIndexOf(':');
+              image = image.slice(0, end) + '@' + digest;
             }
             core.exportVariable('PPU_CI_RUNTIME_IMAGE', image);
             core.setOutput('image', image);
@@ -315,7 +326,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.has_cpu == 'true'
     runs-on: sail-cluster
-    timeout-minutes: ${{ inputs.pr_mode && 30 || 90 }}
+    timeout-minutes: ${{ inputs.pr_mode && 45 || 90 }}
     container:
       image: ${{ needs.plan.outputs.image }}
     defaults:
@@ -325,7 +336,7 @@ jobs:
       - *workspace
       - *check-cache
       - &budget
-        name: Set reuse deadline
+        name: Record reuse attempt timing
         id: budget
         uses: actions/github-script@v7
         env:
@@ -346,10 +357,8 @@ jobs:
               start = Math.max(start, Math.floor(Date.parse(data.run_started_at) / 1000));
               if (!Number.isSafeInteger(start)) throw new Error('Invalid retry start');
             }
-            const deadline = pr ? start + 1800 : 0;
             core.setOutput('start', String(start));
             core.setOutput('runtime', String(Math.floor(Date.now() / 1000)));
-            core.setOutput('deadline', String(deadline));
       - *checkout-sail
       - *verify-sail
       - *pin
@@ -384,22 +393,11 @@ jobs:
           REUSE_CARDS: "0"
           REUSE_DISPATCH_EPOCH: ${{ needs.plan.outputs.planned }}
           REUSE_RUNTIME_EPOCH: ${{ steps.budget.outputs.runtime }}
-          REUSE_DEADLINE: ${{ steps.budget.outputs.deadline }}
+          REUSE_TEST_BUDGET: &test-budget ${{ inputs.pr_mode && '1800' || '0' }}
           TESTED_SAIL_COMMIT: ${{ inputs.pr_head_sha || github.sha }}
           EXPECTED_SAIL_COMMIT: ${{ inputs.wheel_source_sha || inputs.pr_head_sha || github.sha }}
           EXPECTED_VLLM_COMMIT: ${{ steps.upstream.outputs.ref }}
-        run: |
-          # Include installation and preflight in the remaining PR budget.
-          launcher="$SOURCE/scripts/ci/ppu_upstream_reuse.sh"
-          if [[ "$REUSE_DEADLINE" == 0 ]]; then
-            exec bash "$launcher"
-          fi
-          [[ "$REUSE_DEADLINE" =~ ^[1-9][0-9]*$ ]] || exit 1
-          left=$((REUSE_DEADLINE - $(date +%s)))
-          # Leave time for the runner to stop detached pytest process groups.
-          (( left > 10 )) || { echo "::error::CPU reuse budget exhausted"; exit 1; }
-          export REUSE_DEADLINE=$((REUSE_DEADLINE - 10))
-          timeout --kill-after=10s "${left}s" bash "$launcher"
+        run: exec bash "$SOURCE/scripts/ci/ppu_upstream_reuse.sh"
 
       # Keep timing next to the reports in the same artifact. A failed-jobs
       # retry can inherit the plan and any subset of successful shard jobs.
@@ -437,7 +435,7 @@ jobs:
       max-parallel: ${{ inputs.ppu_parallel }}
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: sail-cluster
-    timeout-minutes: ${{ inputs.pr_mode && 30 || 120 }}
+    timeout-minutes: 120
     container:
       image: ghcr.io/actions/actions-runner:latest
     defaults:
@@ -472,21 +470,7 @@ jobs:
       - *download-plan
       - name: Record cluster dispatch
         id: dispatch
-        env:
-          DEADLINE: ${{ steps.budget.outputs.deadline }}
-        run: |
-          now="$(date +%s)"
-          minutes=100
-          if [[ "$DEADLINE" != 0 ]]; then
-            [[ "$DEADLINE" =~ ^[1-9][0-9]*$ ]] && (( now + 10 < DEADLINE )) || exit 1
-            minutes=$(( (DEADLINE - now + 59) / 60 ))
-            DEADLINE=$((DEADLINE - 10))
-          fi
-          {
-            echo "test_deadline=$DEADLINE"
-            echo "epoch=$now"
-            echo "minutes=$minutes"
-          } >> "$GITHUB_OUTPUT"
+        run: echo "epoch=$(date +%s)" >> "$GITHUB_OUTPUT"
 
       - name: Run strict M890 reuse on K8s PPU cluster
         id: cluster
@@ -503,7 +487,7 @@ jobs:
           REUSE_DISPATCH_EPOCH: ${{ steps.dispatch.outputs.epoch }}
           REUSE_PLANNED_EPOCH: ${{ needs.plan.outputs.planned }}
           REUSE_RUNNER_EPOCH: ${{ steps.budget.outputs.runtime }}
-          REUSE_DEADLINE: ${{ steps.dispatch.outputs.test_deadline }}
+          REUSE_TEST_BUDGET: *test-budget
           PPU_CI_REQUIRE_PR_ARTIFACT: ${{ inputs.pr_mode }}
           PPU_CI_WHEEL_SOURCE_SHA: ${{ inputs.wheel_source_sha || inputs.pr_head_sha || github.sha }}
           PPU_CI_EXPECTED_VLLM_COMMIT: ${{ steps.upstream.outputs.ref }}
@@ -513,7 +497,10 @@ jobs:
           nproc_per_node: ${{ matrix.cards_per_node }}
           node_selector: board-type=ZW-M890P
           image: ${{ needs.plan.outputs.image }}
-          timeout_minutes: ${{ steps.dispatch.outputs.minutes }}
+          # PRs bound scheduling and pod lifetime separately. Nightly keeps
+          # the combined 100-minute limit. The runner times the tests below.
+          timeout_minutes: ${{ inputs.pr_mode && 60 || 100 }}
+          execution_timeout_minutes: ${{ inputs.pr_mode && '45' || '' }}
           source_dir: /workspace/staged
           log_dir: ${{ steps.runtime.outputs.log_dir }}
           default_nas_mounts: none
@@ -858,7 +845,7 @@ jobs:
           TRUSTED: ${{ steps.runtime.outputs.trusted }}
           READY: ${{ inputs.ready_epoch }}
           ATTEMPT_START: ${{ steps.budget.outputs.start }}
-          BUDGET: ${{ inputs.pr_mode && '1800' || '0' }}
+          BUDGET: *test-budget
         run: |
           python3 -I "$TRUSTED/scripts/ci/ppu_upstream_reuse.py" summarize \
             --plan "$PLAN" --results "$RESULTS" --ready-epoch "${READY:-0}" \

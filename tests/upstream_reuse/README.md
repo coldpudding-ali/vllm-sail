@@ -68,7 +68,7 @@ An invalid or empty module, missing file, duplicate assignment, unknown key,
 undeclared skip, zero collection, all-skipped file, deselection, crash or
 timeout fails the gate. The default 600-second timeout applies separately to
 each file. The runner terminates its process group and continues with the next
-file while the overall budget permits.
+file while the shard has test time remaining.
 
 ## PPU test execution
 
@@ -97,6 +97,19 @@ The runner adapts the execution environment for three PPU files.
   last shape keeps full cleanup, including Python garbage collection. Every
   shape still runs its assertions and resets the default torch device.
   Distributed tests and other functions keep their original cleanup.
+
+## Runtime dependencies
+
+CPU and PPU reuse install only the verified local vLLM and SAIL wheels with
+`--no-index --no-deps`. The runtime image must already provide
+`pytest>=9.1,<10`, `tblib` and a Transformers version satisfying every active
+requirement from the SAIL wheel. This accepts both the existing pytest 9.1
+image and pytest 9.2. Prefer pytest 9.2 for new images to match upstream.
+Missing or incompatible dependencies fail before collection. Update the image
+to fix them. Reuse records the Numba version when installed. A test that needs
+Numba still has to pass on the selected image.
+
+CI still checks out the pinned sources and transfers build and test artifacts.
 
 ## Local verification
 
@@ -138,17 +151,27 @@ A local run without these checks only diagnoses test behavior.
 The planner balances measured durations independently for each resource shape,
 assigning the longest file to the least loaded shard. CPU shards share one
 runner and default to two. The reusable workflow accepts `ppu_shards` per shape
-and `ppu_parallel` across shapes. PR timing starts when wheels are ready.
-Aim for less than 10 minutes on CPU and 20 minutes overall. The PR gate
-enforces a 30-minute maximum, including transfer and summary. Each PR job
-stores its execution attempt and budget start in `attempt.json` alongside the
-shard reports. On a partial retry, inherited shards keep their original limits.
-When only the summary reruns, the budget still includes the time from the
-latest test attempt's budget start through the last shard completion. It also
-includes queueing, transfer and summary time from the start of the current
-workflow attempt. The wait between those two intervals is excluded.
-`elapsed_s` and `wheel_to_tests_s` always measure from wheel readiness.
-`budget_elapsed_s` measures the active PR window.
+and `ppu_parallel` across shapes. Aim for less than 10 minutes on CPU and
+20 minutes overall from wheel readiness.
+
+Each PR shard gets 30 minutes from the start of its first test file. Files
+share that time and each has a 600-second limit. The runner stops a file at
+the earlier limit. Planning, queueing, setup, artifact transfer and summary
+do not consume test time. For example, a PPU shard waiting 16 minutes for
+a card still has 30 minutes for tests, even when CPU tests have finished.
+
+PR CPU jobs have a 45-minute outer timeout. PR PPU jobs allow 60 minutes for
+scheduling and 45 minutes after scheduling, including pod startup and preflight.
+The enclosing PPU job has a 120-minute timeout. Nightly keeps its existing
+job and file limits without the PR shard budget.
+
+The gate checks each shard, including results inherited on a retry. The
+`budget_start` field in `attempt.json` identifies the attempt's time window
+for validating receipts and measuring queue time. A summary-only retry
+preserves the original test durations. In `reuse-summary.json`,
+`budget_elapsed_s` is the longest shard's test duration (zero for an empty
+deletion-only plan). `elapsed_s` and `wheel_to_tests_s` still measure from
+wheel readiness.
 
 Read `reuse-summary.json` for module totals, failed paths and resource timings.
 Match a log or XML filename to its file in `report-<shard>.json`. The primary

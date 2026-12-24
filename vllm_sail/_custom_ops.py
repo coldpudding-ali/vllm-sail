@@ -4,9 +4,8 @@
 Phase-1 decision D2 (spec 1.8): PPU ops live under the plugin-private
 namespaces ``torch.ops._ppu_C`` / ``torch.ops._ppu_moe_C`` — never under
 upstream's ``_C`` / ``_moe_C`` — so the plugin installs cleanly beside a
-stock vLLM wheel and can never shadow an upstream op. PPU code calls these
-wrappers directly; there is deliberately **no** patch of upstream's
-``vllm._custom_ops``.
+stock vLLM wheel and can never shadow an upstream op. The HY V4 runtime
+patch routes the upstream Python wrapper here on supported PPU builds.
 
 The fork's only ``vllm/_custom_ops.py`` addition, ``ep_scatter_2_cuda``,
 calls ``torch.ops._moe_C``; here it calls ``torch.ops._ppu_moe_C``.
@@ -27,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 _ext_state: dict[str, bool | None] = {"_C": None, "_moe_C": None}
 _LORA_FAKES_REGISTERED = False
+_HY_V4_IHC_FAKE_REGISTERED = False
 _PPU_LORA_OPS = (
     "ppu_bgmv_shrink",
     "ppu_bgmv_expand_slice",
@@ -40,6 +40,84 @@ def _has_ppu_lora_ops() -> bool:
     if ns is None:
         return False
     return all(hasattr(ns, op_name) for op_name in _PPU_LORA_OPS)
+
+
+def _has_ppu_hy_v4_ihc_op() -> bool:
+    ns = getattr(torch.ops, "_ppu_C", None)
+    return (
+        ns is not None
+        and hasattr(ns, "hy_v4_ihc_boundary")
+        and torch._C._dispatch_has_kernel_for_dispatch_key(
+            "_ppu_C::hy_v4_ihc_boundary", "CUDA"
+        )
+    )
+
+
+def _ihc_shape_supported(hc_mult, hidden_size, fp8_out):
+    return (
+        hc_mult == 4
+        and 0 < hidden_size <= 8192
+        and hidden_size % (512 if fp8_out else 64) == 0
+    )
+
+
+def _register_ppu_hy_v4_ihc_fake() -> bool:
+    """Register FakeTensor impl for ``_ppu_C::hy_v4_ihc_boundary`` once."""
+    global _HY_V4_IHC_FAKE_REGISTERED
+    if _HY_V4_IHC_FAKE_REGISTERED:
+        return True
+    if not _has_ppu_hy_v4_ihc_op():
+        return False
+
+    try:
+
+        @torch.library.register_fake("_ppu_C::hy_v4_ihc_boundary")
+        def _ppu_hy_v4_ihc_boundary_fake(
+            residual,
+            x,
+            post,
+            weight,
+            hc_scale,
+            hc_base,
+            norm_weight,
+            magnitude,
+            hc_eps,
+            rms_eps,
+            variance_eps,
+            round_before_norm,
+            fp8_out=False,
+        ):
+            num_tokens, hc_mult, hidden = residual.shape
+            if not _ihc_shape_supported(hc_mult, hidden, fp8_out):
+                raise RuntimeError(
+                    "hy_v4_ihc_boundary: unsupported shape for fp8_out=" + str(fp8_out)
+                )
+            has_post = x is not None
+            if (post is not None) != has_post:
+                raise RuntimeError("hy_v4_ihc_boundary: x and post go together")
+            hidden_out = residual.new_empty((num_tokens, hidden))
+            post_out = residual.new_empty((num_tokens, hc_mult), dtype=torch.float32)
+            residual_out = residual.new_empty(
+                (num_tokens if has_post else 0, hc_mult, hidden)
+            )
+            scale_m = ((num_tokens + 3) // 4) * 4 if fp8_out else 0
+            fp8_hidden = residual.new_empty(
+                (num_tokens if fp8_out else 0, hidden), dtype=torch.float8_e4m3fn
+            )
+            fp8_scale = (
+                residual.new_empty(
+                    (hidden // 512 if fp8_out else 0, scale_m), dtype=torch.int32
+                )
+                .transpose(0, 1)
+                .narrow(0, 0, num_tokens if fp8_out else 0)
+            )
+            return hidden_out, post_out, residual_out, fp8_hidden, fp8_scale
+
+    except (AttributeError, RuntimeError):
+        return False
+
+    _HY_V4_IHC_FAKE_REGISTERED = True
+    return True
 
 
 def _register_ppu_lora_fakes() -> bool:
@@ -130,6 +208,7 @@ def _ext_loaded(name: str) -> bool:
             importlib.import_module(f"vllm_sail.{name}")
             if name == "_C":
                 _register_ppu_lora_fakes()
+                _register_ppu_hy_v4_ihc_fake()
             loaded = True
         except ImportError as exc:
             logger.info(
@@ -154,6 +233,36 @@ def ensure_lora_ops_initialized() -> bool:
         return _register_ppu_lora_fakes()
     except (ImportError, AttributeError, RuntimeError):
         return False
+
+
+def ensure_hy_v4_ihc_ops_initialized() -> bool:
+    """Ensure ``_ppu_C::hy_v4_ihc_boundary`` schema and FakeTensor impl are ready.
+
+    Fast-paths on a module bool once initialized so calling it inside a
+    ``torch.compile(fullgraph=True)`` region introduces no graph breaks.
+    """
+    if _HY_V4_IHC_FAKE_REGISTERED:
+        return True
+    # Platform startup normally registers the op. A cold trace must fall back
+    # without importing an extension or mutating the dispatcher.
+    if hasattr(torch, "compiler") and torch.compiler.is_compiling():
+        return False
+    try:
+        if not _ext_loaded("_C") and not _has_ppu_hy_v4_ihc_op():
+            return False
+        return _register_ppu_hy_v4_ihc_fake()
+    except (ImportError, AttributeError, RuntimeError):
+        return False
+
+
+def hy_v4_ihc_boundary_supported(
+    hc_mult: int, hidden_size: int, *, fp8_out: bool = False
+) -> bool:
+    """Whether native ``_ppu_C::hy_v4_ihc_boundary`` supports the given shape."""
+    return (
+        _ihc_shape_supported(hc_mult, hidden_size, fp8_out)
+        and ensure_hy_v4_ihc_ops_initialized()
+    )
 
 
 def is_available() -> bool:
@@ -474,4 +583,48 @@ def ppu_sgmv_expand_slice(
         scale,
         add_inputs,
         cast_acc_before_add,
+    )
+
+
+def hy_v4_ihc_boundary(
+    residual: torch.Tensor,
+    x: torch.Tensor | None,
+    post: torch.Tensor | None,
+    weight: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    norm_weight: torch.Tensor | None,
+    magnitude: float,
+    hc_eps: float,
+    rms_eps: float,
+    variance_eps: float,
+    round_before_norm: bool = False,
+    fp8_out: bool = False,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    tuple[torch.Tensor, torch.Tensor] | None,
+]:
+    """HY V4 iHC boundary under ``torch.ops._ppu_C`` (fullgraph-safe)."""
+    hidden, post_out, residual_out, q, s = torch.ops._ppu_C.hy_v4_ihc_boundary(
+        residual,
+        x,
+        post,
+        weight,
+        hc_scale,
+        hc_base,
+        norm_weight,
+        magnitude,
+        hc_eps,
+        rms_eps,
+        variance_eps,
+        round_before_norm,
+        fp8_out,
+    )
+    return (
+        residual_out if x is not None else residual,
+        hidden,
+        post_out,
+        (q, s) if fp8_out else None,
     )

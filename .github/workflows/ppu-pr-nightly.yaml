@@ -67,7 +67,10 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      pull-requests: read
     outputs:
+      image_digest: ${{ steps.image.outputs.image_digest }}
+      image_outcome: ${{ steps.image.outcome }}
       recipe_models: ${{ steps.select.outputs.recipe_models }}
       recipe_matrix: ${{ steps.select.outputs.recipe_matrix }}
     steps:
@@ -75,6 +78,15 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Select the verified PR runtime image
+        id: image
+        env:
+          PPU_CI_MANIFEST_PULL_AUTH: ${{ secrets.PPU_CI_MANIFEST_PULL_AUTH }}
+          GITHUB_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+        run: python3 -m scripts.ci.ppu_pr_image
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.head_sha }}
@@ -145,6 +157,7 @@ jobs:
     with:
       # Model Sanity's non-PR mode requires exact source and same-run wheels.
       pr_mode: false
+      image_digest: ${{ needs.select.outputs.image_digest }}
       pr_head_sha: ${{ inputs.head_sha }}
       wheel_source_sha: ${{ inputs.head_sha }}
       build_run_id: ${{ github.run_id }}

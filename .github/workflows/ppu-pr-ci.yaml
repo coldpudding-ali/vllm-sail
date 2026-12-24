@@ -46,6 +46,7 @@ jobs:
       statuses: write
     outputs:
       pr_head_ref: ${{ steps.validate.outputs.pr_head_ref }}
+      image_digest: ${{ steps.image.outputs.image_digest }}
       run_cpu: ${{ steps.validate.outputs.run_cpu }}
       skip_ppu: ${{ steps.validate.outputs.skip_ppu }}
       existing_build_run_id: ${{ steps.validate.outputs.existing_build_run_id }}
@@ -68,6 +69,15 @@ jobs:
           INPUTS_JSON: ${{ toJSON(inputs) }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: python3 -m scripts.ci.ppu_ci_command validate
+      - name: Select the verified PR runtime image
+        id: image
+        env:
+          PPU_CI_MANIFEST_PULL_AUTH: ${{ secrets.PPU_CI_MANIFEST_PULL_AUTH }}
+          GITHUB_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+        run: python3 -m scripts.ci.ppu_pr_image
 
   cpu:
     needs: validate
@@ -88,6 +98,7 @@ jobs:
     uses: ./.github/workflows/ppu-build-and-test.yaml
     with:
       pr_head_sha: ${{ inputs.head_sha }}
+      image_digest: ${{ needs.validate.outputs.image_digest }}
       skip_ppu: ${{ needs.validate.outputs.skip_ppu == 'true' }}
       existing_build_run_id: ${{ needs.validate.outputs.existing_build_run_id }}
       resolve_native_donors: true

@@ -13,10 +13,12 @@ import logging
 import sys
 import types
 from collections.abc import Iterator
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
 import vllm_sail.models.minimax_m3_msa  # noqa: F401  (marks the parent package)
+from tests.support.source import function
 
 _MODULE = "vllm_sail.models.minimax_m3_msa.gating"
 
@@ -103,6 +105,14 @@ def harness(
     sys.modules.pop(_MODULE, None)
 
 
+@pytest.fixture
+def msa_api(monkeypatch):
+    api = Mock()
+    api._prefill_qlen_threshold.return_value = 32
+    monkeypatch.setitem(sys.modules, "msa_for_sail", types.SimpleNamespace(api=api))
+    return api
+
+
 @pytest.mark.parametrize(
     ("queries", "expected"),
     [
@@ -112,16 +122,19 @@ def harness(
         pytest.param([1] * 192, None, id="decode"),
     ],
 )
-def test_sparse_plan_shared_prefix(harness: _Harness, queries, expected) -> None:
+def test_sparse_plan_shared_prefix(
+    harness: _Harness, msa_api, queries, expected
+) -> None:
     # 1,023 full cached pages plus one partial page per request. The CSR
     # histogram needs 384 KiB even though all requests share the prefix.
-    override = harness.module.sparse_plan_uniform_override(
+    policy = harness.module.sparse_plan_policy(
         types.SimpleNamespace(min=lambda: min(queries)),
         types.SimpleNamespace(tolist=lambda: [130_944 + q for q in queries]),
         max_qo_len=max(queries),
         smem_limit=256 * 1024,
     )
-    assert override is expected
+    assert policy.needs_workspace
+    assert policy.qo_len_uniform_override is expected
 
 
 @pytest.mark.parametrize(
@@ -136,15 +149,102 @@ def test_sparse_plan_shared_prefix(harness: _Harness, queries, expected) -> None
     ],
 )
 def test_sparse_plan_shared_memory_limit(
-    harness: _Harness, kv_lens, limit, expected
+    harness: _Harness, msa_api, kv_lens, limit, expected
 ) -> None:
-    override = harness.module.sparse_plan_uniform_override(
+    policy = harness.module.sparse_plan_policy(
         types.SimpleNamespace(min=lambda: 40),
         types.SimpleNamespace(tolist=lambda: kv_lens),
         max_qo_len=40,
         smem_limit=limit,
     )
-    assert override is expected
+    assert policy.needs_workspace is (expected is not None)
+    assert policy.qo_len_uniform_override is expected
+
+
+@pytest.mark.parametrize(
+    ("threshold", "queries", "needs_workspace"),
+    [
+        pytest.param(32, [1], True, id="decode"),
+        pytest.param(32, [32], True, id="last-legacy"),
+        pytest.param(32, [33], False, id="first-csr"),
+        pytest.param(32, [1, 33], False, id="mixed-csr"),
+        pytest.param(64, [40], True, id="raised-cutoff"),
+        pytest.param(16, [17], False, id="lowered-cutoff"),
+    ],
+)
+def test_sparse_plan_auto_route(
+    harness: _Harness, msa_api, threshold, queries, needs_workspace
+) -> None:
+    # Auto mode passes the same override for both workspace paths.
+    msa_api._prefill_qlen_threshold.return_value = threshold
+    policy = harness.module.sparse_plan_policy(
+        types.SimpleNamespace(min=lambda: min(queries)),
+        types.SimpleNamespace(tolist=lambda: queries),
+        max_qo_len=max(queries),
+        smem_limit=256 * 1024,
+    )
+    msa_api._prefill_qlen_threshold.assert_called_once_with(True)
+    assert policy.needs_workspace is needs_workspace
+    assert policy.qo_len_uniform_override is None
+
+
+def test_eager_builder_workspace_dispatch(harness: _Harness, msa_api):
+    class Base:
+        def build(self, *args):
+            return Mock()
+
+    builder_cls = function(
+        "vllm_sail/models/minimax_m3_msa/attention.py",
+        "MiniMaxM3SparseSailMSAMetadataBuilder",
+        {
+            "MiniMaxM3SparseMetadataBuilder": Base,
+            "MiniMaxM3SparseSailMSAMetadata": types.SimpleNamespace,
+            "AttentionCGSupport": Mock(),
+            "torch": Mock(),
+            "PAGE_SIZE": 128,
+            "plan_device": Mock(return_value=0),
+            "flat_page_table": Mock(),
+            "sparse_plan_policy": harness.module.sparse_plan_policy,
+        },
+    )
+    builder = builder_cls.__new__(builder_cls)
+    builder._ops = Mock()
+    plan = builder._ops.fmha_sail_plan
+    builder._plans = Mock()
+    builder._graphs = types.SimpleNamespace(max_query_len=0)  # Eager batches only.
+    builder.num_q_heads, builder.num_kv_heads, builder.topk_blocks = 8, 1, 16
+    builder.use_fp8_kv = harness.capability == (8, 9)
+    workspace = builder._plans.get.return_value
+
+    # Reuse one builder across route switches, including both overflow cases.
+    for queries, limit, expected, override in [
+        ([1], 65536, workspace, None),
+        ([33], 65536, None, None),
+        ([1, 33], 65536, None, None),
+        ([40, 40], 0, workspace, True),
+        ([1, 40], 0, workspace, False),
+        ([40], 65536, None, None),
+        ([32], 65536, workspace, None),
+    ]:
+        builder._smem_limit = limit
+        builder._plans.get.reset_mock()
+        rows = len(queries)
+        md = MagicMock(num_reqs=rows, max_query_len=max(queries))
+        qsl = md.query_start_loc_cpu[: rows + 1]
+        qo = (qsl[1:] - qsl[:-1]).to.return_value
+        qo.max.return_value, qo.min.return_value = max(queries), min(queries)
+        qo.sum.return_value = sum(queries)
+        md.seq_lens[:rows].cpu().to().tolist.return_value = queries
+        plan.reset_mock()
+        plan.return_value = (False, 0, rows, {}, None)
+        builder.build(0, md)
+        plan.assert_called_once()
+        kwargs = plan.call_args.kwargs
+        assert kwargs["given_workspace"] is expected
+        assert kwargs["qo_len_uniform_override"] is override
+        assert kwargs["use_fp8_kvcache"] is builder.use_fp8_kv
+        expected_calls = int(expected is not None)
+        assert builder._plans.get.call_count == qo.sum.call_count == expected_calls
 
 
 def test_890p_fp8_defaults_select_fp8_trio(harness: _Harness) -> None:

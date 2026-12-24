@@ -114,7 +114,10 @@ def validate_runtime_image(value: object) -> str:
 
 def load_ci_images(path: Path = DEFAULT_CONFIG_PATH) -> dict:
     """Load and validate ``ppu_ci_images.json``."""
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    return _parse_config(json.loads(path.read_text(encoding="utf-8")))
+
+
+def _parse_config(raw: object) -> dict:
     if not isinstance(raw, dict) or set(raw) != {"schema", "runtime_image"}:
         raise ValueError(
             "ppu_ci_images.json must contain exact keys: schema, runtime_image"
@@ -127,6 +130,30 @@ def load_ci_images(path: Path = DEFAULT_CONFIG_PATH) -> dict:
 
 def _image_repo(image: str) -> str:
     return image.split("@", 1)[0] if "@" in image else image.rsplit(":", 1)[0]
+
+
+def pr_image_digest(config: object, lock: object) -> str:
+    """Verify changed tags against the workflow's own runtime repository."""
+    image = _parse_config(config)["runtime_image"]
+    repo = _image_repo(load_ci_images()["runtime_image"])
+    if _image_repo(image) != repo:
+        raise ValueError("PR image repository is not allowed")
+    if "@" in image:
+        return image.split("@", 1)[1]
+    tag = image.rsplit(":", 1)[1]
+    if (
+        not isinstance(lock, dict)
+        or lock.get("tag") != tag
+        or lock.get("reference_sha256") != hashlib.sha256(image.encode()).hexdigest()
+        or not isinstance(lock.get("digest"), str)
+        or not _DIGEST_RE.fullmatch(lock["digest"])
+    ):
+        raise ValueError("PR image requires a matching digest lock")
+    with _stage("registry-manifest"):
+        digest = resolve_manifest_digest(repo, tag)
+    if digest != lock["digest"]:
+        raise ValueError("PR image digest does not match the registry tag")
+    return digest
 
 
 class _NoRedirect(HTTPRedirectHandler):

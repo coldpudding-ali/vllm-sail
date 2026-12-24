@@ -1,0 +1,23 @@
+{
+  "metrics": {
+    "verify_bs128_ctx32k": {
+      "median_us": 120603.75
+    },
+    "verify_bs32_ctx128k": {
+      "median_us": 135350.953125
+    },
+    "verify_bs32_ctx32k": {
+      "median_us": 76080.875
+    },
+    "verify_bs8_ctx128k": {
+      "median_us": 122763.3046875
+    },
+    "verify_bs8_ctx32k": {
+      "median_us": 57485.609375
+    },
+    "verify_bs8_ctx32k_plus124": {
+      "median_us": 57855.9609375
+    }
+  },
+  "schema_version": 1
+}

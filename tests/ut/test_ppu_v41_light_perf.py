@@ -93,7 +93,7 @@ def test_measured_references(presets):
 
 def test_tp_prefill_reference(presets):
     assert presets["TP_prefill_only"] == {
-        f"prefill_{k}k": str(k * 1024) for k in (4, 16, 64, 100)
+        f"prefill_{k}k": str(k * 1024) for k in (4, 16, 32, 64, 100)
     }
     path = (
         ROOT
@@ -141,6 +141,8 @@ def _check_shapes(presets, topology, dp, batches, prompt, suffix):
                     "chunked": f"{suffix}@{history + suffix}c",
                     "verify": f"{n}6@{history + 6}:5",
                 }[kind]
-            if ctx == 32:
+            if kind == "cached":
+                expected[f"cached_bs{dp}_ctx{ctx}k_q256"] = f"256@{history + 256}"
+            if ctx == 32 or kind == "cached":
                 assert expected.items() <= cases.items()
         assert cases.items() <= expected.items()

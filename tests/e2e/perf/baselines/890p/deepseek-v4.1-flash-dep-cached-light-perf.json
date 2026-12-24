@@ -3,8 +3,14 @@
     "cached_bs8_ctx128k": {
       "median_us": 257888.875
     },
+    "cached_bs8_ctx128k_q256": {
+      "median_us": 230140.453125
+    },
     "cached_bs8_ctx32k": {
       "median_us": 152284.40625
+    },
+    "cached_bs8_ctx32k_q256": {
+      "median_us": 125425.734375
     }
   },
   "schema_version": 1

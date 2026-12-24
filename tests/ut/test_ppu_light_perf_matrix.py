@@ -125,6 +125,9 @@ def test_grouped_jobs_keep_policy_and_case_order(selector, tmp_path):
     recipe_path = tmp_path / policy["recipe"]
     recipe = ppu_recipe._load_yaml(recipe_path)
     for scenario in ("mixed", "decode_only"):
+        tep = deepcopy(recipe["presets"][f"TP_{scenario}"])
+        tep["args"].append("--enable-expert-parallel")
+        recipe["presets"][f"TEP_{scenario}"] = tep
         preset = deepcopy(recipe["presets"][f"TP_{scenario}"])
         preset["remove_args"] = ["--tensor-parallel-size"]
         preset["args"] += [
@@ -133,7 +136,14 @@ def test_grouped_jobs_keep_policy_and_case_order(selector, tmp_path):
             "--all2all-backend=deepep_low_latency",
         ]
         recipe["presets"][f"DEP_{scenario}"] = preset
-    names = ["TP_mixed", "DEP_decode_only", "TP_decode_only", "DEP_mixed"]
+    names = [
+        "TP_mixed",
+        "DEP_decode_only",
+        "TEP_mixed",
+        "TP_decode_only",
+        "DEP_mixed",
+        "TEP_decode_only",
+    ]
     policy["tiers"]["light_perf"] = {"presets": names, "group_by_topology": True}
     (tmp_path / POLICY).write_text(yaml.safe_dump(policy))
     recipe_path.write_text(yaml.safe_dump(recipe))
@@ -147,8 +157,9 @@ def test_grouped_jobs_keep_policy_and_case_order(selector, tmp_path):
         SLUG, "light_perf", capture_baseline=True, repo_root=tmp_path
     )
     jobs = scheduled["include"]
-    assert [job["key"] for job in jobs] == [f"{SLUG}-tp", f"{SLUG}-dep"]
-    for job, presets in zip(jobs, [names[::2], names[1::2]], strict=True):
+    assert [job["key"] for job in jobs] == [f"{SLUG}-tp", f"{SLUG}-dep", f"{SLUG}-tep"]
+    for index, job in enumerate(jobs):
+        presets = names[index::3]
         assert "preset" not in job and "capture_cases" not in job
         assert job["presets"] == ",".join(presets)
         assert job["preset_cases"] == json.dumps(

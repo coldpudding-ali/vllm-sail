@@ -189,7 +189,7 @@ FORBIDDEN_RECIPE_FLAGS = frozenset(
 )
 LIGHT_PERF_PRESETS = frozenset(
     f"{parallelism}_{scenario}"
-    for parallelism in ("TP", "DEP")
+    for parallelism in ("TP", "TEP", "DEP")
     for scenario in (
         "prefill_only",
         "decode_only",
@@ -3968,7 +3968,8 @@ def _resolve_recipe_from_doc(
             raise ValidationError(
                 f"{resolved_ctx}: light_perf does not support decode context parallelism"
             )
-        if eff_preset.startswith("DEP_"):
+        parallelism = eff_preset.partition("_")[0]
+        if parallelism == "DEP":
             if (
                 dp_val <= 1
                 or dp_local_val != dp_val
@@ -3981,11 +3982,16 @@ def _resolve_recipe_from_doc(
                     "and one device per DP rank"
                 )
         elif (
-            ep
+            ep != (parallelism == "TEP")
             or dp_val != 1
             or ppu_count < 2
             or int(_flag_value(ordered, "--tensor-parallel-size") or "1") != ppu_count
         ):
+            if parallelism == "TEP":
+                raise ValidationError(
+                    f"{resolved_ctx}: TEP requires TP+EP with DP=1 and "
+                    "at least two devices in one tensor parallel group"
+                )
             raise ValidationError(
                 f"{resolved_ctx}: TP requires tensor parallelism only"
             )
@@ -5572,7 +5578,7 @@ def validate_policy_structure(
                     and not LIGHT_PERF_PRESETS.issuperset(names)
                 ):
                     raise ValidationError(
-                        f"{light_perf_context}.group_by_topology only supports TP and DEP scenario presets"
+                        f"{light_perf_context}.group_by_topology only supports TP, TEP and DEP scenario presets"
                     )
             elif not isinstance(light_perf["preset"], str) or not light_perf["preset"]:
                 raise ValidationError(
@@ -6650,7 +6656,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         "",
         "- **Resolution order**: `model.base_args` -> `variants.<variant>` (default: `default`) -> `hardware_overrides.<hardware>` -> `ppu.default_features` -> optional `presets.<preset>` -> policy runtime switches (`--enable-prefix-caching`, `--load-format dummy`, `--hf-overrides`).",
         "- **Auto layer override in `fast_sanity`**: When `layer_override: auto` (default), the runner inspects local checkpoint metadata (`config.json` and safetensors headers) to select the minimal prefix covering every distinct layer archetype (`2..8` layers), or runs full layers when prefix coverage exceeds the cap or the architecture is segmented.",
-        "- **Preset selection** follows the recipe baseline unless a policy or `--preset` selects a named preset. By default, Nightly runs one job per entry in `tiers.light_perf.presets`. With `tiers.light_perf.group_by_topology: true`, TP and DEP each run in a separate job with presets in policy order. To resolve one command, pass `--preset` with one of the listed names.",
+        "- **Preset selection** follows the recipe baseline unless a policy or `--preset` selects a named preset. By default, Nightly runs one job per entry in `tiers.light_perf.presets`. With `tiers.light_perf.group_by_topology: true`, each topology (TP, TEP or DEP) runs in a separate job with presets in policy order. To resolve one command, pass `--preset` with one of the listed names.",
         "- **Shared server in `model_sanity`**: All stages in `model_sanity` run against one server process; when a `bench` stage is present, the runner injects `VLLM_SERVER_DEV_MODE=1` into the server process environment for cache resets between concurrency points.",
         "- **Regenerate / verify**:",
         "  ```bash",

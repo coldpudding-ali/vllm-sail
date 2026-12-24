@@ -1,0 +1,838 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "hy_v4_ihc_boundary.h"
+#include "../hggc_compat.h"
+
+#include <hggc_bf16.h>
+#include <hggc_fp16.h>
+#include <hggc_fp8.h>
+#include <hggc_runtime.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+
+namespace {
+
+thread_local char g_last_err[512] = "";
+
+inline void set_last_error(const char* msg) {
+  if (msg) {
+    std::snprintf(g_last_err, sizeof(g_last_err), "%s", msg);
+  } else {
+    g_last_err[0] = '\0';
+  }
+}
+
+inline void set_hggc_error(const char* ctx, hggcError_t err) {
+  std::snprintf(g_last_err, sizeof(g_last_err), "%s: %s (code %d)", ctx,
+                hggcGetErrorString(err), static_cast<int>(err));
+}
+
+// RAII device guard ensuring caller's active PPU device is always restored.
+struct DeviceGuard {
+  int prev_device = -1;
+  bool switched = false;
+  hggcError_t err = hggcSuccess;
+
+  explicit DeviceGuard(int target_device) {
+    err = hggcGetDevice(&prev_device);
+    if (err != hggcSuccess) return;
+    if (prev_device != target_device) {
+      err = hggcSetDevice(target_device);
+      if (err == hggcSuccess) switched = true;
+    }
+  }
+
+  ~DeviceGuard() {
+    if (switched && prev_device >= 0) {
+      (void)hggcSetDevice(prev_device);
+    }
+  }
+
+  DeviceGuard(const DeviceGuard&) = delete;
+  DeviceGuard& operator=(const DeviceGuard&) = delete;
+};
+
+constexpr int kHc = PPU_HY_V4_IHC_HC_MULT;
+constexpr int kNumMixes = PPU_HY_V4_IHC_NUM_MIXES;
+constexpr int kNumStats = PPU_HY_V4_IHC_NUM_STATS;
+constexpr int kVec = 8;  // 8 BF16/FP16 elements per 16-byte uint4
+constexpr int kFinishWarps = 8;
+constexpr int kFinishBlock = kFinishWarps * 32;  // 256 threads
+constexpr int kMaxRowIters = PPU_HY_V4_IHC_MAX_HIDDEN / (kFinishBlock * kVec);
+constexpr int kStatGroup = 16;   // threads per statistic in finish kernel
+constexpr int kQuantGroup = 128; // channels per FP8 UE8M0 scale group
+constexpr float kFp8Max = 448.0f;
+
+template <typename T>
+struct TypeTraits;
+
+template <>
+struct TypeTraits<__ppu_bfloat16> {
+  using Vec2 = __ppu_bfloat162;
+
+  __device__ __forceinline__ static float to_float(__ppu_bfloat16 v) {
+    return __bfloat162float(v);
+  }
+  __device__ __forceinline__ static __ppu_bfloat16 from_float(float v) {
+    return __float2bfloat16_rn(v);
+  }
+  __device__ __forceinline__ static float2 unpack2(uint32_t u) {
+    union {
+      uint32_t u;
+      Vec2 v;
+    } cvt;
+    cvt.u = u;
+    return __bfloat1622float2(cvt.v);
+  }
+  __device__ __forceinline__ static uint32_t pack2(float a, float b) {
+    union {
+      uint32_t u;
+      Vec2 v;
+    } cvt;
+    cvt.v = __floats2bfloat162_rn(a, b);
+    return cvt.u;
+  }
+};
+
+template <>
+struct TypeTraits<__half> {
+  using Vec2 = __half2;
+
+  __device__ __forceinline__ static float to_float(__half v) {
+    return __half2float(v);
+  }
+  __device__ __forceinline__ static __half from_float(float v) {
+    return __float2half_rn(v);
+  }
+  __device__ __forceinline__ static float2 unpack2(uint32_t u) {
+    union {
+      uint32_t u;
+      Vec2 v;
+    } cvt;
+    cvt.u = u;
+    return __half22float2(cvt.v);
+  }
+  __device__ __forceinline__ static uint32_t pack2(float a, float b) {
+    union {
+      uint32_t u;
+      Vec2 v;
+    } cvt;
+    cvt.v = __floats2half2_rn(a, b);
+    return cvt.u;
+  }
+};
+
+template <typename T>
+__device__ __forceinline__ void unpack_u4_to_f8(uint4 v, float (&out)[kVec]) {
+  float2 const f0 = TypeTraits<T>::unpack2(v.x);
+  float2 const f1 = TypeTraits<T>::unpack2(v.y);
+  float2 const f2 = TypeTraits<T>::unpack2(v.z);
+  float2 const f3 = TypeTraits<T>::unpack2(v.w);
+  out[0] = f0.x;
+  out[1] = f0.y;
+  out[2] = f1.x;
+  out[3] = f1.y;
+  out[4] = f2.x;
+  out[5] = f2.y;
+  out[6] = f3.x;
+  out[7] = f3.y;
+}
+
+template <typename T>
+__device__ __forceinline__ uint4 pack_f8_to_u4(float const (&in)[kVec]) {
+  uint4 out;
+  out.x = TypeTraits<T>::pack2(in[0], in[1]);
+  out.y = TypeTraits<T>::pack2(in[2], in[3]);
+  out.z = TypeTraits<T>::pack2(in[4], in[5]);
+  out.w = TypeTraits<T>::pack2(in[6], in[7]);
+  return out;
+}
+
+__device__ __forceinline__ float warp_reduce_sum(float val) {
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    val += VLLM_SHFL_XOR_SYNC(val, off);
+  }
+  return val;
+}
+
+inline bool is_aligned_16(const void* ptr) {
+  return (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u;
+}
+
+// Match csrc/upstream/core/utils.hpp (VLLM_BATCH_INVARIANT=1) without static
+// caching so runtime / test env toggles take effect immediately.
+inline bool is_batch_invariant_env() {
+  const char* val = std::getenv("VLLM_BATCH_INVARIANT");
+  return val != nullptr && std::atoi(val) != 0;
+}
+
+// ============================================================================
+// Stage 1: Optional Post Step + FP32 Gate Projection & Sum-of-Squares Stats
+// ============================================================================
+// Grid: (ceil(num_tokens / kTileM), num_splits)
+// Block: kWarps * 32 threads
+//
+// Each CTA handles up to kTileM tokens sharing the same FP32 weight loads
+// (4x weight reuse for kTileM=4) over one split of K = 4 * hidden.
+// num_splits is 1, 2, or 4 * c_splits so every split aligns cleanly to iHC
+// channels with zero integer divisions in the inner loop.
+template <typename T, bool kHasPost, int kTileM, int kWarps>
+__launch_bounds__(kWarps * 32, 2) __global__ void ihc_stats_kernel(
+    T const* __restrict__ residual_in,
+    T const* __restrict__ x,
+    float const* __restrict__ post,
+    float const* __restrict__ weight,
+    T* __restrict__ residual_out,
+    float* __restrict__ partials,
+    int num_tokens,
+    int hidden,
+    int num_splits) {
+  constexpr int kBlock = kWarps * 32;
+  int const tile = static_cast<int>(blockIdx.x);
+  int const split = static_cast<int>(blockIdx.y);
+  int const tid = static_cast<int>(threadIdx.x);
+  int const warp = tid / 32;
+  int const lane = tid % 32;
+
+  int64_t const tok_base = static_cast<int64_t>(tile) * kTileM;
+  int64_t const k_total = static_cast<int64_t>(kHc) * hidden;
+  int const hidden_vecs = hidden / kVec;
+
+  // Map split index to [ch_lo, ch_hi) and [hv_lo, hv_hi).
+  int ch_lo = 0;
+  int ch_hi = kHc;
+  int hv_lo = 0;
+  int hv_hi = hidden_vecs;
+  if (num_splits == 2) {
+    ch_lo = split * 2;
+    ch_hi = ch_lo + 2;
+  } else if (num_splits >= kHc) {
+    int const c_splits = num_splits / kHc;
+    ch_lo = split / c_splits;
+    ch_hi = ch_lo + 1;
+    int const cs = split % c_splits;
+    int const hv_per_cs = (hidden_vecs + c_splits - 1) / c_splits;
+    hv_lo = cs * hv_per_cs;
+    int const end = hv_lo + hv_per_cs;
+    hv_hi = end < hidden_vecs ? end : hidden_vecs;
+  }
+
+  bool valid[kTileM];
+#pragma unroll
+  for (int t = 0; t < kTileM; ++t) {
+    valid[t] = (tok_base + t) < num_tokens;
+  }
+
+  float acc[kTileM][kNumMixes];
+  float sq[kTileM];
+#pragma unroll
+  for (int t = 0; t < kTileM; ++t) {
+    sq[t] = 0.0f;
+#pragma unroll
+    for (int n = 0; n < kNumMixes; ++n) {
+      acc[t][n] = 0.0f;
+    }
+  }
+
+  for (int ch = ch_lo; ch < ch_hi; ++ch) {
+    float gate[kTileM];
+    if constexpr (kHasPost) {
+#pragma unroll
+      for (int t = 0; t < kTileM; ++t) {
+        gate[t] = valid[t] ? post[(tok_base + t) * kHc + ch] : 0.0f;
+      }
+    }
+    int64_t const ch_off = static_cast<int64_t>(ch) * hidden;
+    for (int hv = hv_lo + tid; hv < hv_hi; hv += kBlock) {
+      int64_t const h = static_cast<int64_t>(hv) * kVec;
+      int64_t const k = ch_off + h;
+
+      float r[kTileM][kVec];
+#pragma unroll
+      for (int t = 0; t < kTileM; ++t) {
+        if (valid[t]) {
+          int64_t const res_idx = (tok_base + t) * k_total + k;
+          uint4 raw = *reinterpret_cast<uint4 const*>(residual_in + res_idx);
+          unpack_u4_to_f8<T>(raw, r[t]);
+          if constexpr (kHasPost) {
+            uint4 const x_raw = *reinterpret_cast<uint4 const*>(
+                x + (tok_base + t) * hidden + h);
+            float xv[kVec];
+            unpack_u4_to_f8<T>(x_raw, xv);
+#pragma unroll
+            for (int v = 0; v < kVec; ++v) {
+              r[t][v] = fmaf(gate[t], xv[v], r[t][v]);
+            }
+            raw = pack_f8_to_u4<T>(r[t]);
+            *reinterpret_cast<uint4*>(residual_out + res_idx) = raw;
+            // Statistics consume the exact BF16/FP16-rounded residual.
+            unpack_u4_to_f8<T>(raw, r[t]);
+          }
+#pragma unroll
+          for (int v = 0; v < kVec; ++v) {
+            sq[t] = fmaf(r[t][v], r[t][v], sq[t]);
+          }
+        }
+      }
+
+#pragma unroll
+      for (int n = 0; n < kNumMixes; ++n) {
+        float const* w_ptr = weight + static_cast<int64_t>(n) * k_total + k;
+        float4 const w0 = VLLM_LDG(reinterpret_cast<float4 const*>(w_ptr));
+        float4 const w1 = VLLM_LDG(reinterpret_cast<float4 const*>(w_ptr + 4));
+#pragma unroll
+        for (int t = 0; t < kTileM; ++t) {
+          if (valid[t]) {
+            float a = acc[t][n];
+            a = fmaf(r[t][0], w0.x, a);
+            a = fmaf(r[t][1], w0.y, a);
+            a = fmaf(r[t][2], w0.z, a);
+            a = fmaf(r[t][3], w0.w, a);
+            a = fmaf(r[t][4], w1.x, a);
+            a = fmaf(r[t][5], w1.y, a);
+            a = fmaf(r[t][6], w1.z, a);
+            a = fmaf(r[t][7], w1.w, a);
+            acc[t][n] = a;
+          }
+        }
+      }
+    }
+  }
+
+  __shared__ float s_part[kTileM][kNumStats][kWarps];
+#pragma unroll
+  for (int t = 0; t < kTileM; ++t) {
+#pragma unroll
+    for (int n = 0; n < kNumMixes; ++n) {
+      float const sum = warp_reduce_sum(acc[t][n]);
+      if (lane == 0) {
+        s_part[t][n][warp] = sum;
+      }
+    }
+    float const sq_sum = warp_reduce_sum(sq[t]);
+    if (lane == 0) {
+      s_part[t][kNumMixes][warp] = sq_sum;
+    }
+  }
+  __syncthreads();
+
+  if (tid < kTileM * kNumStats) {
+    int const t = tid / kNumStats;
+    int const stat = tid % kNumStats;
+    int64_t const tok = tok_base + t;
+    if (tok < num_tokens) {
+      float total = 0.0f;
+#pragma unroll
+      for (int w = 0; w < kWarps; ++w) {
+        total += s_part[t][stat][w];
+      }
+      partials[(tok * num_splits + split) * kNumStats + stat] = total;
+    }
+  }
+}
+
+// ============================================================================
+// FP8 E4M3FN Group-128 Quantization (DeepGEMM Packed UE8M0 Scale Layout)
+// ============================================================================
+// 16 consecutive lanes hold one 128-channel group (16 * 8 = 128 elements).
+// Matches upstream per_token_group_quant_8bit_packed_register_kernel bitwise:
+//   scale = 2^ceil(log2(max(amax / 448, 1e-10)))
+//   q = satfinite_e4m3fn(clamp(y / scale, -448, 448))
+//   scale_out[((group / 4) * scale_stride + tok) * 4 + (group % 4)] = exp
+template <typename T>
+__device__ __forceinline__ void quantize8_e4m3fn(
+    uint4 raw,
+    int lane,
+    int64_t tok,
+    int h,
+    uint8_t* __restrict__ fp8_out,
+    uint8_t* __restrict__ scale_out,
+    int scale_stride,
+    int hidden) {
+  float y[kVec];
+  unpack_u4_to_f8<T>(raw, y);
+  float amax = 1e-10f;
+#pragma unroll
+  for (int v = 0; v < kVec; ++v) {
+    amax = fmaxf(amax, fabsf(y[v]));
+  }
+  // Because fp8_out enforces hidden % 512 == 0, every active warp has all 32
+  // lanes active, and XOR with 8/4/2/1 stays strictly inside each 16-lane group.
+#pragma unroll
+  for (int off = 8; off > 0; off >>= 1) {
+    amax = fmaxf(amax, VLLM_SHFL_XOR_SYNC(amax, off));
+  }
+  uint32_t const bits =
+      __float_as_uint(fmaxf(__fdiv_rn(amax, kFp8Max), 1e-10f));
+  uint32_t const exp = ((bits >> 23) & 0xffu) + ((bits & 0x7fffffu) != 0u);
+  // An infinite amax gives UE8M0 byte 255. Preserve upstream's -Inf
+  // multiplier explicitly instead of wrapping the unsigned subtraction.
+  uint32_t const inv_bits = exp >= 255u ? 0xff800000u : (254u - exp) << 23;
+  float const inv = __uint_as_float(inv_bits);
+
+  union {
+    uint2 u2;
+    __hg_fp8x2_storage_t x2[kVec / 2];
+  } q;
+#pragma unroll
+  for (int v = 0; v < kVec / 2; ++v) {
+    float2 const f = make_float2(
+        fminf(fmaxf(y[2 * v] * inv, -kFp8Max), kFp8Max),
+        fminf(fmaxf(y[2 * v + 1] * inv, -kFp8Max), kFp8Max));
+    q.x2[v] = __hg_cvt_float2_to_fp8x2(f, __HG_SATFINITE, __HG_E4M3);
+  }
+  *reinterpret_cast<uint2*>(fp8_out + tok * hidden + h) = q.u2;
+
+  if ((lane & 15) == 0) {
+    int const group = h / kQuantGroup;
+    scale_out[((group / 4) * static_cast<int64_t>(scale_stride) + tok) * 4 +
+              (group % 4)] = static_cast<uint8_t>(exp);
+  }
+}
+
+// ============================================================================
+// Stage 2: Gates + Gated Channel Reduction + Optional RMSNorm + Optional FP8
+// ============================================================================
+// Grid: num_tokens CTAs (1 CTA per token), Block: 256 threads (8 warps)
+template <typename T, bool kFuseNorm, bool kRoundBeforeNorm, bool kFp8Out>
+__launch_bounds__(kFinishBlock, 2) __global__ void ihc_finish_kernel(
+    T const* __restrict__ residual,
+    float const* __restrict__ partials,
+    float const* __restrict__ hc_scale,
+    float const* __restrict__ hc_base,
+    T const* __restrict__ norm_weight,
+    float* __restrict__ post_out,
+    T* __restrict__ hidden_out,
+    uint8_t* __restrict__ fp8_out,
+    uint8_t* __restrict__ scale_out,
+    int scale_stride,
+    int num_tokens,
+    int hidden,
+    int num_splits,
+    float magnitude,
+    float hc_eps,
+    float rms_eps,
+    float variance_eps) {
+  int64_t const tok = static_cast<int64_t>(blockIdx.x);
+  int const tid = static_cast<int>(threadIdx.x);
+  int const warp = tid / 32;
+  int const lane = tid % 32;
+  int64_t const k_total = static_cast<int64_t>(kHc) * hidden;
+
+  __shared__ float s_stat[kNumStats];
+  __shared__ float s_pre[kHc];
+  __shared__ float s_red[kFinishWarps];
+
+  if (num_splits == 1) {
+    if (tid < kNumStats) {
+      s_stat[tid] = partials[tok * kNumStats + tid];
+    }
+  } else {
+    // 16 threads per statistic across warps 0..4 (10 groups; group 9 idles
+    // while participating uniformly in warp shuffles).
+    if (warp < (kNumStats * kStatGroup + 31) / 32) {
+      int const stat = tid / kStatGroup;
+      int const lane16 = tid % kStatGroup;
+      float v = 0.0f;
+      if (stat < kNumStats) {
+        float const* row_part = partials + tok * num_splits * kNumStats;
+        for (int s = lane16; s < num_splits; s += kStatGroup) {
+          v += row_part[s * kNumStats + stat];
+        }
+      }
+#pragma unroll
+      for (int off = kStatGroup / 2; off > 0; off >>= 1) {
+        v += VLLM_SHFL_XOR_SYNC(v, off);
+      }
+      if (stat < kNumStats && lane16 == 0) {
+        s_stat[stat] = v;
+      }
+    }
+  }
+  __syncthreads();
+
+  if (tid < kHc) {
+    float const rstd =
+        rsqrtf(s_stat[kNumMixes] / static_cast<float>(k_total) + rms_eps);
+    float const pre_logit = s_stat[tid] * rstd * hc_scale[0] + hc_base[tid];
+    s_pre[tid] = 1.0f / (1.0f + expf(-pre_logit)) + hc_eps;
+    float const post_logit =
+        s_stat[kHc + tid] * rstd * hc_scale[1] + hc_base[kHc + tid];
+    post_out[tok * kHc + tid] =
+        magnitude * (1.0f / (1.0f + expf(-post_logit))) + hc_eps;
+  }
+  __syncthreads();
+
+  float row[kMaxRowIters][kVec];
+  float sumsq = 0.0f;
+#pragma unroll
+  for (int it = 0; it < kMaxRowIters; ++it) {
+    int const h = (it * kFinishBlock + tid) * kVec;
+    if (h >= hidden) {
+      break;
+    }
+#pragma unroll
+    for (int v = 0; v < kVec; ++v) {
+      row[it][v] = 0.0f;
+    }
+#pragma unroll
+    for (int j = 0; j < kHc; ++j) {
+      uint4 const raw = *reinterpret_cast<uint4 const*>(
+          residual + tok * k_total + j * static_cast<int64_t>(hidden) + h);
+      float r[kVec];
+      unpack_u4_to_f8<T>(raw, r);
+      float const p = s_pre[j];
+#pragma unroll
+      for (int v = 0; v < kVec; ++v) {
+        if constexpr (kRoundBeforeNorm) {
+          row[it][v] = __fadd_rn(row[it][v], __fmul_rn(p, r[v]));
+        } else {
+          row[it][v] = fmaf(p, r[v], row[it][v]);
+        }
+      }
+    }
+#pragma unroll
+    for (int v = 0; v < kVec; ++v) {
+      if constexpr (kRoundBeforeNorm) {
+        row[it][v] =
+            TypeTraits<T>::to_float(TypeTraits<T>::from_float(row[it][v]));
+      }
+      if constexpr (kFuseNorm) {
+        sumsq = fmaf(row[it][v], row[it][v], sumsq);
+      }
+    }
+  }
+
+  float rnorm = 1.0f;
+  if constexpr (kFuseNorm) {
+    sumsq = warp_reduce_sum(sumsq);
+    if (lane == 0) {
+      s_red[warp] = sumsq;
+    }
+    __syncthreads();
+    float total = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kFinishWarps; ++w) {
+      total += s_red[w];
+    }
+    rnorm = rsqrtf(total / static_cast<float>(hidden) + variance_eps);
+  }
+
+#pragma unroll
+  for (int it = 0; it < kMaxRowIters; ++it) {
+    int const h = (it * kFinishBlock + tid) * kVec;
+    if (h >= hidden) {
+      break;
+    }
+    if constexpr (kFuseNorm) {
+      float nw[kVec];
+      unpack_u4_to_f8<T>(*reinterpret_cast<uint4 const*>(norm_weight + h), nw);
+#pragma unroll
+      for (int v = 0; v < kVec; ++v) {
+        row[it][v] = row[it][v] * rnorm * nw[v];
+      }
+    }
+    uint4 const out = pack_f8_to_u4<T>(row[it]);
+    *reinterpret_cast<uint4*>(hidden_out + tok * hidden + h) = out;
+    if constexpr (kFp8Out) {
+      quantize8_e4m3fn<T>(out, lane, tok, h, fp8_out, scale_out, scale_stride,
+                          hidden);
+    }
+  }
+
+  // Zero TMA padding tail rows [num_tokens, scale_stride) in the packed scale
+  // buffer so downstream DeepGEMM TMA loads observe clean zeros.
+  if constexpr (kFp8Out) {
+    if (tok == num_tokens - 1 && tid < (hidden / 512)) {
+      uint32_t* scale_u32 = reinterpret_cast<uint32_t*>(scale_out);
+      for (int pad_tok = num_tokens; pad_tok < scale_stride; ++pad_tok) {
+        scale_u32[static_cast<int64_t>(tid) * scale_stride + pad_tok] = 0u;
+      }
+    }
+  }
+}
+
+template <typename T>
+int dispatch_typed(
+    hggcStream_t stream,
+    const void* residual_in,
+    const void* x,
+    const float* post,
+    const float* weight,
+    const float* hc_scale,
+    const float* hc_base,
+    const void* norm_weight,
+    void* residual_out,
+    float* post_out,
+    void* hidden_out,
+    uint8_t* fp8_out,
+    uint8_t* fp8_scale_out,
+    float* partials_buf,
+    int num_splits,
+    int scale_stride,
+    int num_tokens,
+    int hidden,
+    float magnitude,
+    float hc_eps,
+    float rms_eps,
+    float variance_eps,
+    bool round_before_norm,
+    bool fp8_out_enabled) {
+  bool const has_post = (x != nullptr);
+  bool const fuse_norm = (norm_weight != nullptr);
+
+  auto const* res_in_t = static_cast<T const*>(residual_in);
+  auto const* x_t = static_cast<T const*>(x);
+  auto* res_out_t = static_cast<T*>(residual_out);
+  auto const* norm_w_t = static_cast<T const*>(norm_weight);
+  auto* hidden_out_t = static_cast<T*>(hidden_out);
+
+  // Stage 1: stats + optional post step.
+  // Under VLLM_BATCH_INVARIANT=1, always use the kWarps=4 / kTileM=4 launch
+  // configuration (with num_splits=1) so every batch size shares an identical
+  // floating-point reduction tree.
+  if (!is_batch_invariant_env() && num_tokens <= 3) {
+    constexpr int kTileM = 1;
+    constexpr int kWarps = 2;
+    dim3 const grid(num_tokens, num_splits);
+    dim3 const block(kWarps * 32);
+    if (has_post) {
+      ihc_stats_kernel<T, true, kTileM, kWarps><<<grid, block, 0, stream>>>(
+          res_in_t, x_t, post, weight, res_out_t, partials_buf, num_tokens,
+          hidden, num_splits);
+    } else {
+      ihc_stats_kernel<T, false, kTileM, kWarps><<<grid, block, 0, stream>>>(
+          res_in_t, nullptr, nullptr, weight, nullptr, partials_buf, num_tokens,
+          hidden, num_splits);
+    }
+  } else {
+    constexpr int kTileM = 4;
+    constexpr int kWarps = 4;
+    dim3 const grid(1 + (num_tokens - 1) / kTileM, num_splits);
+    dim3 const block(kWarps * 32);
+    if (has_post) {
+      ihc_stats_kernel<T, true, kTileM, kWarps><<<grid, block, 0, stream>>>(
+          res_in_t, x_t, post, weight, res_out_t, partials_buf, num_tokens,
+          hidden, num_splits);
+    } else {
+      ihc_stats_kernel<T, false, kTileM, kWarps><<<grid, block, 0, stream>>>(
+          res_in_t, nullptr, nullptr, weight, nullptr, partials_buf, num_tokens,
+          hidden, num_splits);
+    }
+  }
+  hggcError_t err = hggcGetLastError();
+  if (err != hggcSuccess) {
+    set_hggc_error("ihc_stats_kernel launch failed", err);
+    return PPU_HY_V4_IHC_ERR_RUNTIME;
+  }
+
+  // Stage 2: gates + gated reduction + optional RMSNorm + optional FP8 quant.
+  T const* finish_res = has_post ? res_out_t : res_in_t;
+  dim3 const finish_grid(num_tokens);
+  dim3 const finish_block(kFinishBlock);
+
+#define LAUNCH_FINISH(FUSE_NORM, ROUND_BEFORE, FP8_OUT)                      \
+  ihc_finish_kernel<T, FUSE_NORM, ROUND_BEFORE, FP8_OUT>                     \
+      <<<finish_grid, finish_block, 0, stream>>>(                            \
+          finish_res, partials_buf, hc_scale, hc_base, norm_w_t, post_out,   \
+          hidden_out_t, fp8_out, fp8_scale_out, scale_stride, num_tokens,    \
+          hidden, num_splits, magnitude, hc_eps, rms_eps, variance_eps)
+
+  int const mode = (fuse_norm ? 4 : 0) | (round_before_norm ? 2 : 0) |
+                   (fp8_out_enabled ? 1 : 0);
+  switch (mode) {
+    case 0:
+      LAUNCH_FINISH(false, false, false);
+      break;
+    case 1:
+      LAUNCH_FINISH(false, false, true);
+      break;
+    case 2:
+      LAUNCH_FINISH(false, true, false);
+      break;
+    case 3:
+      LAUNCH_FINISH(false, true, true);
+      break;
+    case 4:
+      LAUNCH_FINISH(true, false, false);
+      break;
+    case 5:
+      LAUNCH_FINISH(true, false, true);
+      break;
+    case 6:
+      LAUNCH_FINISH(true, true, false);
+      break;
+    case 7:
+      LAUNCH_FINISH(true, true, true);
+      break;
+    default:
+      break;
+  }
+#undef LAUNCH_FINISH
+
+  err = hggcGetLastError();
+  if (err != hggcSuccess) {
+    set_hggc_error("ihc_finish_kernel launch failed", err);
+    return PPU_HY_V4_IHC_ERR_RUNTIME;
+  }
+  return PPU_HY_V4_IHC_OK;
+}
+
+}  // namespace
+
+extern "C" {
+
+int ppu_hy_v4_ihc_choose_splits(int num_tokens, int hidden) {
+  if (num_tokens <= 0 || hidden <= 0 || (hidden % 64) != 0 ||
+      hidden > PPU_HY_V4_IHC_MAX_HIDDEN) {
+    return 0;
+  }
+  if (is_batch_invariant_env()) {
+    return 1;
+  }
+  int const hidden_vecs = hidden / kVec;
+  if (num_tokens <= 3) {
+    // kTileM = 1, 64 threads/CTA: maximize parallelism across SMs.
+    int c_splits = hidden_vecs / 64;
+    if (c_splits < 1) c_splits = 1;
+    if (c_splits > 16) c_splits = 16;
+    if (c_splits > hidden_vecs) c_splits = hidden_vecs;
+    return kHc * c_splits;
+  }
+
+  // kTileM = 4, 128 threads/CTA: target ~128 CTAs total while keeping
+  // each split >= 128 vectors and minimizing partial traffic at large M.
+  int const m_tiles = 1 + (num_tokens - 1) / 4;
+  if (m_tiles >= 128) {
+    return 1;
+  }
+  if (m_tiles >= 64) {
+    return (hidden_vecs >= 128) ? 2 : 1;
+  }
+  int const max_c_splits =
+      (hidden_vecs / 128) > 16 ? 16 : ((hidden_vecs / 128) < 1 ? 1 : (hidden_vecs / 128));
+  int want_splits = (128 + m_tiles - 1) / m_tiles;
+  if (want_splits <= 2) {
+    return (hidden_vecs >= 128) ? 2 : 1;
+  }
+  int c_splits = (want_splits + kHc - 1) / kHc;
+  if (c_splits < 1) c_splits = 1;
+  if (c_splits > max_c_splits) c_splits = max_c_splits;
+  return kHc * c_splits;
+}
+
+int ppu_hy_v4_ihc_boundary_launch(
+    int device_id,
+    void* stream,
+    const void* residual_in,
+    const void* x,
+    const float* post,
+    const float* weight,
+    const float* hc_scale,
+    const float* hc_base,
+    const void* norm_weight,
+    void* residual_out,
+    float* post_out,
+    void* hidden_out,
+    uint8_t* fp8_out,
+    uint8_t* fp8_scale_out,
+    float* partials_buf,
+    int num_splits,
+    int scale_stride,
+    int num_tokens,
+    int hidden,
+    float magnitude,
+    float hc_eps,
+    float rms_eps,
+    float variance_eps,
+    int round_before_norm,
+    int fp8_out_enabled,
+    int dtype) {
+  set_last_error(nullptr);
+
+  if (num_tokens < 0 || hidden <= 0 || (hidden % 64) != 0 ||
+      hidden > PPU_HY_V4_IHC_MAX_HIDDEN) {
+    set_last_error(
+        "hy_v4_ihc_boundary: hidden must be a positive multiple of 64 and <= 8192");
+    return PPU_HY_V4_IHC_ERR_INVALID_ARG;
+  }
+  bool const has_post = (x != nullptr);
+  if (has_post != (post != nullptr)) {
+    set_last_error("hy_v4_ihc_boundary: x and post must both be set or null");
+    return PPU_HY_V4_IHC_ERR_INVALID_ARG;
+  }
+  if (fp8_out_enabled && (hidden % 512) != 0) {
+    set_last_error("hy_v4_ihc_boundary: fp8_out requires hidden % 512 == 0");
+    return PPU_HY_V4_IHC_ERR_INVALID_ARG;
+  }
+  if (dtype != PPU_HY_V4_IHC_DTYPE_BF16 && dtype != PPU_HY_V4_IHC_DTYPE_FP16) {
+    set_last_error("hy_v4_ihc_boundary: unsupported activation dtype");
+    return PPU_HY_V4_IHC_ERR_UNSUPPORTED;
+  }
+  if (num_tokens == 0) {
+    return PPU_HY_V4_IHC_OK;
+  }
+  if (has_post && residual_out == nullptr) {
+    set_last_error("hy_v4_ihc_boundary: residual_out is null with post step");
+    return PPU_HY_V4_IHC_ERR_INVALID_ARG;
+  }
+  if (residual_in == nullptr || weight == nullptr || hc_scale == nullptr ||
+      hc_base == nullptr || post_out == nullptr || hidden_out == nullptr ||
+      partials_buf == nullptr) {
+    set_last_error("hy_v4_ihc_boundary: required tensor pointer is null");
+    return PPU_HY_V4_IHC_ERR_INVALID_ARG;
+  }
+  if (fp8_out_enabled) {
+    if (fp8_out == nullptr || fp8_scale_out == nullptr ||
+        scale_stride < num_tokens || scale_stride % 4 != 0) {
+      set_last_error("hy_v4_ihc_boundary: invalid fp8 output buffers");
+      return PPU_HY_V4_IHC_ERR_INVALID_ARG;
+    }
+  }
+  if (!(num_splits == 1 || num_splits == 2 ||
+        (num_splits >= kHc && (num_splits % kHc) == 0 &&
+         (num_splits / kHc) <= (hidden / kVec)))) {
+    set_last_error("hy_v4_ihc_boundary: invalid num_splits");
+    return PPU_HY_V4_IHC_ERR_INVALID_ARG;
+  }
+  if (!is_aligned_16(residual_in) || !is_aligned_16(weight) ||
+      !is_aligned_16(hc_scale) || !is_aligned_16(hc_base) ||
+      !is_aligned_16(hidden_out) || !is_aligned_16(post_out) ||
+      !is_aligned_16(partials_buf) ||
+      (fp8_out_enabled &&
+       (!is_aligned_16(fp8_out) || !is_aligned_16(fp8_scale_out))) ||
+      (has_post && (!is_aligned_16(x) || !is_aligned_16(post) ||
+                    !is_aligned_16(residual_out))) ||
+      (norm_weight != nullptr && !is_aligned_16(norm_weight))) {
+    set_last_error("hy_v4_ihc_boundary: tensors must be 16-byte aligned");
+    return PPU_HY_V4_IHC_ERR_INVALID_ARG;
+  }
+
+  DeviceGuard dev_guard(device_id);
+  if (dev_guard.err != hggcSuccess) {
+    set_hggc_error("hggcSetDevice failed", dev_guard.err);
+    return PPU_HY_V4_IHC_ERR_RUNTIME;
+  }
+
+  hggcStream_t hggc_stream = reinterpret_cast<hggcStream_t>(stream);
+  if (dtype == PPU_HY_V4_IHC_DTYPE_BF16) {
+    return dispatch_typed<__ppu_bfloat16>(
+        hggc_stream, residual_in, x, post, weight, hc_scale, hc_base,
+        norm_weight, residual_out, post_out, hidden_out, fp8_out, fp8_scale_out,
+        partials_buf, num_splits, scale_stride, num_tokens, hidden, magnitude,
+        hc_eps, rms_eps, variance_eps, round_before_norm != 0,
+        fp8_out_enabled != 0);
+  }
+  return dispatch_typed<__half>(
+      hggc_stream, residual_in, x, post, weight, hc_scale, hc_base,
+      norm_weight, residual_out, post_out, hidden_out, fp8_out, fp8_scale_out,
+      partials_buf, num_splits, scale_stride, num_tokens, hidden, magnitude,
+      hc_eps, rms_eps, variance_eps, round_before_norm != 0,
+      fp8_out_enabled != 0);
+}
+
+const char* ppu_hy_v4_ihc_last_error(void) { return g_last_err; }
+
+}  // extern "C"

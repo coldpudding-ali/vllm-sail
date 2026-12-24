@@ -392,7 +392,11 @@ class NightlyController(Controller):
         recipe_cases = _split_output_cases(select_outputs.get("recipe_models", ""))
         recipe_result = needs.get("recipe", {}).get("result")
         failure = {
-            "select": "Case selection failed",
+            "select": (
+                "Runtime image validation failed"
+                if select_outputs.get("image_outcome") == "failure"
+                else "Case selection failed"
+            ),
             "build": "Wheel build failed",
         }
         setup_failed = False

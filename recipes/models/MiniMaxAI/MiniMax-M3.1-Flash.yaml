@@ -207,6 +207,208 @@ presets:
       VLLM_HOST_IP: "{kv_ip}"
       VLLM_DISAGGREGATION_MODE: decode
     hardware_overrides: *pd_hardware
+  # TEP8 inherits TP8, EP and channelwise FP8 MegaMoE. Prefill uses its own
+  # engine because the MegaMoE workspace scales with the token budget.
+  TEP_prefill_only:
+    hardware: zhenwu_m890
+    variants: [default]
+    select: &perf_target
+      features:
+        tool_calling: false
+        reasoning: false
+        spec_decoding: false
+    args:
+      - --language-model-only
+      - --no-enable-eplb
+      # Leave space for the FP32 output comparisons in bench forward.
+      - --gpu-memory-utilization=0.70
+      - --max-model-len=102656
+      - --max-num-batched-tokens=102400
+      - --max-num-seqs=1
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "prefill_bs1_q2048=2048",
+      --case, "prefill_bs1_q4096=4096",
+      --case, "prefill_bs1_q16384=16384",
+      --case, "prefill_bs1_q32768=32768",
+      --case, "prefill_bs1_q65536=65536",
+      --case, "prefill_bs1_q102400=102400",
+      --output-json, forward.json
+    ]
+  TEP_decode_only: &tep_decode_only
+    hardware: zhenwu_m890
+    variants: [default]
+    select: *perf_target
+    args:
+      - --language-model-only
+      - --no-enable-eplb
+      - --max-model-len=132352
+      - --max-num-batched-tokens=4096
+      - --max-num-seqs=33
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "decode_bs1_ctx32k=1@32769",
+      --case, "decode_bs8_ctx32k=8*1@32769",
+      --case, "decode_bs32_ctx32k=32*1@32769",
+      --case, "decode_bs1_ctx128k=1@131073",
+      --case, "decode_bs8_ctx128k=8*1@131073",
+      --output-json, forward.json
+    ]
+  TEP_mixed:
+    <<: *tep_decode_only
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "mixed_bs1_ctx32k=2048,1@32769",
+      --case, "mixed_bs8_ctx32k=2048,8*1@32769",
+      --case, "mixed_bs32_ctx32k=2048,32*1@32769",
+      --case, "mixed_bs1_ctx128k=2048,1@131073",
+      --case, "mixed_bs8_ctx128k=2048,8*1@131073",
+      --output-json, forward.json
+    ]
+  # Probe both sides of the MSA planner's 32-token short-query threshold.
+  TEP_cached:
+    <<: *tep_decode_only
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "cached_bs1_ctx32k_q32=32@32800",
+      --case, "cached_bs1_ctx32k_q33=33@32801",
+      --case, "cached_bs1_ctx32k_q256=256@33024",
+      --case, "cached_bs1_ctx128k_q32=32@131104",
+      --case, "cached_bs1_ctx128k_q256=256@131328",
+      --output-json, forward.json
+    ]
+  TEP_chunked:
+    <<: *tep_decode_only
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "chunked_bs1_ctx32k_q1024=1024@33792c",
+      --case, "chunked_bs1_ctx128k_q1024=1024@132096c",
+      --output-json, forward.json
+    ]
+  # At a prefix offset of 124, DSpark's eight target tokens span two KV pages.
+  TEP_verify:
+    <<: *tep_decode_only
+    select: &perf_verify
+      features:
+        tool_calling: false
+        reasoning: false
+        spec_decoding: dspark
+    args:
+      - --language-model-only
+      - --no-enable-eplb
+      - --max-model-len=132352
+      - --max-num-batched-tokens=256
+      - --max-num-seqs=32
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --exclude-drafter, --iters, "20", --samples, "5",
+      --case, "verify_bs1_ctx32k=8@32776:7",
+      --case, "verify_bs8_ctx32k=8*8@32776:7",
+      --case, "verify_bs32_ctx32k=32*8@32776:7",
+      --case, "verify_bs1_ctx32k_plus124=8@32900:7",
+      --case, "verify_bs1_ctx128k=8@131080:7",
+      --case, "verify_bs8_ctx128k=8*8@131080:7",
+      --output-json, forward.json
+    ]
+  # DEP inherits EP but replaces TP8 and MegaMoE with DP8 and DeepEP.
+  # Shapes are per rank. Case names use the total batch across eight ranks.
+  DEP_prefill_only: &dep_prefill_only
+    hardware: zhenwu_m890
+    variants: [default]
+    select: *perf_target
+    remove_args:
+      - --tensor-parallel-size
+      - --moe-backend
+    env: *decode_env
+    args:
+      - --language-model-only
+      - --data-parallel-size=8
+      - --all2all-backend=deepep_low_latency
+      - --max-model-len=132352
+      - --max-num-batched-tokens=2048
+      - --max-num-seqs=17
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "prefill_bs8_q1024=1024",
+      --case, "prefill_bs16_q512=2*512",
+      --case, "prefill_bs32_q256=4*256",
+      --case, "prefill_bs8_q2048=2048",
+      --case, "prefill_bs16_q1024=2*1024",
+      --case, "prefill_bs32_q512=4*512",
+      --output-json, forward.json
+    ]
+  DEP_decode_only:
+    <<: *dep_prefill_only
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "decode_bs8_ctx32k=1@32769",
+      --case, "decode_bs32_ctx32k=4*1@32769",
+      --case, "decode_bs128_ctx32k=16*1@32769",
+      --case, "decode_bs8_ctx128k=1@131073",
+      --case, "decode_bs32_ctx128k=4*1@131073",
+      --output-json, forward.json
+    ]
+  DEP_mixed:
+    <<: *dep_prefill_only
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "mixed_bs8_ctx32k=512,1@32769",
+      --case, "mixed_bs32_ctx32k=512,4*1@32769",
+      --case, "mixed_bs128_ctx32k=512,16*1@32769",
+      --case, "mixed_bs8_ctx128k=512,1@131073",
+      --case, "mixed_bs32_ctx128k=512,4*1@131073",
+      --output-json, forward.json
+    ]
+  DEP_cached:
+    <<: *dep_prefill_only
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "cached_bs8_ctx32k_q32=32@32800",
+      --case, "cached_bs8_ctx32k_q33=33@32801",
+      --case, "cached_bs8_ctx32k_q256=256@33024",
+      --case, "cached_bs8_ctx128k_q32=32@131104",
+      --case, "cached_bs8_ctx128k_q256=256@131328",
+      --output-json, forward.json
+    ]
+  DEP_chunked:
+    <<: *dep_prefill_only
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "chunked_bs8_ctx32k_q512=512@33280c",
+      --case, "chunked_bs8_ctx128k_q512=512@131584c",
+      --output-json, forward.json
+    ]
+  DEP_verify:
+    <<: *dep_prefill_only
+    select: *perf_verify
+    args:
+      - --language-model-only
+      - --data-parallel-size=8
+      - --all2all-backend=deepep_low_latency
+      - --max-model-len=132352
+      - --max-num-batched-tokens=256
+      - --max-num-seqs=16
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --exclude-drafter, --iters, "20", --samples, "5",
+      --case, "verify_bs8_ctx32k=8@32776:7",
+      --case, "verify_bs32_ctx32k=4*8@32776:7",
+      --case, "verify_bs128_ctx32k=16*8@32776:7",
+      --case, "verify_bs8_ctx32k_plus124=8@32900:7",
+      --case, "verify_bs8_ctx128k=8@131080:7",
+      --case, "verify_bs32_ctx128k=4*8@131080:7",
+      --output-json, forward.json
+    ]
 notes: >-
   For TP8 prefill with a 32768-token batch budget, use prefill on Zhenwu M890
   (FP8) and tp8 on Zhenwu 810E (W8A8 INT8). Both the M890 baseline and

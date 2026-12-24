@@ -1,0 +1,20 @@
+{
+  "metrics": {
+    "decode_bs128_ctx32k": {
+      "median_us": 62177.265625
+    },
+    "decode_bs32_ctx128k": {
+      "median_us": 110264.4765625
+    },
+    "decode_bs32_ctx32k": {
+      "median_us": 53096.9140625
+    },
+    "decode_bs8_ctx128k": {
+      "median_us": 108611.03125
+    },
+    "decode_bs8_ctx32k": {
+      "median_us": 45864.9609375
+    }
+  },
+  "schema_version": 1
+}

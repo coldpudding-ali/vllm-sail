@@ -53,7 +53,9 @@ def _preset(name, shape):
             f"probe={shape}",
         ],
     }
-    if name.startswith("DEP_"):
+    if name.startswith("TEP_"):
+        preset["args"].append("--enable-expert-parallel")
+    elif name.startswith("DEP_"):
         preset["remove_args"] = ["--tensor-parallel-size"]
         preset["args"] += [
             "--data-parallel-size=8",
@@ -68,7 +70,7 @@ def doc(recipe):
     doc = recipe._load_yaml(ROOT / RECIPE)
     doc["presets"] = {
         f"{mode}_{scenario}": _preset(f"{mode}_{scenario}", shape)
-        for mode in ("TP", "DEP")
+        for mode in ("TP", "TEP", "DEP")
         for scenario, shape in SHAPES.items()
     }
     return doc
@@ -105,6 +107,7 @@ def test_all_parallel_scenarios_and_case_order(recipe, doc):
         ("TP_chunked", "1@32769c", "Invalid forward request"),
         ("DEP_verify", "6@32774:4", "Invalid forward request"),
         ("TP_verify", "7@32775:6", "draft token limit"),
+        ("TEP_verify", "8@32776:7", "draft token limit"),
         ("TP_mixed", "512,33*1@32769", "max-num-seqs"),
         ("DEP_mixed", "4096,1@32769", "max-num-batched-tokens"),
         ("TP_cached", "2048@133120", "max-model-len"),
@@ -145,6 +148,9 @@ def test_verify_requires_speculative_config(recipe, doc):
     "name,remove,add",
     [
         ("TP_decode_only", None, "--enable-expert-parallel"),
+        ("TEP_decode_only", "--enable-expert-parallel", None),
+        ("TEP_mixed", None, "--tensor-parallel-size=1"),
+        ("TEP_verify", None, "--no-enable-expert-parallel"),
         ("DEP_verify", None, "--decode-context-parallel-size=2"),
         ("DEP_prefill_only", "--enable-expert-parallel", None),
         ("DEP_mixed", "--all2all-backend=deepep_low_latency", None),
@@ -158,6 +164,15 @@ def test_reject_inconsistent_topology(recipe, doc, name, remove, add):
     if add:
         args.append(add)
     with pytest.raises(recipe.ValidationError):
+        recipe.validate_serving_recipe_structure(doc, context="example")
+
+
+@pytest.mark.parametrize(
+    "flag", ["--data-parallel-size=2", "--pipeline-parallel-size=2"]
+)
+def test_tep_requires_one_tensor_parallel_group(recipe, doc, flag):
+    doc["presets"]["TEP_cached"]["args"] += ["--tensor-parallel-size=4", flag]
+    with pytest.raises(recipe.ValidationError, match="TEP requires TP"):
         recipe.validate_serving_recipe_structure(doc, context="example")
 
 

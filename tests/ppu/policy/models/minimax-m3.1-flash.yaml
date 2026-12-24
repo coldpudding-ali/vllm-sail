@@ -8,6 +8,21 @@ accuracy_gate:
   golden_source: framework_repo
   save_per_question: true
 tiers:
+  light_perf:
+    group_by_topology: true
+    presets:
+      - TEP_prefill_only
+      - TEP_decode_only
+      - TEP_mixed
+      - TEP_cached
+      - TEP_chunked
+      - TEP_verify
+      - DEP_prefill_only
+      - DEP_decode_only
+      - DEP_mixed
+      - DEP_cached
+      - DEP_chunked
+      - DEP_verify
   fast_sanity:
     dummy_weights: true
     layer_override: auto

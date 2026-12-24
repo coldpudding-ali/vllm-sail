@@ -20,11 +20,13 @@ device_sources = [
   "csrc/plugin/step5/step5_dsa_selector_v2_sm80_1024.hg",
   "csrc/plugin/lora/punica_ppu.hg",
   "csrc/plugin/lora/punica_gather_scatter.hg",
+  "csrc/plugin/hy_v4/hy_v4_ihc_boundary.hg",
 ]
 bindings = [
   "csrc/plugin/ppu_bindings.cpp",
   "csrc/plugin/step5/step5_dsa_selector_v2_bindings.cpp",
   "csrc/plugin/lora/punica_ops.cpp",
+  "csrc/plugin/hy_v4/hy_v4_ihc_boundary_ops.cpp",
 ]
 
 [[extension]]

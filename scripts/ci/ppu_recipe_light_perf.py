@@ -341,8 +341,61 @@ def baseline_chip(resolved, devices):
     return chip
 
 
+def _channelwise_fp8(group):
+    weights = group.get("weights") or {}
+    inputs = group.get("input_activations") or {}
+    return (
+        weights.get("type") == inputs.get("type") == "float"
+        and weights.get("num_bits") == inputs.get("num_bits") == 8
+        and weights.get("strategy") == "channel"
+        and inputs.get("strategy") == "token"
+        and inputs.get("dynamic") is True
+    )
+
+
 def verify_checkpoint_precision(resolved, checkpoint):
-    """Check the V4.1 export and return its SWA prefix replay window."""
+    """Check the mounted export and return its bounded prefix replay window."""
+    if resolved["model_id"] == "zai-org/GLM-5.3-Flash":
+        config = json.loads((checkpoint / "config.json").read_text())
+        text = config.get("text_config") or {}
+        quant = (
+            config.get("quantization_config") or text.get("quantization_config") or {}
+        )
+        if (
+            resolved["precision"] != "mxfp4"
+            or config.get("model_type") != "glm5_next"
+            or quant.get("quant_method") != "mxfp4"
+            or not quant.get("fp8_channelwise_layers")
+            or text.get("index_kpool") != 4
+            or text.get("index_topk") != 2048
+            or (text.get("layer_types") or []).count("linear_attention") != 34
+            or (text.get("layer_types") or []).count("deepseek_sparse_attention") != 11
+        ):
+            raise ValueError(
+                "Expected a GLM-5.3-Flash MXFP4-FP8 checkpoint with KDA and K-pool"
+            )
+        return 0
+    if resolved["model_id"] == "MiniMaxAI/MiniMax-M3.1-Flash":
+        config = json.loads((checkpoint / "config.json").read_text())
+        text = config.get("text_config") or {}
+        sparse = text.get("sparse_attention_config") or {}
+        quant = (
+            config.get("quantization_config") or text.get("quantization_config") or {}
+        )
+        groups = quant.get("config_groups") or {}
+        if (
+            resolved["precision"] != "fp8"
+            or config.get("model_type") != "minimax_m3_vl"
+            or text.get("num_hidden_layers") != 60
+            or sparse.get("sparse_block_size") != 128
+            or sparse.get("sparse_topk_blocks") != 16
+            or quant.get("quant_method") != "compressed-tensors"
+            or not any(_channelwise_fp8(group) for group in groups.values())
+        ):
+            raise ValueError(
+                "Expected a MiniMax-M3.1-Flash channelwise FP8 checkpoint with MSA"
+            )
+        return 0
     if resolved["model_id"] != "deepseek-ai/DeepSeek-V4.1-Flash":
         return 0
     from vllm_sail.models.deepseek_v41.config import is_w8a8_int8_export
@@ -879,7 +932,7 @@ def _grouped_summary(private, report, expected, capture):
     for preset, names in expected.items():
         if (
             not re.fullmatch(
-                r"(TP|DEP)_(prefill_only|decode_only|mixed|cached|chunked|verify)",
+                r"(TP|TEP|DEP)_(prefill_only|decode_only|mixed|cached|chunked|verify)",
                 preset,
             )
             or not isinstance(names, list)

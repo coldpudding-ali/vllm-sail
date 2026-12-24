@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import base64
 import hashlib
 import io
 import json
@@ -10,6 +11,8 @@ from urllib.request import ProxyHandler
 import pytest
 
 from scripts.ci import ppu_ci_images as images
+from scripts.ci import ppu_pr_image
+from scripts.ci.ppu_ci_command import Rejected
 
 REPO = "registry.example/team/runtime"
 CONFIG = {"schema": 1, "runtime_image": REPO + ":v0.34.0-build"}
@@ -27,6 +30,141 @@ def isolate_image_environment(monkeypatch):
         pytest.fail("Unexpected registry lookup")
 
     monkeypatch.setattr(images, "build_opener", no_network)
+
+
+@pytest.fixture
+def pr_image(monkeypatch):
+    from tests.ut.test_ppu_ci_command import (
+        BLOB,
+        CHANGED,
+        OLD,
+        PR,
+        ROOT,
+        SHA,
+        add_tree,
+        executor_setup,
+        tree_entry,
+        tree_payload,
+    )
+
+    monkeypatch.setattr(images, "load_ci_images", lambda: CONFIG)
+    config = {"schema": 1, "runtime_image": REPO + ":candidate"}
+    lock = {
+        "tag": "candidate",
+        "reference_sha256": hashlib.sha256(
+            config["runtime_image"].encode()
+        ).hexdigest(),
+        "digest": DIGEST,
+    }
+
+    def select(
+        *,
+        paths=(ppu_pr_image.CONFIG, ppu_pr_image.LOCK),
+        mode="100644",
+        base="main",
+        head=SHA,
+        large=False,
+        changed=True,
+    ):
+        control, gh, _ = executor_setup()
+        pr = {
+            **PR,
+            "base": {**PR["base"], "ref": base, "sha": OLD},
+            "changed_files": 301 if large else len(paths),
+        }
+        gh.add("GET", ROOT + "/pulls/7", pr)
+        gh.page("/pulls/7/files", [{"filename": path} for path in paths])
+        entries = [
+            tree_entry(ppu_pr_image.CONFIG, oid=BLOB, mode=mode),
+            tree_entry(ppu_pr_image.LOCK, oid=CHANGED),
+        ]
+        add_tree(gh, SHA, tree_payload(entries))
+        if large:
+            ancestor = "d" * 40
+            gh.add(
+                "GET",
+                ROOT + f"/compare/{OLD}...{SHA}",
+                {"merge_base_commit": {"sha": ancestor}},
+                params={"per_page": 1},
+            )
+            add_tree(gh, ancestor, tree_payload([] if changed else entries))
+        for oid, value in ((BLOB, config), (CHANGED, lock)):
+            raw = json.dumps(value).encode()
+            gh.add(
+                "GET",
+                ROOT + f"/git/blobs/{oid}",
+                {
+                    "encoding": "base64",
+                    "size": len(raw),
+                    "content": base64.b64encode(raw).decode(),
+                },
+            )
+        return ppu_pr_image.select_digest(control, "7", head)
+
+    return select, config, lock
+
+
+def test_pr_image_selection_uses_only_explicit_changes(pr_image, monkeypatch):
+    select, _, _ = pr_image
+    calls = registry(monkeypatch)
+    assert select() == DIGEST
+    assert select(paths=[ppu_pr_image.LOCK]) == DIGEST
+    assert select(large=True) == DIGEST
+    assert [request.full_url for request, _ in calls] == [
+        "https://registry.example/v2/team/runtime/manifests/candidate"
+    ] * 3
+    assert select(paths=["vllm_sail/platform.py"]) == ""
+    assert select(base="releases/v0.34.0") == ""
+    assert select(large=True, changed=False) == ""
+    assert len(calls) == 3
+
+
+def test_explicit_pin_overrides_old_tag_lock_without_registry(pr_image):
+    select, config, lock = pr_image
+    pin = "sha256:" + "7" * 64
+    assert pin != lock["digest"]
+    config["runtime_image"] = REPO + "@" + pin
+    assert select(paths=[ppu_pr_image.CONFIG]) == pin
+    assert images.select_recipe_image(config, {}) == {
+        "image": config["runtime_image"],
+        "digest": "@" + pin,
+    }
+
+
+def test_pr_image_rejects_well_formed_but_stale_lock(pr_image, monkeypatch):
+    select, _, lock = pr_image
+    lock["digest"] = "sha256:" + "e" * 64
+    calls = registry(monkeypatch)
+    with pytest.raises(Rejected, match="Invalid PR runtime image"):
+        select(paths=[ppu_pr_image.LOCK])
+    assert len(calls) == 1
+
+
+def test_pr_image_registry_failure_does_not_fall_back_or_leak(pr_image, monkeypatch):
+    select, _, _ = pr_image
+    registry(monkeypatch, error=URLError("private registry details"))
+    with pytest.raises(Rejected, match="Invalid PR runtime image") as exc:
+        select()
+    assert "private registry details" not in str(exc.value)
+
+
+@pytest.mark.parametrize("field", ["tag", "reference_sha256", "digest"])
+def test_pr_image_invalid_lock_fails_closed(pr_image, field):
+    select, _, lock = pr_image
+    lock[field] = "invalid"
+    with pytest.raises(Rejected, match="Invalid PR runtime image"):
+        select()
+
+
+def test_pr_image_rejects_stale_head_symlink_and_foreign_repository(pr_image):
+    select, config, _ = pr_image
+    with pytest.raises(Rejected, match="head changed"):
+        select(head="e" * 40)
+    with pytest.raises(Rejected, match="Invalid PR runtime image"):
+        select(mode="120000")
+    config["runtime_image"] = REPO + "-other@" + DIGEST
+    with pytest.raises(Rejected, match="Invalid PR runtime image"):
+        select()
 
 
 def registry(
@@ -171,11 +309,14 @@ def test_default_versioned_tag_is_pinned(env, monkeypatch):
 
 def test_checked_in_default_uses_verified_digest_without_registry():
     config = images.load_ci_images()
-    lock = json.loads(
-        images.Path(images.__file__)
-        .with_name("ppu_recipe_default_image.lock.json")
-        .read_text()
-    )
+    image = config["runtime_image"]
+    if "@" in image:
+        digest = image.split("@", 1)[1]
+    else:
+        lock = images.Path(images.__file__).with_name(
+            "ppu_recipe_default_image.lock.json"
+        )
+        digest = json.loads(lock.read_text())["digest"]
     # The old host workflow exported the reviewed main config over any ambient
     # default image. Neither a stale default tag nor an unused override repo
     # may cause a private registry read for a no-input Nightly run.
@@ -186,8 +327,8 @@ def test_checked_in_default_uses_verified_digest_without_registry():
             "PPU_CI_RUNTIME_IMAGE_REPO": "other.example/unused",
         },
     ) == {
-        "image": images._image_repo(config["runtime_image"]) + "@" + lock["digest"],
-        "digest": "@" + lock["digest"],
+        "image": images._image_repo(image) + "@" + digest,
+        "digest": "@" + digest,
     }
 
 

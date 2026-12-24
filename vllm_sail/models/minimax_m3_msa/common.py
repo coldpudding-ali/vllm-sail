@@ -51,7 +51,7 @@ def plan_device(t: torch.Tensor) -> int:
 class PlanWorkspacePool:
     """Private ``fmha_sail_plan`` workspace for one metadata builder.
 
-    ``fmha_sail_plan`` slices all of a plan's metadata (per-request lens and
+    The legacy planner slices all of a plan's metadata (per-request lens and
     offsets, page indptr, tile worklists) out of a single process-wide buffer
     per device and only ever grows it. This plugin keeps two plans alive at
     once -- the indexer's OnlyScore plan and the sparse attend plan -- and vLLM
@@ -59,7 +59,8 @@ class PlanWorkspacePool:
     overwrites the first one's lengths in place; the indexer then walks its K
     pages with the attend plan's segment lens and leaves its score buffer
     (intermittent illegal memory access). Each builder hands the planner its
-    own buffer to keep the plans independent.
+    own buffer to keep the plans independent. Eager CSR prefill allocates
+    its own metadata and skips this pool.
 
     Sizes come from ``allocate_graph_workspace``, the library's own bound for
     ``batch`` rows of ``max_qo_len`` tokens. Fed the step's real batch it

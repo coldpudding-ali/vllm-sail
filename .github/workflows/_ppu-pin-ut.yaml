@@ -3,6 +3,10 @@ name: PPU pin unit tests
 on:
   workflow_call:
     inputs:
+      image_digest:
+        description: Validated PR runtime digest in the trusted repository
+        type: string
+        default: ""
       pr_mode:
         type: boolean
         default: false
@@ -165,6 +169,7 @@ jobs:
         uses: actions/github-script@v7
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PR_IMAGE_DIGEST: ${{ inputs.image_digest }}
         with:
           retries: 3
           script: |
@@ -192,7 +197,7 @@ jobs:
             if (keys !== 'runtime_image,schema' || parsed.schema !== 1 || typeof parsed.runtime_image !== 'string') {
               throw new Error('Invalid schema in scripts/ci/ppu_ci_images.json');
             }
-            const image = parsed.runtime_image;
+            let image = parsed.runtime_image;
             const validHost = (hostPort) => {
               let host = hostPort;
               let hasPort = false;
@@ -227,6 +232,12 @@ jobs:
             }
             if (!ok) {
               throw new Error('Invalid runtime_image in scripts/ci/ppu_ci_images.json');
+            }
+            const digest = process.env.PR_IMAGE_DIGEST;
+            if (digest) {
+              if (!/^sha256:[0-9a-f]{64}$/.test(digest)) throw new Error('Invalid PR image digest');
+              const end = image.includes('@') ? image.indexOf('@') : image.lastIndexOf(':');
+              image = image.slice(0, end) + '@' + digest;
             }
             core.exportVariable('PPU_CI_RUNTIME_IMAGE', image);
             core.setOutput('image', image);

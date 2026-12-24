@@ -179,6 +179,211 @@ presets:
         env:
           VLLM_ENGINE_READY_TIMEOUT_S: "6000"
           VLLM_PROCESS_GROUP_TIMEOUT_M: "60"
+  # GLM's short prefill skips sparse scoring up to index_topk (2048).
+  TP_prefill_only:
+    variants: [default]
+    hardware: zhenwu_m890
+    select: &perf_target
+      features:
+        tool_calling: false
+        reasoning: false
+        spec_decoding: false
+    args:
+      - --kv-cache-dtype=bfloat16
+      - --gpu-memory-utilization=0.90
+      - --max-model-len=65792
+      - --max-num-batched-tokens=65536
+      - --max-num-seqs=1
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "prefill_bs1_q2048=2048",
+      --case, "prefill_bs1_q4096=4096",
+      --case, "prefill_bs1_q16384=16384",
+      --case, "prefill_bs1_q32768=32768",
+      --case, "prefill_bs1_q65536=65536",
+      --output-json, forward.json
+    ]
+  # One TP2 engine covers decode, mixed, cached and chunked requests.
+  # The extra three prefix tokens make the decode complete a four-token K-pool.
+  TP_decode_only: &tp_decode_only
+    variants: [default]
+    hardware: zhenwu_m890
+    select: *perf_target
+    args:
+      - --kv-cache-dtype=bfloat16
+      - --gpu-memory-utilization=0.90
+      - --max-model-len=132352
+      - --max-num-batched-tokens=4096
+      - --max-num-seqs=33
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "decode_bs1_ctx32k=1@32769",
+      --case, "decode_bs8_ctx32k=8*1@32769",
+      --case, "decode_bs32_ctx32k=32*1@32769",
+      --case, "decode_bs1_ctx32k_plus3=1@32772",
+      --case, "decode_bs1_ctx128k=1@131073",
+      --case, "decode_bs8_ctx128k=8*1@131073",
+      --output-json, forward.json
+    ]
+  TP_mixed:
+    <<: *tp_decode_only
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "mixed_bs1_ctx32k=2048,1@32769",
+      --case, "mixed_bs8_ctx32k=2048,8*1@32769",
+      --case, "mixed_bs32_ctx32k=2048,32*1@32769",
+      --case, "mixed_bs1_ctx128k=2048,1@131073",
+      --case, "mixed_bs8_ctx128k=2048,8*1@131073",
+      --output-json, forward.json
+    ]
+  TP_cached:
+    <<: *tp_decode_only
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "cached_bs1_ctx32k_q256=256@33024",
+      --case, "cached_bs1_ctx128k_q256=256@131328",
+      --output-json, forward.json
+    ]
+  TP_chunked:
+    <<: *tp_decode_only
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "chunked_bs1_ctx32k_q1024=1024@33792c",
+      --case, "chunked_bs1_ctx128k_q1024=1024@132096c",
+      --output-json, forward.json
+    ]
+  # MTP2 verifies three tokens. The +2 prefix offset crosses a K-pool boundary.
+  TP_verify:
+    variants: [default]
+    hardware: zhenwu_m890
+    select: &perf_verify
+      features:
+        tool_calling: false
+        reasoning: false
+        spec_decoding: mtp
+    args:
+      - --kv-cache-dtype=bfloat16
+      - --gpu-memory-utilization=0.90
+      - --max-model-len=132352
+      - --max-num-batched-tokens=256
+      - --max-num-seqs=32
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --exclude-drafter, --iters, "20", --samples, "5",
+      --case, "verify_bs1_ctx32k=3@32771:2",
+      --case, "verify_bs8_ctx32k=8*3@32771:2",
+      --case, "verify_bs32_ctx32k=32*3@32771:2",
+      --case, "verify_bs1_ctx32k_plus2=3@32773:2",
+      --case, "verify_bs1_ctx128k=3@131075:2",
+      --case, "verify_bs8_ctx128k=8*3@131075:2",
+      --output-json, forward.json
+    ]
+  # DEP8 shapes are per rank. Case names count requests across all eight ranks.
+  DEP_prefill_only: &dep_prefill_only
+    variants: [default]
+    hardware: zhenwu_m890
+    topology:
+      kind: single_node
+      nodes: 1
+      devices_per_node: 8
+    select: *perf_target
+    remove_args:
+      - --tensor-parallel-size
+    args:
+      - --data-parallel-size=8
+      - --enable-expert-parallel
+      - --all2all-backend=deepep_low_latency
+      - --kv-cache-dtype=bfloat16
+      - --gpu-memory-utilization=0.95
+      - --max-model-len=132352
+      - --max-num-batched-tokens=1024
+      - --max-num-seqs=17
+    env:
+      VLLM_ENGINE_READY_TIMEOUT_S: "6000"
+      VLLM_PROCESS_GROUP_TIMEOUT_M: "60"
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "prefill_bs8_q1024=1024",
+      --case, "prefill_bs16_q512=2*512",
+      --case, "prefill_bs32_q256=4*256",
+      --output-json, forward.json
+    ]
+  DEP_decode_only:
+    <<: *dep_prefill_only
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "decode_bs8_ctx32k=1@32769",
+      --case, "decode_bs32_ctx32k=4*1@32769",
+      --case, "decode_bs128_ctx32k=16*1@32769",
+      --case, "decode_bs8_ctx32k_plus3=1@32772",
+      --case, "decode_bs8_ctx128k=1@131073",
+      --case, "decode_bs32_ctx128k=4*1@131073",
+      --case, "decode_bs128_ctx128k=16*1@131073",
+      --output-json, forward.json
+    ]
+  DEP_mixed:
+    <<: *dep_prefill_only
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "mixed_bs8_ctx32k=512,1@32769",
+      --case, "mixed_bs32_ctx32k=512,4*1@32769",
+      --case, "mixed_bs128_ctx32k=512,16*1@32769",
+      --case, "mixed_bs8_ctx128k=512,1@131073",
+      --case, "mixed_bs32_ctx128k=512,4*1@131073",
+      --case, "mixed_bs128_ctx128k=512,16*1@131073",
+      --output-json, forward.json
+    ]
+  DEP_cached:
+    <<: *dep_prefill_only
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "cached_bs8_ctx32k_q256=256@33024",
+      --case, "cached_bs8_ctx128k_q256=256@131328",
+      --output-json, forward.json
+    ]
+  DEP_chunked:
+    <<: *dep_prefill_only
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "chunked_bs8_ctx32k_q512=512@33280c",
+      --case, "chunked_bs8_ctx128k_q512=512@131584c",
+      --output-json, forward.json
+    ]
+  DEP_verify:
+    <<: *dep_prefill_only
+    select: *perf_verify
+    args:
+      - --data-parallel-size=8
+      - --enable-expert-parallel
+      - --all2all-backend=deepep_low_latency
+      - --kv-cache-dtype=bfloat16
+      # Leave room for bench forward to snapshot mutable state before graph capture.
+      - --gpu-memory-utilization=0.90
+      - --max-model-len=132352
+      - --max-num-batched-tokens=256
+      - --max-num-seqs=16
+    command: [
+      vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
+      --routing, zipf, --exclude-sampler, --exclude-drafter, --iters, "20", --samples, "5",
+      --case, "verify_bs8_ctx32k=3@32771:2",
+      --case, "verify_bs32_ctx32k=4*3@32771:2",
+      --case, "verify_bs128_ctx32k=16*3@32771:2",
+      --case, "verify_bs8_ctx32k_plus2=3@32773:2",
+      --case, "verify_bs8_ctx128k=3@131075:2",
+      --case, "verify_bs32_ctx128k=4*3@131075:2",
+      --case, "verify_bs128_ctx128k=16*3@131075:2",
+      --output-json, forward.json
+    ]
 notes: >-
   Default baseline preserves the 2-card Zhenwu M890 MXFP4 TP2 policy. Static
   catalog entries add M890 FP8 (TP4), Zhenwu 810E w8a8_int8 (TP16), standard

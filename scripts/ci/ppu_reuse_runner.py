@@ -354,7 +354,16 @@ def _transfer_evidence(store, base, peer, cards, *, send):
 
 
 def run_shard(
-    shard, plan_id, source, upstream, dest, timeout, deadline=0, check_cancelled=None
+    shard,
+    plan_id,
+    source,
+    upstream,
+    dest,
+    timeout,
+    deadline=0,
+    check_cancelled=None,
+    *,
+    test_budget=0,
 ):
     nodes = shard["nodes"]
     node_rank, store = (
@@ -370,17 +379,22 @@ def run_shard(
         "runner_started": int(os.environ.get("REUSE_RUNNER_EPOCH", 0)),
         "dispatched": int(os.environ.get("REUSE_DISPATCH_EPOCH", 0)),
         "runtime_started": int(os.environ.get("REUSE_RUNTIME_EPOCH", 0)),
-        "started": int(time.time()),
     }
     output = dest / f"report-{shard['id']}.json"
     ok = True
     with tempfile.TemporaryDirectory(prefix="reuse-tests-") as tmp:
         work = Path(tmp)
         prepare_view(upstream, work)
+        # Start once per shard, after setup. Earlier dispatchers may also
+        # supply an absolute deadline, which must still be respected.
+        report["started"] = int(time.time())
+        end = time.monotonic() + test_budget if test_budget else None
         for index, file in enumerate(shard["files"]):
             budget = min(timeout, deadline - time.time()) if deadline else timeout
+            if end is not None:
+                budget = min(budget, end - time.monotonic())
             if budget <= 0:
-                raise TimeoutError("Upstream reuse budget exhausted")
+                raise TimeoutError(f"{shard['id']}: upstream reuse budget exhausted")
             prefix = f"{plan_id}/{shard['id']}/{index}"
             peer_failed = (
                 partial(store.check, [f"{prefix}/failed"])
@@ -398,6 +412,9 @@ def run_shard(
                 peer_failed,
                 check_cancelled,
             )
+            if row["status"] == "timeout":
+                limit = "shard budget" if budget < timeout else "file timeout"
+                row["reason"] = f"{limit} reached after {budget:.2f}s for this file"
             if store is not None:
                 base = dest / f"{shard['id']}-{index}"
                 cards = shard["cards_per_node"]
@@ -431,6 +448,10 @@ def run_shard(
                 store.set(f"{prefix}/done", "1")
                 for rank in range(1, nodes):
                     store.get(f"{prefix}/ack/{rank}")
+            # The last file has no next iteration to catch an overrun during
+            # process cleanup or distributed receipt collection.
+            if row["status"] == "passed" and end is not None and time.monotonic() > end:
+                row.update(status="timeout", reason=f"shard exceeded {test_budget}s")
             ok &= row["status"] == "passed"
             report["files"].append(row)
             report["finished"] = int(time.time())

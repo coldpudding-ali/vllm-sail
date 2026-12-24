@@ -228,6 +228,27 @@ def test_merge_only_identical_arguments_and_split_evidence(bench):
     assert all(r["status"] == "captured" for r in summary["presets"].values())
 
 
+@pytest.mark.parametrize("capture", [True, False])
+def test_tep_group_has_its_own_baseline_and_public_verdict(bench, capture):
+    bench.args.presets = "TEP_decode_only"
+    bench.args.capture_baseline = capture
+    bench.presets["TEP_decode_only"] = ["--case", "small=1@64"]
+    if not capture:
+        bench.baseline.mkdir(parents=True)
+        bench.runner.write_json(
+            bench.baseline / "example-tep-decode-only-light-perf.json",
+            {"schema_version": 1, "metrics": {"small": {"median_us": 100}}},
+        )
+    assert bench.runner.run_grouped(bench.args) == 0
+    report = read(bench, "summary.json")
+    assert report["status"] == ("captured" if capture else "pass")
+    expected = {"TEP_decode_only": ["small"]}
+    assert (
+        bench.runner._grouped_summary(bench.args.results_dir, report, expected, capture)
+        == report
+    )
+
+
 def test_environment_changes_split_launches(bench):
     bench.overrides["TP_decode_only"] = {"server_env": {"VLLM_LOGGING_LEVEL": "INFO"}}
     assert bench.runner.run_grouped(bench.args) == 0

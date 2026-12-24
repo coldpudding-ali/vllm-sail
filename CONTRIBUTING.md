@@ -143,6 +143,21 @@ remains required. The main Nightly schedule and bot dispatches of `recipe:all`
 targeting `main` run every module with wheels from that run. Prebuilt runs
 skip reuse.
 
+For PRs targeting the default branch, `/ci run` and `/ci run nightly` use the
+workflow's default runtime image unless the PR changes
+`scripts/ci/ppu_ci_images.json` or `scripts/ci/ppu_recipe_default_image.lock.json`.
+To test a new tag, keep the same image repository and update both files.
+Set the lock's `tag`, `reference_sha256` (SHA-256 of the full tagged reference
+without a trailing newline) and `digest` (the registry manifest digest).
+The trusted workflow checks the tag against the registry manifest and runs
+the selected tests by digest. An unreachable registry or mismatched lock
+fails validation. To pin a digest directly, change only `runtime_image` to
+`<same-repository>@sha256:<64-hex>`. PR CI and Nightly use that digest
+without a registry lookup. The existing tag lock can stay unchanged.
+Changes to either image file or the PR image selector run all
+upstream reuse modules. Other PRs and scheduled Nightly runs keep their
+defaults until the change merges.
+
 Dispatch PPU debug (`ppu-debug.yaml`) to rerun pin UT and/or model tests on
 existing builds.
 

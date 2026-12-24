@@ -148,6 +148,8 @@ presets:
       - --case
       - prefill_16k=16384
       - --case
+      - prefill_32k=32768
+      - --case
       - prefill_64k=65536
       - --case
       - prefill_100k=102400
@@ -194,7 +196,9 @@ presets:
       vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
       --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
       --case, "cached_bs1_ctx32k=1024@33792",
+      --case, "cached_bs1_ctx32k_q256=256@33024",
       --case, "cached_bs1_ctx128k=1024@132096",
+      --case, "cached_bs1_ctx128k_q256=256@131328",
       --output-json, forward.json
     ]
   TP_chunked:
@@ -291,7 +295,9 @@ presets:
       vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
       --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
       --case, "cached_bs8_ctx32k=512@33280",
+      --case, "cached_bs8_ctx32k_q256=256@33024",
       --case, "cached_bs8_ctx128k=512@131584",
+      --case, "cached_bs8_ctx128k_q256=256@131328",
       --output-json, forward.json
     ]
   DEP_chunked:
