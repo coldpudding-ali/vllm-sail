@@ -99,6 +99,8 @@ def build_mega_moe_experts(
         raise ValueError("GLM PPU MegaMoE does not support EPLB or redundant experts.")
     if parallel.enable_dbo or parallel.ubatch_size > 1:
         raise ValueError("GLM PPU MegaMoE requires serial microbatches.")
+    if getattr(parallel, "expert_placement_strategy", "linear") != "linear":
+        raise ValueError("GLM PPU MegaMoE requires linear expert placement.")
     if (config.n_group or 1) > 1 or (config.topk_group or 1) > 1:
         raise ValueError("GLM PPU MegaMoE requires one expert group.")
     if config.scoring_func != "sigmoid" or config.topk_method != "noaux_tc":

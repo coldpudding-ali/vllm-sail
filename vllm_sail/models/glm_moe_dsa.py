@@ -61,8 +61,6 @@ class GlmDsaMegaMoE(nn.Module):
             raise ValueError(
                 "GLM DSA MegaMoE routing geometry does not match the checkpoint."
             )
-        if vllm_config.parallel_config.expert_placement_strategy != "linear":
-            raise ValueError("GLM DSA MegaMoE requires linear expert placement.")
         self.gate = gate
         self.shared_experts = shared_experts
         self.tp_size = get_tensor_model_parallel_world_size()

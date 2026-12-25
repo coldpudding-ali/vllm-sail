@@ -208,17 +208,35 @@ def test_shared_tp_reduction_excludes_routed_output(runner, sp):
         ("top_k", 4, "geometry"),
         ("reduce_results", False, "reduced"),
         ("fuse_shared_experts", True, "separate"),
-        (
-            "vllm_config",
-            NS(parallel_config=NS(expert_placement_strategy="round_robin")),
-            "linear",
-        ),
     ],
 )
 def test_dsa_rejects_incompatible_factory_arguments(runner, key, value, match):
     cls, kwargs, calls = runner
     kwargs[key] = value
     with pytest.raises(ValueError, match=match):
+        cls(**kwargs)
+    assert not calls
+
+
+def test_dsa_rejects_non_linear_placement_through_common_builder(runner, modules):
+    # The runner stubs the builder, so exercise the real common guard here.
+    _, kwargs, calls = runner
+    modules(
+        "vllm_sail.models.glm_mega_moe",
+        build_mega_moe_experts=load_patch(COMMON).build_mega_moe_experts,
+    )
+    cls = load_patch(RUNNER).GlmDsaMegaMoE
+    kwargs["vllm_config"] = NS(
+        parallel_config=NS(
+            enable_expert_parallel=True,
+            enable_eplb=False,
+            eplb_config=NS(num_redundant_experts=0),
+            enable_dbo=False,
+            ubatch_size=1,
+            expert_placement_strategy="round_robin",
+        )
+    )
+    with pytest.raises(ValueError, match="linear expert placement"):
         cls(**kwargs)
     assert not calls
 

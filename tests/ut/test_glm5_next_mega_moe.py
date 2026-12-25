@@ -373,6 +373,24 @@ def test_initialize_rejects_unsupported_runtime(
     assert not calls and not hasattr(owner, "experts")
 
 
+def test_initialize_rejects_non_linear_expert_placement(initialization):
+    initialize, owner, vllm_config, config, calls = initialization
+    vllm_config.parallel_config.expert_placement_strategy = "round_robin"
+    with pytest.raises(ValueError, match="linear expert placement"):
+        initialize(
+            owner, vllm_config, config, quant_config("int"), "model.layers.2.mlp"
+        )
+    assert not calls and not hasattr(owner, "experts")
+
+
+def test_initialize_accepts_linear_expert_placement(initialization):
+    initialize, owner, vllm_config, config, calls = initialization
+    vllm_config.parallel_config.expert_placement_strategy = "linear"
+    initialize(owner, vllm_config, config, quant_config("int"), "model.layers.2.mlp")
+    assert len(calls) == 1
+    assert owner.experts.weight_format == MEGA_MOE_INT8_CHANNELWISE
+
+
 @pytest.mark.parametrize(
     "count,top_k,allowed",
     [(8, 8, True), (32, 16, True), (8, 9, False), (32, 17, False)],
