@@ -92,7 +92,8 @@ struct Utils {
     hggcFuncSetAttribute(FUNC, hggcFuncAttributeMaxDynamicSharedMemorySize, VAL)
 #else
   #define VLLM_DevFuncAttribute_SET_MaxDynamicSharedMemorySize(FUNC, VAL) \
-    hipFuncSetAttribute(FUNC, hipFuncAttributeMaxDynamicSharedMemorySize, VAL)
+    hipFuncSetAttribute((const void*)(FUNC),                              \
+                        hipFuncAttributeMaxDynamicSharedMemorySize, VAL)
 #endif
 
 // FP8 quant kernels convert two values per saturating `cvt`, see

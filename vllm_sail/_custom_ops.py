@@ -86,6 +86,7 @@ def _register_ppu_hy_v4_ihc_fake() -> bool:
             variance_eps,
             round_before_norm,
             fp8_out=False,
+            post_eps=None,
         ):
             num_tokens, hc_mult, hidden = residual.shape
             if not _ihc_shape_supported(hc_mult, hidden, fp8_out):
@@ -634,6 +635,7 @@ def hy_v4_ihc_boundary(
     variance_eps: float,
     round_before_norm: bool = False,
     fp8_out: bool = False,
+    post_eps: float | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -655,6 +657,7 @@ def hy_v4_ihc_boundary(
         variance_eps,
         round_before_norm,
         fp8_out,
+        post_eps,
     )
     return (
         residual_out if x is not None else residual,

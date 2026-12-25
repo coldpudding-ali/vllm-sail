@@ -272,6 +272,7 @@ def test_real_warmup_keeps_applicable_work_and_guards_msa(
         "deep_gemm_warmup": ["deep_gemm_warmup"],
         "flashinfer_autotune_cache": [
             "flashinfer_autotune_skip_ops",
+            "linear_kernels",
             "get_flashinfer_mm_encoder_autotune_config",
             "resolve_flashinfer_autotune_v2_root",
             "resolve_rank_flashinfer_autotune_file",
@@ -290,6 +291,7 @@ def test_real_warmup_keeps_applicable_work_and_guards_msa(
         "replayssm_warmup": ["replayssm_autotune_warmup", "replayssm_lifecycle_warmup"],
         "rocm_mxfp4_indexer_warmup": ["rocm_mxfp4_indexer_warmup"],
         "triton_autotune": ["triton_autotune"],
+        "triton_moe_warmup": ["triton_moe_warmup"],
         "watermark_sample_warmup": ["watermark_sample_warmup"],
     }
     for name, names in imports.items():
@@ -365,6 +367,7 @@ def test_real_warmup_keeps_applicable_work_and_guards_msa(
         ("kimi_k3_triton_warmup", "kimi"),
         ("watermark_sample_warmup", "watermark"),
         ("qwen4_exp_qsa_triton_warmup", "qsa"),
+        ("triton_moe_warmup", "moe"),
         ("_warmup_gemm_rs_ar", "gemm_rs_ar"),
         ("flashinfer_sparse_mla_decode_autotune_warmup", "sparse_decode"),
         ("deepseek_v4_sparse_mla_attention_warmup", "dsv4"),
@@ -439,7 +442,7 @@ def test_real_warmup_keeps_applicable_work_and_guards_msa(
         expected += ["registry", "triton"]
     expected += ["qwen", "vl", "replayssm_lifecycle"]
     if jit:
-        expected += ["kimi", "watermark", "qsa"]
+        expected += ["kimi", "watermark", "qsa", "moe"]
     expected += ["gemm_rs_ar"]
     if not ppu:
         expected += ["skinny", "legacy"]

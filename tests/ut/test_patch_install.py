@@ -238,7 +238,7 @@ def test_is_ppu_true_for_the_ppu_platform(installed_patches) -> None:
     """PPUPlatform's identity predicates -- the core of decision D1.
 
     Importing vllm_sail.platform pulls in vllm.platforms.cuda, which imports
-    vLLM's compiled `_C_stable_libtorch` extension. A pure-source vLLM checkout
+    vLLM's compiled `_C` extension. A pure-source vLLM checkout
     does not have it, so skip rather than fail: the absence is an environment
     property, not a defect in this plugin.
     """

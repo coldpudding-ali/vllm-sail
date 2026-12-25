@@ -34,10 +34,10 @@ def test_schema_only_prefill_ops_and_native_ihc_dispatch(
 
     custom = modules(
         "vllm._custom_ops",
-        hy_v4_ihc_boundary_supported=lambda mult, size: (
+        ihc_boundary_supported=lambda mult, size: (
             mult == 4 and size % 64 == 0 and size <= 8192
         ),
-        hy_v4_ihc_boundary=_upstream_ihc_boundary,
+        ihc_boundary=_upstream_ihc_boundary,
     )
     sail_ops = modules(
         "vllm_sail._custom_ops",
@@ -89,22 +89,20 @@ def test_schema_only_prefill_ops_and_native_ihc_dispatch(
         assert not provider.gdn_prefill_conv_supported(None, None, None, 64, 128)
 
         expected_ihc = native_ihc if ppu else True
-        assert custom.hy_v4_ihc_boundary_supported(4, 2048) is expected_ihc
-        assert custom.hy_v4_ihc_boundary_supported(4, 2816) is expected_ihc
-        assert custom.hy_v4_ihc_boundary_supported(4, 6144) is expected_ihc
-        assert not custom.hy_v4_ihc_boundary_supported(4, 2816, fp8_out=True)
-        assert (
-            custom.hy_v4_ihc_boundary_supported(4, 6144, fp8_out=True) is expected_ihc
-        )
-        assert not custom.hy_v4_ihc_boundary_supported(2, 2048)
-        assert not custom.hy_v4_ihc_boundary_supported(4, 2050)
-        assert not custom.hy_v4_ihc_boundary_supported(4, 8256)
+        assert custom.ihc_boundary_supported(4, 2048) is expected_ihc
+        assert custom.ihc_boundary_supported(4, 2816) is expected_ihc
+        assert custom.ihc_boundary_supported(4, 6144) is expected_ihc
+        assert not custom.ihc_boundary_supported(4, 2816, fp8_out=True)
+        assert custom.ihc_boundary_supported(4, 6144, fp8_out=True) is expected_ihc
+        assert not custom.ihc_boundary_supported(2, 2048)
+        assert not custom.ihc_boundary_supported(4, 2050)
+        assert not custom.ihc_boundary_supported(4, 8256)
 
         calls.clear()
-        out = custom.hy_v4_ihc_boundary(*dummy_args)
+        out = custom.ihc_boundary(*dummy_args, post_eps=0.0)
         if ppu and native_ihc:
             assert out[0] == "ppu_res"
-            assert calls == [("ppu", dummy_args)]
+            assert calls == [("ppu", (*dummy_args, 0.0))]
         else:
             assert out[0] == "upstream_res"
-            assert calls == [("upstream", dummy_args)]
+            assert calls == [("upstream", (*dummy_args, 0.0))]

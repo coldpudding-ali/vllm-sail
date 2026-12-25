@@ -60,6 +60,7 @@ _QUANTIZE_INPUT_CONSUMERS = tuple(
     )
 ) + (
     "vllm.model_executor.models.k2_horizon",
+    "vllm.model_executor.warmup.triton_moe_warmup",
     "vllm.models.deepseek_v32.nvidia.glm53_decode.moe",
 )
 

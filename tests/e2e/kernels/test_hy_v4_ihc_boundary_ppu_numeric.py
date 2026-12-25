@@ -135,6 +135,21 @@ def _make_inputs(
     return residual, x, post, weight, hc_scale, hc_base, norm_weight
 
 
+def test_post_eps_only_offsets_post_gates(ppu_ihc_ops):
+    args = (
+        *_make_inputs(8, 512, dtype=torch.bfloat16),
+        MAGNITUDE,
+        0.125,
+        RMS_EPS,
+        VARIANCE_EPS,
+    )
+    default = ppu_ihc_ops.hy_v4_ihc_boundary(*args)
+    explicit = ppu_ihc_ops.hy_v4_ihc_boundary(*args, post_eps=0.0)
+    torch.testing.assert_close(explicit[0], default[0])
+    torch.testing.assert_close(explicit[1], default[1])
+    torch.testing.assert_close(explicit[2], default[2] - 0.125)
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("num_tokens", [0, 1, 3, 8, 37, 256, 1024])
 @pytest.mark.parametrize("hidden_size", [512, 2816, 3072, 6144])
@@ -278,8 +293,12 @@ def test_hy_v4_ihc_boundary_batch_invariant_across_split_k_regimes(
             x_full[start:end].contiguous() if x_full is not None else None,
             post_full[start:end].contiguous() if post_full is not None else None,
         )
-        assert torch.equal(ref[0][start:end], sub[0]), f"residual mismatch [{start}:{end}]"
-        assert torch.equal(ref[1][start:end], sub[1]), f"hidden mismatch [{start}:{end}]"
+        assert torch.equal(ref[0][start:end], sub[0]), (
+            f"residual mismatch [{start}:{end}]"
+        )
+        assert torch.equal(ref[1][start:end], sub[1]), (
+            f"hidden mismatch [{start}:{end}]"
+        )
         assert torch.equal(ref[2][start:end], sub[2]), f"post mismatch [{start}:{end}]"
         if fp8_out:
             assert ref[3] is not None and sub[3] is not None

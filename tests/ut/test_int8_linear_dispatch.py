@@ -11,7 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from tests.support.source import function
+from tests.support.source import function, linear_support_base
 
 
 @pytest.fixture(params=["split", "legacy"])
@@ -242,7 +242,9 @@ def test_int8_initialization_uses_only_int8_registry(
     platform = SimpleNamespace(
         _enum="cuda",
         is_ppu=lambda: True,
-        get_device_capability=lambda: cap,
+        get_device_capability=lambda: SimpleNamespace(
+            to_int=lambda: cap[0] * 10 + cap[1]
+        ),
     )
     environment["current_platform"] = platform
     Int8Kernel = environment["PPUInt8ScaledMMLinearKernel"]
@@ -276,9 +278,16 @@ def test_int8_initialization_uses_only_int8_registry(
     )
     assert plan["int8"] == [Int8Kernel]
     upstream = upstream_source_root / "vllm/model_executor/kernels/linear/__init__.py"
+    base = linear_support_base(upstream_source_root)
+    for name in (
+        "is_supported_config",
+        "_supports_quant_scheme",
+        "executed_activation_key",
+    ):
+        monkeypatch.setattr(Int8Kernel, name, vars(base)[name], raising=False)
     supported = function(
         upstream,
-        "is_supported_and_can_implement_kernel",
+        "_first_usable_kernel",
         {
             "envs": SimpleNamespace(VLLM_DISABLED_KERNELS=()),
             "current_platform": platform,
@@ -295,9 +304,8 @@ def test_int8_initialization_uses_only_int8_registry(
         "choose_scaled_mm_linear_kernel",
         {
             "current_platform": platform,
-            "is_supported_and_can_implement_kernel": supported,
+            "_first_usable_kernel": supported,
             "_resolve_backend_kernels": resolve,
-            "_check_activation_fallback": lambda cls, key: None,
         },
     )
     init = function(

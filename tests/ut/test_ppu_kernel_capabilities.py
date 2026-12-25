@@ -225,10 +225,10 @@ def test_qwen35_real_budget_blocks_flashinfer_and_preserves_norm_fallback(
         compute = function(path, "fused_allreduce_gemma_rms_norm_quant", namespace)
         assert compute(hidden, residual, weight, 1e-6, scale, "fp8") is None
 
-        def norm_quant(value, skip, gamma, eps, actual_scale, nvfp4, write_y):
+        def norm_quant(value, skip, gamma, eps, actual_scale, key, write_y, layout):
             assert value is reduced and skip is residual and gamma is weight
             assert eps == 1e-6 and actual_scale is scale
-            assert nvfp4 == "fp8" and write_y
+            assert key == "fp8" and write_y and layout is None
             calls.append("norm_quant")
             return codes, None, normed
 
@@ -240,7 +240,8 @@ def test_qwen35_real_budget_blocks_flashinfer_and_preserves_norm_fallback(
             source / "models/qwen3_5/nvidia/model.py",
             "Qwen3_5RMSNorm.forward_fused",
             dict(
-                _norm_quant_key=lambda _: "fp8",
+                _norm_quant_spec=lambda _: ("fp8", None),
+                kFp8StaticTensorSym="fp8",
                 kNvfp4Dynamic="nvfp4",
                 kFp8DynamicTokenSym="dynamic_fp8",
                 kFp8Dynamic128Sym="block_fp8",
@@ -463,6 +464,7 @@ def complete_warmup_contract(modules, provider, worker, platform, *, entered=Non
         "kimi_k3_triton_warmup": lambda worker: None,
         "watermark_sample_warmup": lambda worker: None,
         "qwen4_exp_qsa_triton_warmup": lambda worker: None,
+        "triton_moe_warmup": lambda worker: None,
         "_warmup_bf16x3_router_gemm": lambda model, tokens: None,
         "_warmup_ll_bf16_router_gemm": lambda model: None,
         "_warmup_gemm_rs_ar": lambda: None,

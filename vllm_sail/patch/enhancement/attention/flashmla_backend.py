@@ -21,7 +21,7 @@ in ``FlashMLAImpl.forward_mqa`` — is not patched here: the plugin emits it fro
 A plugin-only fourth patch, ``FlashMLAMetadataBuilder._build_decode``, enables
 the FP8 dense path on PPU. Upstream's FP8 branch calls
 ``get_mla_metadata_dense_fp8`` for int32 tile-scheduler tensors and copies them
-into CUDA-graph buffers; PPU builds no ``_flashmla_extension_C`` and the sail
+into CUDA-graph buffers; PPU builds no ``vllm._flashmla_C`` and the sail
 kernel instead fills its metadata lazily from a ``FlashMLASchedMeta``. On PPU FP8
 the patch therefore delegates to upstream's non-FP8 branch (which already builds
 ``scheduler_metadata`` as a sail ``FlashMLASchedMeta``) and attaches a lazy sched
@@ -99,7 +99,7 @@ def builder_init(
     _MODULE,
     "FlashMLAMetadataBuilder._build_decode",
     reason=(
-        "PPU builds no _flashmla_extension_C, so upstream's FP8 dense metadata "
+        "PPU builds no vllm._flashmla_C, so upstream's FP8 dense metadata "
         "path (get_mla_metadata_dense_fp8 -> int32 tensors -> CUDA-graph copies) "
         "cannot run. The sail dense FP8 kernel fills its tile-scheduler metadata "
         "lazily from a FlashMLASchedMeta, the same object the non-FP8 "

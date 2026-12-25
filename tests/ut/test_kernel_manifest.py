@@ -81,6 +81,20 @@ def test_upstream_ref_matches_the_verified_vllm_commit(shipped: m.Manifest) -> N
     assert shipped.upstream_ref == pin
 
 
+@pytest.mark.parametrize(
+    ("binding", "module"),
+    [
+        ("torch_bindings.cpp", "_upstream_C"),
+        ("moe/torch_bindings.cpp", "_upstream_moe_C"),
+    ],
+)
+def test_shipped_bindings_export_their_own_initializer(binding, module):
+    root = Path(__file__).resolve().parents[2] / "csrc/upstream"
+    source = (root / binding).read_text()
+    assert '#include "core/registration.h"' in source
+    assert re.findall(r"^REGISTER_EXTENSION\((\w+)\)", source, re.M) == [module]
+
+
 @pytest.mark.parametrize("operator", ["rotary_embedding", "rotary_embedding_out"])
 def test_rope_ir_registers_both_inplace_and_functional_kernels(shipped, operator):
     root = Path(__file__).resolve().parents[2] / "csrc/upstream"
@@ -186,19 +200,15 @@ def test_rename_extension_retargets_upstreams_own_module_names(
     ``REGISTER_EXTENSION(NAME)`` defines ``PyInit_<NAME>``, so the rename is what
     stops a verbatim copy from exporting upstream's symbol.
     """
-    assert shipped.rename_extension
-    for upstream, ours in shipped.rename_extension.items():
-        assert upstream.endswith("_stable_libtorch"), upstream
-        assert ours.startswith("_upstream"), ours
-        assert upstream != ours
+    assert shipped.rename_extension == {"_C": "_upstream_C"}
 
 
-def test_rename_extension_targets_match_the_cmake_and_python_module_names(
+def test_binding_initializers_match_the_cmake_and_python_module_names(
     shipped: m.Manifest,
 ) -> None:
     """The three-way agreement that only breaks on a PPU host if it drifts.
 
-    A rename target names the ``PyInit_`` symbol the ported TU will export; CMake
+    REGISTER_EXTENSION names the ``PyInit_`` symbol the ported TU exports. CMake
     decides the ``.so`` filename; ``extensions.py`` decides what gets imported. If
     any pair disagrees the extension builds and then fails to import, which is
     unobservable without hardware -- so it is gated here.
@@ -209,7 +219,15 @@ def test_rename_extension_targets_match_the_cmake_and_python_module_names(
     cmake = (root / "CMakeLists.txt").read_text(encoding="utf-8")
     loader = Path(m.__file__).with_name("extensions.py").read_text(encoding="utf-8")
 
-    targets = set(shipped.rename_extension.values())
+    targets = {
+        name
+        for binding in shipped.prune_bindings
+        for name in re.findall(
+            r"^REGISTER_EXTENSION\((\w+)\)",
+            (root / "csrc/upstream" / m.vendored_name(binding)).read_text(),
+            re.MULTILINE,
+        )
+    }
     cmake_targets = set(re.findall(r"^ppu_add_extension\((_\w+)", cmake, re.MULTILINE))
 
     # A subset, not equal: CMake also builds the plugin-original `_C` / `_moe_C`,
@@ -328,10 +346,8 @@ def test_topk_real_instance_types_and_shared_header_closure(
     assert actual == expected and len(actual) == len(set(actual))
     assert '#include "topk_softplus_sqrt_kernels.cuh"' in source
     cmake = (upstream_source_root / "CMakeLists.txt").read_text()
-    cmake_instances = cmake.split("set(VLLM_TOPK_SOFTPLUS_SQRT_SRC", 1)[1].split(
-        ")", 1
-    )[0]
-    assert re.findall(r'"([^"]+\.cu)"', cmake_instances) == list(_TOPK_INSTANCES)
+    cmake_instances = re.findall(r'"(csrc/moe/topk_softplus_sqrt_\w+\.cu)"', cmake)
+    assert cmake_instances == list(_TOPK_INSTANCES)
     seen = []
     dest = (tmp_path / "closure").resolve()
     result = porting.translate_corpus(

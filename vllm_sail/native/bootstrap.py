@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Make vLLM's CUDA platform importable in an empty-target installation.
 
-``vllm.platforms.cuda`` unconditionally imports ``vllm._C_stable_libtorch`` at
+``vllm.platforms.cuda`` unconditionally imports ``vllm._C`` at
 module import time.  That extension is intentionally absent when vLLM is built
 with ``VLLM_TARGET_DEVICE=empty``; PPU registers the equivalent op namespaces
 later from its own extensions.  The platform plugin hook runs before the CUDA
@@ -22,7 +22,7 @@ from typing import Literal
 
 __all__ = ["UPSTREAM_EXTENSION", "install"]
 
-UPSTREAM_EXTENSION = "vllm._C_stable_libtorch"
+UPSTREAM_EXTENSION = "vllm._C"
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +52,7 @@ def install() -> Literal["shimmed", "loaded", "available"]:
     sys.modules[UPSTREAM_EXTENSION] = module
     parent = sys.modules.get("vllm")
     if parent is not None:
-        parent._C_stable_libtorch = module
+        parent._C = module
     logger.info(
         "vllm-sail: installed an empty-target import shim for %s; PPU kernels "
         "will register the op namespaces during PPUPlatform.import_kernels()",

@@ -38,7 +38,7 @@ def test_install_supplies_the_extension_module_missing_from_empty_vllm(
     assert installed.__package__ == "vllm"
     assert installed.__spec__.name == bootstrap.UPSTREAM_EXTENSION
     assert installed.__vllm_sail_empty_shim__ is True
-    assert parent._C_stable_libtorch is installed
+    assert parent._C is installed
 
 
 def test_install_is_idempotent_and_never_replaces_a_loaded_module(

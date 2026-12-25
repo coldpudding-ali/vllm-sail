@@ -180,14 +180,19 @@ for _consumer, _name, _original, _replacement in (
 
 
 # Full borrowed upstream NVFP4 selector, bound to the provider's live globals.
+kNvfp4Dynamic = linear_kernels.kNvfp4Dynamic
+
+
 def init_nvfp4_linear_kernel(
-    use_a16: bool = False, act_dtype: torch.dtype | None = None
+    activation_quant_key: QuantKey | None = kNvfp4Dynamic,
+    act_dtype: torch.dtype | None = None,
 ) -> NvFp4LinearKernel:
     """Select and instantiate the best NVFP4 linear kernel for the
     current platform.
 
     Args:
-        use_a16: Weight-only (W4A16) instead of W4A4.
+        activation_quant_key: `kNvfp4Dynamic` for W4A4, `None` for
+            weight-only (W4A16).
         act_dtype: Activation dtype of a W4A16 layer, so that BF16-only
             kernels are skipped for FP16 models. None if unknown.
 
@@ -200,7 +205,18 @@ def init_nvfp4_linear_kernel(
     if LinearKernelOracle.maybe_skip_for_requantization_source():
         return FakeNvFp4LinearKernel()
 
-    config = NvFp4LinearLayerConfig(act_dtype=act_dtype)
+    checkpoint_a16 = activation_quant_key is None
+    activation_quant_key = _resolve_linear_activation_key(activation_quant_key)
+    use_a16 = activation_quant_key is None
+    if checkpoint_a16 and not use_a16:
+        raise ValueError(
+            f"quantization_config.linear.activation={activation_quant_key} "
+            "is not supported on weight-only NVFP4 layers"
+        )
+
+    config = NvFp4LinearLayerConfig(
+        act_dtype=act_dtype, activation_quant_key=activation_quant_key
+    )
     a16_kernels = (
         B12xNvFp4W4A16LinearKernel,
         FlashInferCuteDslNvFp4W4A16LinearKernel,
@@ -239,8 +255,9 @@ def init_nvfp4_linear_kernel(
     elif linear_backend == "auto" and use_a16:
         _cc = current_platform.get_device_capability()
         compute_capability = _cc.to_int() if _cc is not None else None
-        # Weight-only: prefer FlashInfer CuTe-DSL W4A16 on SM100/103,
-        # Humming then Marlin where Humming is preferred, and Marlin elsewhere.
+        # Weight-only: prefer FlashInfer CuTe-DSL W4A16 on SM100/103, Humming
+        # on SM120/121, Humming then Marlin where Humming is preferred, and Marlin
+        # elsewhere.
         cutedsl_ok, _ = FlashInferCuteDslNvFp4W4A16LinearKernel.is_supported(
             compute_capability
         )
@@ -267,16 +284,16 @@ def init_nvfp4_linear_kernel(
     if force_kernel is not None:
         if use_a16 and force_kernel not in a16_kernels:
             raise ValueError(f"{force_kernel.__name__} does not support W4A16")
-        is_supported, reason = force_kernel.is_supported()
-        if is_supported:
-            is_supported, reason = force_kernel.can_implement(config)
-        if not is_supported:
+        kernel_cls, failure_reasons = _first_usable_kernel(
+            [force_kernel], config, kNvfp4Static, activation_quant_key
+        )
+        if kernel_cls is None:
             raise ValueError(
                 f"Forced NVFP4 kernel {force_kernel.__name__} is not "
-                f"supported: {reason}"
+                f"supported: {'; '.join(failure_reasons)}"
             )
-        logger.debug_once("Using %s for NVFP4 GEMM", force_kernel.__name__)
-        return force_kernel(config)
+        logger.debug_once("Using %s for NVFP4 GEMM", kernel_cls.__name__)
+        return kernel_cls(config)
 
     # Auto-select from registry (or --linear-backend filtered).
     platform = current_platform._enum
@@ -292,7 +309,7 @@ def init_nvfp4_linear_kernel(
     )
 
     kernel_cls, failure_reasons = _first_usable_kernel(
-        possible, config, None if use_a16 else kNvfp4Dynamic
+        possible, config, kNvfp4Static, activation_quant_key
     )
     if kernel_cls is not None:
         if kernel_cls is EmulationNvFp4LinearKernel and failure_reasons:

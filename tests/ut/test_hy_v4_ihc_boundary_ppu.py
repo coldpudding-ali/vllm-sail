@@ -285,6 +285,7 @@ def test_wrapper_returns_4tuple_with_optional_residual_and_fp8(monkeypatch) -> N
     res_out, hidden_out, post_out, fp8_tuple = custom_ops.hy_v4_ihc_boundary(
         residual, None, None, w, sc, bs, None, 2.0, 1e-6, 1e-5, 1e-5
     )
+    assert captured[-1][-1] is None
     assert res_out is residual
     assert hidden_out.shape == (4, 512)
     assert post_out.shape == (4, 4)
@@ -292,8 +293,22 @@ def test_wrapper_returns_4tuple_with_optional_residual_and_fp8(monkeypatch) -> N
 
     # With post, with fp8 -> returns new residual_out and (q, s).
     res_out2, _, _, fp8_tuple2 = custom_ops.hy_v4_ihc_boundary(
-        residual, x, post, w, sc, bs, None, 2.0, 1e-6, 1e-5, 1e-5, True, True
+        residual,
+        x,
+        post,
+        w,
+        sc,
+        bs,
+        None,
+        2.0,
+        1e-6,
+        1e-5,
+        1e-5,
+        True,
+        True,
+        post_eps=0.0,
     )
+    assert captured[-1][-1] == 0.0
     assert res_out2 is not residual
     assert res_out2.shape == (4, 4, 512)
     assert fp8_tuple2 is not None

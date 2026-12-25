@@ -41,7 +41,6 @@ for _name, _original, _guarded in (
     for _path in (
         "vllm.models.deepseek_v41.nvidia.model",
         "vllm.models.deepseek_v41.nvidia.dspark",
-        "vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.mhc",
     ):
         if getattr(sys.modules.get(_path), _name, None) is _original:
             patch(

@@ -46,7 +46,7 @@ int ppu_hy_v4_ihc_choose_splits(int num_tokens, int hidden);
  *        mix[t, n] = sum_k r_eff[t, k] * weight[n, k]    (n in 0..7)
  *        rstd = rsqrtf(sum_sq[t] / K + rms_eps)
  *        pre[t, j]      = sigmoid(mix[t, j]     * rstd * hc_scale[0] + hc_base[j])     + hc_eps
- *        post_out[t, j] = magnitude * sigmoid(mix[t, 4+j] * rstd * hc_scale[1] + hc_base[4+j]) + hc_eps
+ *        post_out[t, j] = magnitude * sigmoid(mix[t, 4+j] * rstd * hc_scale[1] + hc_base[4+j]) + post_eps
  *   3. Gated channel reduction + optional round_before_norm + optional RMSNorm:
  *        acc[t, h] = sum_{j=0..3} pre[t, j] * r_eff[t, j, h]
  *        (rounded to T before RMSNorm if round_before_norm != 0)
@@ -82,6 +82,7 @@ int ppu_hy_v4_ihc_boundary_launch(
     int hidden,
     float magnitude,
     float hc_eps,
+    float post_eps,
     float rms_eps,
     float variance_eps,
     int round_before_norm,

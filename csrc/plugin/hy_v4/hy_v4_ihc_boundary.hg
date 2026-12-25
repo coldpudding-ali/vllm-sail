@@ -413,6 +413,7 @@ __launch_bounds__(kFinishBlock, 2) __global__ void ihc_finish_kernel(
     int num_splits,
     float magnitude,
     float hc_eps,
+    float post_eps,
     float rms_eps,
     float variance_eps) {
   int64_t const tok = static_cast<int64_t>(blockIdx.x);
@@ -461,7 +462,7 @@ __launch_bounds__(kFinishBlock, 2) __global__ void ihc_finish_kernel(
     float const post_logit =
         s_stat[kHc + tid] * rstd * hc_scale[1] + hc_base[kHc + tid];
     post_out[tok * kHc + tid] =
-        magnitude * (1.0f / (1.0f + expf(-post_logit))) + hc_eps;
+        magnitude * (1.0f / (1.0f + expf(-post_logit))) + post_eps;
   }
   __syncthreads();
 
@@ -576,6 +577,7 @@ int dispatch_typed(
     int hidden,
     float magnitude,
     float hc_eps,
+    float post_eps,
     float rms_eps,
     float variance_eps,
     bool round_before_norm,
@@ -638,7 +640,7 @@ int dispatch_typed(
       <<<finish_grid, finish_block, 0, stream>>>(                            \
           finish_res, partials_buf, hc_scale, hc_base, norm_w_t, post_out,   \
           hidden_out_t, fp8_out, fp8_scale_out, scale_stride, num_tokens,    \
-          hidden, num_splits, magnitude, hc_eps, rms_eps, variance_eps)
+          hidden, num_splits, magnitude, hc_eps, post_eps, rms_eps, variance_eps)
 
   int const mode = (fuse_norm ? 4 : 0) | (round_before_norm ? 2 : 0) |
                    (fp8_out_enabled ? 1 : 0);
@@ -745,6 +747,7 @@ int ppu_hy_v4_ihc_boundary_launch(
     int hidden,
     float magnitude,
     float hc_eps,
+    float post_eps,
     float rms_eps,
     float variance_eps,
     int round_before_norm,
@@ -822,14 +825,14 @@ int ppu_hy_v4_ihc_boundary_launch(
         hggc_stream, residual_in, x, post, weight, hc_scale, hc_base,
         norm_weight, residual_out, post_out, hidden_out, fp8_out, fp8_scale_out,
         partials_buf, num_splits, scale_stride, num_tokens, hidden, magnitude,
-        hc_eps, rms_eps, variance_eps, round_before_norm != 0,
+        hc_eps, post_eps, rms_eps, variance_eps, round_before_norm != 0,
         fp8_out_enabled != 0);
   }
   return dispatch_typed<__half>(
       hggc_stream, residual_in, x, post, weight, hc_scale, hc_base,
       norm_weight, residual_out, post_out, hidden_out, fp8_out, fp8_scale_out,
       partials_buf, num_splits, scale_stride, num_tokens, hidden, magnitude,
-      hc_eps, rms_eps, variance_eps, round_before_norm != 0,
+      hc_eps, post_eps, rms_eps, variance_eps, round_before_norm != 0,
       fp8_out_enabled != 0);
 }
 

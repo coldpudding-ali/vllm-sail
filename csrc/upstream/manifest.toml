@@ -18,7 +18,7 @@ schema = 1
 
 # The exact upstream vLLM ref the corpus is translated from. Bumping this means
 # re-running tools/port_upstream_kernels.py and reviewing the diff.
-upstream_ref = "640494691105186c785f5d8839e9903379a0d2d1"
+upstream_ref = "0aa7fa1d45820c68f84311eff691df5ce99b8a7a"
 
 # Compiled tiers, in the order CMake receives them. `x` must never appear here.
 # Must stay above [tiers]: a bare key after a table header belongs to that table.
@@ -63,8 +63,15 @@ prune_bindings = [
 # verbatim copy would export upstream's module init symbol and fail to import as
 # vllm_sail._upstream_C. The tool rewrites the name to match our CMake target.
 [overlay.rename_extension]
-_C_stable_libtorch = "_upstream_C"
-_moe_C_stable_libtorch = "_upstream_moe_C"
+_C = "_upstream_C"
+
+# Upstream links MoE into _C. SAIL builds the bindings separately, so the
+# MoE translation unit still needs its own Python module initializer.
+[overlay.replace_text."csrc/moe/torch_bindings.cpp"]
+'#include "moe_ops.h"' = """#include "core/registration.h"
+#include "moe_ops.h"
+
+REGISTER_EXTENSION(_upstream_moe_C)"""
 
 # HGGC's math library lacks unambiguous half/BF16 isfinite overloads. Reuse the
 # float conversion already used by this helper's older-toolkit branch. FP16,
@@ -222,6 +229,8 @@ _moe_C_stable_libtorch = "_upstream_moe_C"
 
 
 [overlay.replace_text."csrc/gdn/fused_gdn_decode_16bit_kernel.cu"]
+# Keep the aligned state write without the CUDA-only streaming cache hint.
+"  // Evict-first store: every verified token writes a full state slot that is\n  // rarely reused immediately, so default writes evict prefetched source\n  // states.\n  __stcs(reinterpret_cast<uint4*>(state),\n         make_uint4(words[0], words[1], words[2], words[3]));" = "  *reinterpret_cast<uint4*>(state) =\n      make_uint4(words[0], words[1], words[2], words[3]);"
 "  if (prefetch_l2 &&" = "#if !defined(__HGGCCC__)\n  if (prefetch_l2 &&"
 "  }\n#if defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900" = "  }\n#endif\n#if defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900"
 "  if (enable_pdl) {" = "#if !defined(__HGGCCC__)\n  if (enable_pdl) {"

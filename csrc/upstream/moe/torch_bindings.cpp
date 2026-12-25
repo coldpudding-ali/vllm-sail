@@ -1,6 +1,8 @@
 #include "core/registration.h"
 #include "moe_ops.h"
 
+REGISTER_EXTENSION(_upstream_moe_C)
+
 #include <torch/csrc/stable/library.h>
 
 STABLE_TORCH_LIBRARY_FRAGMENT(_moe_C, m) {
@@ -111,5 +113,3 @@ STABLE_TORCH_LIBRARY_IMPL(_moe_C, CUDA, m) {
 STABLE_TORCH_LIBRARY_IMPL(_moe_C, CompositeExplicitAutograd, m) {
 }
 #endif
-
-REGISTER_EXTENSION(_upstream_moe_C)

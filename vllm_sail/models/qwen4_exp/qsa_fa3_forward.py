@@ -170,7 +170,7 @@ def qsa_fa3_sparse_attention(
         scale: softmax scale.
         workspace: shared scratch, at least ``num_tokens`` rows wide.
     """
-    from vllm.models.qwen4_exp.nvidia.qsa_hisparse import expand_qsa_block_indices
+    from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4 import expand_qsa_block_indices
 
     from vllm_sail.attention.flash_attn._qsa import flash_attn_qsa_varlen_func
     from vllm_sail.models.qwen4_exp.ops.qsa_fa3 import qsa_fa3_prepare_page_table

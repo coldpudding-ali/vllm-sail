@@ -174,11 +174,11 @@ def test_real_query_quant_requires_effective_key_and_exact_scale_layout_consumer
     }[consumer]
     key = object()
     namespace = dict(current_platform=ns(is_cuda=lambda: True), kMxfp8Dynamic=key)
-    namespace["get_input_quant_key"] = function(
-        upstream_source_root / "vllm/model_executor/layers/fusion/quant_activation.py",
-        "get_input_quant_key",
-        {},
+    activation = (
+        upstream_source_root / "vllm/model_executor/layers/fusion/quant_activation.py"
     )
+    function(activation, "get_input_scale_layout", namespace)
+    function(activation, "get_input_quant_key", namespace)
     resolve = function(
         upstream_source_root / "vllm/models/deepseek_v41/common/ops/query_quant.py",
         "can_fuse_query_quant",
@@ -194,6 +194,8 @@ def test_real_query_quant_requires_effective_key_and_exact_scale_layout_consumer
         same_key and not unquantized and consumer in ("cutlass", "cutedsl", "torch")
     )
     assert resolve([first, ns()]) is False
+    first._input_scale_layout = "incompatible"
+    assert resolve([first]) is False
 
 
 @pytest.mark.upstream_source

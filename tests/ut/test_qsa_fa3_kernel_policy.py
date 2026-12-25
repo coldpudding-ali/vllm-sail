@@ -193,6 +193,29 @@ def _qsa_call_kwargs() -> dict[str, ast.AST]:
     return {kw.arg: kw.value for kw in calls[0].keywords if kw.arg}
 
 
+@pytest.mark.upstream_source
+def test_fa3_expansion_import_and_call_match_upstream(upstream_source_root):
+    from tests.support.upstream import callable_signature, resolve_symbol
+
+    tree = ast.parse(FORWARD_PATH.read_text())
+    name = "expand_qsa_block_indices"
+    (provider,) = [
+        node.module
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and any(a.name == name for a in node.names)
+    ]
+    (call,) = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == name
+    ]
+    target = resolve_symbol(upstream_source_root, f"{provider}.{name}")
+    assert target.present
+    callable_signature(target.node).bind(
+        *call.args, **{k.arg: k.value for k in call.keywords}
+    )
+
+
 def test_fa3_lets_the_kernel_pick_the_split_count():
     kwargs = _qsa_call_kwargs()
     assert isinstance(kwargs["num_splits"], ast.Constant)

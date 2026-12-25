@@ -7,12 +7,13 @@ from types import SimpleNamespace
 import pytest
 
 from tests.support.modules import load_patch
-from tests.support.source import function
+from tests.support.source import function, linear_support_base
 
 
 @pytest.mark.parametrize("is_ppu", [True, False])
 def test_emulation_reuses_upstream_only_on_ppu(modules, is_ppu):
     class UpstreamEmulation:
+        backend = "emulation"
         process_weights_after_loading = object()
         apply_weights = object()
 
@@ -23,6 +24,7 @@ def test_emulation_reuses_upstream_only_on_ppu(modules, is_ppu):
     modules("vllm.platforms", current_platform=SimpleNamespace(is_ppu=lambda: is_ppu))
     module = load_patch("vllm_sail/model_executor/kernels/linear/mxfp8.py")
     cls = module.PPUEmulationMxfp8LinearKernel
+    assert cls.backend == "emulation"
     assert cls.is_supported()[0] is is_ppu
     assert (
         cls.process_weights_after_loading
@@ -31,9 +33,7 @@ def test_emulation_reuses_upstream_only_on_ppu(modules, is_ppu):
     assert cls.apply_weights is UpstreamEmulation.apply_weights
 
 
-def test_registration_prepends_once_and_preserves_emulation_filter(
-    modules, monkeypatch
-):
+def test_registration_prepends_once(modules, monkeypatch):
     registry = load_patch("vllm_sail/registry/linear_kernels/__init__.py")
     ppu, cuda, upstream_emulation = (
         type(name, (), {}) for name in ("PPU", "CUDA", "Emulation")
@@ -41,7 +41,6 @@ def test_registration_prepends_once_and_preserves_emulation_filter(
     upstream = modules(
         "vllm.model_executor.kernels.linear",
         _POSSIBLE_MXFP8_KERNELS={"cuda": [cuda, upstream_emulation]},
-        _LINEAR_BACKEND_KERNEL_MAP={"emulation": {upstream_emulation}},
     )
     modules("vllm.platforms.interface", PlatformEnum=SimpleNamespace(CUDA="cuda"))
     modules(
@@ -51,7 +50,6 @@ def test_registration_prepends_once_and_preserves_emulation_filter(
     registry.register()
     registry.register()
     assert upstream._POSSIBLE_MXFP8_KERNELS["cuda"] == [ppu, cuda, upstream_emulation]
-    assert upstream._LINEAR_BACKEND_KERNEL_MAP["emulation"] == {ppu, upstream_emulation}
 
 
 @pytest.mark.upstream_source
@@ -71,7 +69,9 @@ def test_upstream_selection_preserves_dense_bmm_and_cuda_paths(
         ),
     )
 
-    class Emulation:
+    class Emulation(linear_support_base(upstream_source_root)):
+        backend = "emulation"
+
         def __init__(self, config):
             self.config = config
 
@@ -81,7 +81,7 @@ def test_upstream_selection_preserves_dense_bmm_and_cuda_paths(
         executed_activation_key = staticmethod(lambda key: key)
 
         @classmethod
-        def is_supported(cls):
+        def is_supported(cls, compute_capability=None):
             return True, None
 
         @classmethod
@@ -89,7 +89,7 @@ def test_upstream_selection_preserves_dense_bmm_and_cuda_paths(
             return True, None
 
     class NativeDense(Emulation):
-        pass
+        backend = "deep_gemm"
 
     modules("vllm.platforms", current_platform=platform)
     modules(
@@ -106,6 +106,7 @@ def test_upstream_selection_preserves_dense_bmm_and_cuda_paths(
         "NativeBmm",
         (Emulation,),
         {
+            "backend": "deep_gemm",
             "is_supported": classmethod(
                 function(
                     native_path,
@@ -130,7 +131,6 @@ def test_upstream_selection_preserves_dense_bmm_and_cuda_paths(
         "current_platform": platform,
         "Mxfp8LinearLayerConfig": SimpleNamespace,
         "_POSSIBLE_MXFP8_KERNELS": {"cuda": [ppu, NativeDense, Emulation]},
-        "_LINEAR_BACKEND_KERNEL_MAP": {"emulation": {ppu, Emulation}},
         "_get_linear_backend": lambda **kw: backend,
         "DeepGemmMxfp8BmmLinearKernel": native_bmm,
         "EmulationMxfp8LinearKernel": Emulation,
@@ -141,12 +141,6 @@ def test_upstream_selection_preserves_dense_bmm_and_cuda_paths(
             maybe_skip_for_requantization_source=lambda: False
         ),
         "_resolve_linear_activation_key": lambda key: key,
-        "check_activation_quant_fallback": function(
-            upstream_source_root
-            / "vllm/model_executor/layers/quantization/utils/quant_utils.py",
-            "check_activation_quant_fallback",
-            {},
-        ),
         "logger": logger,
     }
     priority = runpy.run_path(
@@ -158,11 +152,8 @@ def test_upstream_selection_preserves_dense_bmm_and_cuda_paths(
     namespace["prioritize_humming"] = priority["prioritize_humming"]
     path = upstream_source_root / "vllm/model_executor/kernels/linear/__init__.py"
     for name in (
-        "_filter_kernels_by_backend",
         "_resolve_backend_kernels",
-        "_quant_scheme_check",
         "_first_usable_kernel",
-        "_check_activation_fallback",
         "init_mxfp8_linear_kernel",
     ):
         function(path, name, namespace)

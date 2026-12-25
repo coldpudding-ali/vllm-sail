@@ -60,7 +60,8 @@ ppu_hy_v4_ihc_boundary_op(
     double rms_eps,
     double variance_eps,
     bool round_before_norm,
-    bool fp8_out) {
+    bool fp8_out,
+    std::optional<double> post_eps) {
   bool const has_post = x.has_value();
   bool const fuse_norm = norm_weight.has_value();
   STD_TORCH_CHECK(post.has_value() == has_post,
@@ -187,7 +188,8 @@ ppu_hy_v4_ihc_boundary_op(
       fp8_out ? static_cast<uint8_t*>(fp8_scale.mutable_data_ptr()) : nullptr,
       static_cast<float*>(partials.mutable_data_ptr()), num_splits,
       scale_stride, m, h, static_cast<float>(magnitude),
-      static_cast<float>(hc_eps), static_cast<float>(rms_eps),
+      static_cast<float>(hc_eps), static_cast<float>(post_eps.value_or(hc_eps)),
+      static_cast<float>(rms_eps),
       static_cast<float>(variance_eps), round_before_norm ? 1 : 0,
       fp8_out ? 1 : 0, dtype);
   STD_TORCH_CHECK(status == PPU_HY_V4_IHC_OK, ppu_hy_v4_ihc_last_error());
@@ -202,7 +204,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_ppu_C, m) {
       "hy_v4_ihc_boundary(Tensor residual, Tensor? x, Tensor? post, "
       "Tensor weight, Tensor hc_scale, Tensor hc_base, Tensor? norm_weight, "
       "float magnitude, float hc_eps, float rms_eps, float variance_eps, "
-      "bool round_before_norm, bool fp8_out=False) -> "
+      "bool round_before_norm, bool fp8_out=False, float? post_eps=None) -> "
       "(Tensor, Tensor, Tensor, Tensor, Tensor)");
 }
 

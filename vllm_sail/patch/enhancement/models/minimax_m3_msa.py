@@ -360,6 +360,7 @@ def execute_model(
     skip_attn_for_dummy_run=False,
     is_profile=False,
     context_len=0,
+    num_dummy_reqs=None,
     valid_dummy_state_slots=False,
     randomize_inputs=False,
 ):
@@ -375,7 +376,7 @@ def execute_model(
     with graph_capacity(limit or None):
         return original(
             self, scheduler_output, intermediate_tensors, dummy_run,
-            skip_attn_for_dummy_run, is_profile, context_len,
+            skip_attn_for_dummy_run, is_profile, context_len, num_dummy_reqs,
             valid_dummy_state_slots, randomize_inputs,
         )
 

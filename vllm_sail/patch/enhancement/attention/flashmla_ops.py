@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """PPU patches for ``vllm.v1.attention.ops.flashmla``.
 
-Upstream's FlashMLA op shims assume the compiled vLLM extensions
-(``vllm._flashmla_C`` / ``vllm._flashmla_extension_C``). PPU ships the upstream
-``flash_mla`` package instead, so the fork:
+Upstream loads ``vllm._flashmla_C`` to register both FlashMLA op namespaces.
+PPU ships the upstream ``flash_mla`` package, so the plugin:
 
 * makes ``_is_flashmla_available`` check for ``flash_mla`` on PPU;
 * makes ``is_flashmla_dense_supported`` / ``is_flashmla_sparse_supported``
@@ -15,7 +14,7 @@ Upstream's FlashMLA op shims assume the compiled vLLM extensions
   ``FlashMLAImpl.forward_mqa`` around ``flash_mla_with_kvcache``; annotating
   the op here keeps the range on the kernel itself and covers every caller;
 * routes ``get_mla_metadata_dense_fp8`` / ``flash_mla_with_kvcache_fp8`` on PPU
-  to the sail dense FP8 kernel. PPU does not build ``_flashmla_extension_C``, so
+  to the sail dense FP8 kernel. PPU does not build ``vllm._flashmla_C``, so
   the metadata call forwards to the sail ``get_mla_metadata`` (returning a lazy
   ``FlashMLASchedMeta`` exactly like the non-FP8 path) and the FP8 decode is
   dispatched through ``flash_mla.flash_mla_with_kvcache`` (qkv_fp8), which fills
@@ -189,12 +188,10 @@ def _fm_fmha_nvtx_push(call_kwargs: dict) -> bool:
     _MODULE,
     "_is_flashmla_available",
     reason=(
-        "PPU ships the upstream flash_mla package instead of vLLM's compiled "
-        "_flashmla_C/_flashmla_extension_C extensions. Upstream reports "
-        "FlashMLA unavailable unless those extensions imported, so on PPU the "
-        "check must look for flash_mla instead."
+        "Upstream checks for the consolidated vllm._flashmla_C extension. "
+        "PPU provides FlashMLA through the flash_mla package."
     ),
-    remove_when="PPU builds vLLM's FlashMLA extensions, or upstream grows a pluggable FlashMLA provider.",
+    remove_when="PPU builds vLLM's FlashMLA extension, or upstream grows a pluggable FlashMLA provider.",
 )
 def _is_flashmla_available() -> tuple[bool, str | None]:
     if current_platform.is_ppu():

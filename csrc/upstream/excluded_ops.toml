@@ -6,7 +6,7 @@
 # tiers. vllm_sail/native/stubs.py registers each one so a call fails
 # with a named NotImplementedError instead of an AttributeError, and so
 # capability probes answer False instead of raising.
-# Upstream vLLM 640494691105186c785f5d8839e9903379a0d2d1; compiled tiers a.
+# Upstream vLLM 0aa7fa1d45820c68f84311eff691df5ce99b8a7a; compiled tiers a.
 
 [[op]]
 namespace = "_C_custom_ar"
@@ -394,8 +394,8 @@ reason = "not declared in csrc/upstream/manifest.toml"
 
 [[op]]
 namespace = "_C"
-name = "hy_v4_ihc_boundary"
-schema = "hy_v4_ihc_boundary(Tensor residual, Tensor? x, Tensor? post, Tensor weight, Tensor hc_scale, Tensor hc_base, Tensor? norm_weight, float magnitude, float hc_eps, float rms_eps, float variance_eps, bool round_before_norm, bool fp8_out=False) -> (Tensor, Tensor, Tensor, Tensor, Tensor)"
+name = "ihc_boundary"
+schema = "ihc_boundary(Tensor residual, Tensor? x, Tensor? post, Tensor weight, Tensor hc_scale, Tensor hc_base, Tensor? norm_weight, float magnitude, float hc_eps, float post_eps, float rms_eps, float variance_eps, bool round_before_norm, bool fp8_out=False) -> (Tensor, Tensor, Tensor, Tensor, Tensor)"
 kind = "compute"
 tier = "unclaimed"
 reason = "not declared in csrc/upstream/manifest.toml"

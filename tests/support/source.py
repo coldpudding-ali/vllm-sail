@@ -67,6 +67,31 @@ def function(relative, name, namespace):
     return namespace[node.name]
 
 
+def linear_support_base(root):
+    """Exercise the real linear support checks on source-only kernel doubles."""
+    directory = root / "vllm/model_executor/kernels/linear"
+    namespace = {}
+    function(
+        directory / "../../layers/quantization/utils/quant_utils.py",
+        "check_activation_quant_fallback",
+        namespace,
+    )
+    return type(
+        "LinearKernel",
+        (),
+        {
+            name: classmethod(
+                function(directory / "base.py", f"LinearKernel.{name}", namespace)
+            )
+            for name in (
+                "is_supported_config",
+                "_supports_quant_scheme",
+                "executed_activation_key",
+            )
+        },
+    )
+
+
 def load_moe_oracle(upstream, name, namespace):
     """Load real shared and concrete oracle classes; does not prove module import, installation, or device behavior."""
     base_namespace = {

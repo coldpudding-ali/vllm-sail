@@ -133,16 +133,6 @@ def register() -> None:
         for kernel_class in reversed(kernel_classes):
             _register_first(kernel_class, kernel_type)
 
-    # Upstream backend filtering compares class identity. Keep explicit
-    # --linear-backend emulation usable with the PPU-only subclass too.
-    from vllm.model_executor.kernels import linear as linear_kernels
-
-    for kernel_type, kernel_classes in plan:
-        if kernel_type == "mxfp8":
-            linear_kernels._LINEAR_BACKEND_KERNEL_MAP["emulation"].update(
-                kernel_classes
-            )
-
     _registered = True
     init_logger(__name__).debug(
         "Registered PPU linear kernels: %s",
