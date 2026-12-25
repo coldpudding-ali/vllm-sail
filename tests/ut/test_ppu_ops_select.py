@@ -460,7 +460,7 @@ def test_resource_exclusions_survive_selection_protocol(
         (
             ["vllm_sail/model_executor/kernels/linear/scaled_mm/ppu.py"],
             "subset",
-            ["fp8-linear"],
+            ["fp8-linear", "per-token-fp8"],
         ),
         (["vllm_sail/registry/linear_kernels/__init__.py"], "full", None),
         (["vllm_sail/utils/deep_gemm.py"], "full", None),
@@ -477,7 +477,13 @@ def test_resource_exclusions_survive_selection_protocol(
             ["deepseek-v41-dsa", "deepseek-v41-fp8", "deepseek-v41-indexer-int8"],
         ),
         (["tests/e2e/test_deepseek_v41_dsa.py"], "subset", ["deepseek-v41-dsa"]),
-        (["vllm_sail/patch/enhancement/fp8_quant.py"], "full", None),
+        (["vllm_sail/patch/enhancement/fp8_quant.py"], "subset", ["per-token-fp8"]),
+        (["vllm_sail/_custom_ops.py"], "subset", ["per-token-fp8"]),
+        (
+            ["vllm_sail/patch/enhancement/models/deepseek_v4.py"],
+            "subset",
+            ["deepseek-indexer-int8", "per-token-fp8"],
+        ),
         (
             ["vllm_sail/models/deepseek_v4/ops/indexer.py"],
             "subset",
@@ -599,6 +605,17 @@ def test_catalog_preflights_required_sdk_submodules(config):
         "gdn-prefill"
     ]
     assert {"pla.decode.kda", "pla.prefill.flashkdapro"} <= requirements["kda"]
+
+
+def test_per_token_fp8_routes_only_to_m890(selector, config):
+    path = "tests/e2e/tier_b/test_per_token_fp8_port.py"
+    result = selector.select_tests(config, [path], **OPTIONS)
+    assert result["test_ids"] == ["per-token-fp8"]
+    (group,) = selector.route_tests(config, result["test_ids"])["groups"]
+    assert group["board"] == "ppu15"
+    assert group["files"] == [path]
+    entry = next(t for t in config["test_catalog"] if t["test"] == path)
+    assert {"compressed_tensors", "deep_gemm"} <= set(entry["requires"])
 
 
 def test_fp8_linear_requires_deepgemm_on_ppu15(selector, config):

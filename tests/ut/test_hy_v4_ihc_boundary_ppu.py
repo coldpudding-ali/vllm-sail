@@ -66,6 +66,20 @@ class _FakeTensor:
         return _FakeTensor(tuple(sh), dtype=self.dtype, strides=self._strides)
 
 
+def _fake_torch(*, is_compiling=False, **attrs):
+    return types.SimpleNamespace(
+        Tensor=_FakeTensor,
+        float32="fp32",
+        int32="int32",
+        float8_e4m3fn="fp8_e4m3fn",
+        compiler=types.SimpleNamespace(
+            assume_constant_result=lambda fn: fn,
+            is_compiling=lambda: is_compiling,
+        ),
+        **attrs,
+    )
+
+
 def test_plugin_manifest_registers_hy_v4_ihc_sources() -> None:
     extensions = {ext.name: ext for ext in plugin_manifest.load()}
     core = extensions["_C"]
@@ -86,11 +100,7 @@ def test_custom_ops_hy_v4_ihc_init_registers_fake_once(monkeypatch) -> None:
         return decorator
 
     fake_ns = types.SimpleNamespace(hy_v4_ihc_boundary=lambda *a, **k: None)
-    fake_torch = types.SimpleNamespace(
-        Tensor=_FakeTensor,
-        float32="fp32",
-        int32="int32",
-        float8_e4m3fn="fp8_e4m3fn",
+    fake_torch = _fake_torch(
         _C=types.SimpleNamespace(
             _dispatch_has_kernel_for_dispatch_key=lambda name, key: (name, key)
             == ("_ppu_C::hy_v4_ihc_boundary", "CUDA")
@@ -123,11 +133,7 @@ def test_custom_ops_hy_v4_ihc_init_registers_fake_once(monkeypatch) -> None:
 
 
 def test_custom_ops_hy_v4_ihc_init_returns_false_when_missing(monkeypatch) -> None:
-    fake_torch = types.SimpleNamespace(
-        Tensor=_FakeTensor,
-        float32="fp32",
-        int32="int32",
-        float8_e4m3fn="fp8_e4m3fn",
+    fake_torch = _fake_torch(
         ops=types.SimpleNamespace(_ppu_C=types.SimpleNamespace()),
         library=types.SimpleNamespace(register_fake=lambda name: lambda fn: fn),
     )
@@ -144,6 +150,17 @@ def test_custom_ops_hy_v4_ihc_init_returns_false_when_missing(monkeypatch) -> No
         _dispatch_has_kernel_for_dispatch_key=lambda *args: False
     )
     assert not custom_ops.ensure_hy_v4_ihc_ops_initialized()
+
+
+def test_cold_compile_leaves_hy_v4_ihc_extension_uninitialized(monkeypatch) -> None:
+    monkeypatch.setitem(sys.modules, "torch", _fake_torch(is_compiling=True))
+    custom_ops = _load_module(
+        "_test_custom_ops_cold_compile", "vllm_sail/_custom_ops.py"
+    )
+
+    assert custom_ops.ensure_hy_v4_ihc_ops_initialized() is False
+    assert custom_ops._ext_state["_C"] is None
+    assert not custom_ops._HY_V4_IHC_FAKE_REGISTERED
 
 
 @pytest.mark.parametrize("num_tokens", [0, 1, 3, 4, 5, 16])
@@ -165,11 +182,7 @@ def test_fake_tensor_shapes_dtypes_and_strides(
         return decorator
 
     fake_ns = types.SimpleNamespace(hy_v4_ihc_boundary=lambda *a, **k: None)
-    fake_torch = types.SimpleNamespace(
-        Tensor=_FakeTensor,
-        float32="fp32",
-        int32="int32",
-        float8_e4m3fn="fp8_e4m3fn",
+    fake_torch = _fake_torch(
         _C=types.SimpleNamespace(
             _dispatch_has_kernel_for_dispatch_key=lambda name, key: (name, key)
             == ("_ppu_C::hy_v4_ihc_boundary", "CUDA")
@@ -252,11 +265,7 @@ def test_wrapper_returns_4tuple_with_optional_residual_and_fp8(monkeypatch) -> N
             ),
         )
 
-    fake_torch = types.SimpleNamespace(
-        Tensor=_FakeTensor,
-        float32="fp32",
-        int32="int32",
-        float8_e4m3fn="fp8_e4m3fn",
+    fake_torch = _fake_torch(
         ops=types.SimpleNamespace(
             _ppu_C=types.SimpleNamespace(hy_v4_ihc_boundary=fake_op)
         ),

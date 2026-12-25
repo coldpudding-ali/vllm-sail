@@ -1,0 +1,397 @@
+// SPDX-License-Identifier: Apache-2.0
+// BF16 M890 specialization of SGLang's per_token_quant_fp8.cuh and
+// silu_and_mul_post_per_token_quant_fp8.cuh (97cf7315). The optional vLLM
+// scale upper bound has no SGLang counterpart and retains its original ABI.
+#include <hggc_bf16.h>
+#include <hggc_fp8.h>
+#include <hggc_pipeline_primitives.h>
+
+#include <algorithm>
+#include <atomic>
+#include <deque>
+#include <mutex>
+
+#include "torch_utils.h"
+
+namespace {
+using BF = __ppu_bfloat16;
+using Pair = __ppu_bfloat162;
+constexpr int threads = 256;
+constexpr int warps = threads / 32;
+
+struct alignas(16) Pack {
+  BF x[8];
+};
+struct alignas(8) Bytes {
+  uint16_t x[4];
+};
+
+__device__ Pack read_pack(const BF* src) {
+  if ((reinterpret_cast<uintptr_t>(src) & 15) == 0)
+    return *reinterpret_cast<const Pack*>(src);
+  Pack p;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) p.x[i] = src[i];
+  return p;
+}
+
+__device__ float warp_max(float v) {
+#pragma unroll
+  for (int offset = 16; offset; offset >>= 1)
+    v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, offset));
+  return v;
+}
+
+__device__ float block_max(float v, float* partial) {
+  const int lane = threadIdx.x % 32;
+  const int warp = threadIdx.x / 32;
+  v = warp_max(v);
+  if (lane == 0) partial[warp] = v;
+  __syncthreads();
+  if (warp == 0) {
+    v = warp_max(lane < threads / 32 ? partial[lane] : 0.f);
+    if (lane == 0) partial[0] = v;
+  }
+  __syncthreads();
+  return partial[0];
+}
+
+__device__ Bytes quant_pack(Pack p, float inv) {
+  Bytes q;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    float a = __bfloat162float(p.x[2 * i]) * inv;
+    float b = __bfloat162float(p.x[2 * i + 1]) * inv;
+    q.x[i] =
+        __hg_cvt_float2_to_fp8x2(make_float2(a, b), __HG_SATFINITE, __HG_E4M3);
+  }
+  return q;
+}
+
+// SGLang's small-batch kernel uses one 256-thread CTA per row and reloads
+// 16 BF16 values per lane after computing the scale.
+__global__ void per_token_quant_fp8_small_batch_kernel(const BF* x,
+                                                       uint8_t* out,
+                                                       float* scales, int k) {
+  const int row = blockIdx.x;
+  x += int64_t(row) * k;
+  out += int64_t(row) * k;
+  float maximum = 0.f;
+  for (int col = threadIdx.x * 16; col < k; col += threads * 16) {
+#pragma unroll
+    for (int part = 0; part < 2; ++part) {
+      Pack p = read_pack(x + col + part * 8);
+#pragma unroll
+      for (int j = 0; j < 8; ++j)
+        maximum = fmaxf(maximum, fabsf(__bfloat162float(p.x[j])));
+    }
+  }
+  __shared__ float partial[threads / 32];
+  float scale = block_max(maximum, partial) / 448.f;
+  if (threadIdx.x == 0) scales[row] = scale;
+  float inv = scale == 0.f ? 0.f : 1.f / scale;
+  for (int col = threadIdx.x * 16; col < k; col += threads * 16) {
+#pragma unroll
+    for (int part = 0; part < 2; ++part)
+      *reinterpret_cast<Bytes*>(out + col + 8 * part) =
+          quant_pack(read_pack(x + col + 8 * part), inv);
+  }
+}
+
+__device__ float max_abs(float v, const Pack& p) {
+  auto* pairs = reinterpret_cast<const __ppu_bfloat162*>(&p);
+  auto maximum = __float2bfloat162_rn(0.f);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) maximum = __hmax2(maximum, __habs2(pairs[i]));
+  return fmaxf(v,
+               fmaxf(__bfloat162float(maximum.x), __bfloat162float(maximum.y)));
+}
+
+__device__ float row_scale(float maximum, const float* upper) {
+  if (upper) maximum = fminf(maximum, *upper);
+  return fmaxf(maximum / 448.f, 1.f / (448.f * 512.f));
+}
+
+__device__ void write_pack(uint8_t* dest, const Pack& p, float scale) {
+  Bytes q;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    // Match scaled_fp8_conversion<false>, including NaN handling.
+    float a = fmaxf(-448.f, fminf(__bfloat162float(p.x[2 * i]) / scale, 448.f));
+    float b =
+        fmaxf(-448.f, fminf(__bfloat162float(p.x[2 * i + 1]) / scale, 448.f));
+    q.x[i] =
+        __hg_cvt_float2_to_fp8x2(make_float2(a, b), __HG_SATFINITE, __HG_E4M3);
+  }
+  *reinterpret_cast<Bytes*>(dest) = q;
+}
+
+__device__ Pack swiglu(Pack gate, const Pack& up, float limit) {
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    // The vectorized vLLM clamp kernel casts gate and SiLU to BF16, and
+    // clamps up as float before rounding the final product.
+    float g = __bfloat162float(
+        __float2bfloat16_rn(fminf(__bfloat162float(gate.x[i]), limit)));
+    float u = fmaxf(-limit, fminf(__bfloat162float(up.x[i]), limit));
+#if __HGGC_ARCH__ == 150
+    // expf in the reference overflows for BF16 gate values <= -89.
+    BF activated =
+        __float2bfloat16_rn(g <= -89.f ? g / INFINITY : g * __ppu_sgmdf(g));
+#else
+    BF activated = __float2bfloat16_rn(g / (1.f + expf(-g)));
+#endif
+    gate.x[i] =
+        __float2bfloat16_rn(__bfloat162float(activated) * __fadd_rn(u, 0.f));
+  }
+  return gate;
+}
+
+// Small batch and shared-expert fusion both use one CTA per row. The
+// fused specialization keeps the rounded products on chip for pass two.
+template <bool Fused>
+__global__ void row_quant(const BF* x, uint8_t* q, float* scales, int k,
+                          const float* upper, float limit) {
+  int row = blockIdx.x;
+  const BF* gate = x + int64_t(row) * k * (Fused ? 2 : 1);
+  extern __shared__ __align__(16) char buffer[];
+  auto* cache = reinterpret_cast<Pack*>(buffer);
+  __shared__ float partial[warps];
+  float maximum = 0;
+  for (int i = threadIdx.x; i < k / 8; i += threads) {
+    Pack p = read_pack(gate + i * 8);
+    if constexpr (Fused) {
+      p = swiglu(p, read_pack(gate + k + i * 8), limit);
+      cache[i] = p;
+    }
+    maximum = max_abs(maximum, p);
+  }
+  maximum = warp_max(maximum);
+  int lane = threadIdx.x % 32;
+  if (lane == 0) partial[threadIdx.x / 32] = maximum;
+  __syncthreads();
+  if (threadIdx.x < 32) {
+    maximum = warp_max(lane < warps ? partial[lane] : 0.f);
+    if (lane == 0) scales[row] = partial[0] = row_scale(maximum, upper);
+  }
+  __syncthreads();
+  for (int i = threadIdx.x; i < k / 8; i += threads) {
+    Pack p = Fused ? cache[i] : read_pack(gate + i * 8);
+    write_pack(q + int64_t(row) * k + i * 8, p, partial[0]);
+  }
+}
+
+#if __HGGC_ARCH__ == 150
+__device__ void stage_aiu_row(Pack* buf, const BF* src, int width) {
+  for (int col = 0; col < width; col += 1024) {
+    unsigned dst =
+        static_cast<unsigned>(__cvta_generic_to_shared(buf + col / 8));
+    asm volatile(
+        "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.padz.linear.b16 "
+        "[%0], [%1], {%2,%3,%4}, {%2,%3,%4}, {%5,%6}, {%7,%7,%7}, %7;" ::"r"(
+            dst),
+        "l"(src + col), "r"(64), "r"(16), "r"(1), "l"(int64_t{128}),
+        "l"(int64_t{2048}), "r"(0)
+        : "memory");
+  }
+}
+#endif
+
+template <int Warps, bool UseAIU>
+__global__ void per_token_quant_fp8_persistent_kernel(const BF* x, uint8_t* out,
+                                                      float* scales, int rows,
+                                                      int k) {
+  extern __shared__ __align__(128) char staging[];
+  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  const int stride = (k * sizeof(BF) + 127) / 128 * 128;
+  auto* buf = reinterpret_cast<Pack*>(staging + warp * stride);
+  for (int64_t row = blockIdx.x * Warps + warp; row < rows;
+       row += gridDim.x * Warps) {
+    const BF* src = x + row * k;
+#if __HGGC_ARCH__ == 150
+    if constexpr (UseAIU)
+      stage_aiu_row(buf, src, k);
+    else
+#endif
+    {
+      for (int i = lane; i < k / 16; i += 32) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+          __pipeline_memcpy_async(buf + 2 * i + j, src + i * 16 + j * 8, 16);
+      }
+    }
+    __pipeline_commit();
+    __pipeline_wait_prior(0);
+    __syncwarp();
+    auto maximum = __float2bfloat162_rn(0.f);
+    for (int i = lane; i < k / 16; i += 32) {
+      const auto* pairs = reinterpret_cast<const Pair*>(buf + i * 2);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) maximum = __hmax2(maximum, __habs2(pairs[j]));
+    }
+    float scale = warp_max(fmaxf(__bfloat162float(maximum.x),
+                                 __bfloat162float(maximum.y))) /
+                  448.f;
+    if (lane == 0) scales[row] = scale;
+    float inv = scale == 0.f ? 0.f : 1.f / scale;
+    for (int i = lane; i < k / 16; i += 32) {
+      auto* dest = reinterpret_cast<Bytes*>(out + row * k + i * 16);
+      dest[0] = quant_pack(buf[i * 2], inv);
+      dest[1] = quant_pack(buf[i * 2 + 1], inv);
+    }
+    __syncwarp();
+  }
+}
+
+// DeepSeek V4 clamp mode of SGLang SiluMulFp8TP<256,true,false>.
+// Each thread caches its eight rounded BF16 products in shared memory.
+__global__ __launch_bounds__(
+    threads, 2) void silu_and_mul_post_per_token_quant_fp8_kernel(const BF* x,
+                                                                  uint8_t* out,
+                                                                  float* scales,
+                                                                  int k,
+                                                                  float limit) {
+  int row = blockIdx.x;
+  x += int64_t(row) * 2 * k;
+  extern __shared__ __align__(16) char shared[];
+  auto* products = reinterpret_cast<Pack*>(shared);
+  auto* partial = reinterpret_cast<float*>(shared + k * sizeof(BF));
+  Pair hi = __float2bfloat162_rn(limit), lo = __float2bfloat162_rn(-limit);
+  float maximum = 0.f;
+  for (int i = threadIdx.x; i < k / 8; i += threads) {
+    Pack g = read_pack(x + i * 8), u = read_pack(x + k + i * 8);
+    Pair* gates = reinterpret_cast<Pair*>(&g);
+    const Pair* ups = reinterpret_cast<const Pair*>(&u);
+    Pair max2 = __float2bfloat162_rn(0.f);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      Pair gate = __hmin2(gates[j], hi);
+      Pair up = __hmin2(__hmax2(ups[j], lo), hi);
+      float a = __bfloat162float(gate.x), b = __bfloat162float(gate.y);
+#if __HGGC_ARCH__ == 150
+      Pair silu = __floats2bfloat162_rn(a * __ppu_sgmdf(a), b * __ppu_sgmdf(b));
+#else
+      Pair silu =
+          __floats2bfloat162_rn(a / (1.f + expf(-a)), b / (1.f + expf(-b)));
+#endif
+      gates[j] = __hmul2(up, silu);
+      max2 = __hmax2(max2, __habs2(gates[j]));
+    }
+    products[i] = g;
+    maximum = fmaxf(maximum,
+                    fmaxf(__bfloat162float(max2.x), __bfloat162float(max2.y)));
+  }
+  // SGLang compiles only the fused kernel with -use_fast_math.
+  float scale = fmaxf(block_max(maximum, partial), 1e-10f) * (1.f / 448.f);
+  if (threadIdx.x == 0) scales[row] = scale;
+  float inv = __fdividef(1.f, scale);
+  for (int i = threadIdx.x; i < k / 8; i += threads)
+    reinterpret_cast<Bytes*>(out + int64_t(row) * k)[i] =
+        quant_pack(products[i], inv);
+}
+
+void check(hggcError_t status) {
+  STD_TORCH_CHECK(status == hggcSuccess, hggcGetErrorString(status));
+}
+
+struct Geometry {
+  int warps = 0;
+  int blocks = 0;
+  int bytes = 0;
+};
+
+struct SmemConfig {
+  std::once_flag once;
+  std::atomic<bool> ready{false};
+};
+
+template <int Warps, bool UseAIU>
+void consider(Geometry& best, int stride, const hggcDeviceProp& prop, int device,
+              hggcStream_t stream) {
+  int bytes = stride * Warps;
+  if (bytes > prop.sharedMemPerBlockOptin) return;
+  auto kernel = per_token_quant_fp8_persistent_kernel<Warps, UseAIU>;
+  if (bytes > prop.sharedMemPerBlock) {
+    // get_device_prop() has initialized the process-wide device table.
+    static std::deque<SmemConfig> configs(device_properties.size());
+    auto& config = configs[device];
+    if (!config.ready.load()) {
+      // A cold capture can use a smaller CTA or the small-batch fallback.
+      hggcStreamCaptureStatus status;
+      check(hggcStreamIsCapturing(stream, &status));
+      if (status != hggcStreamCaptureStatusNone) return;
+      std::call_once(config.once, [&] {
+        check(hggcFuncSetAttribute(kernel,
+                                   hggcFuncAttributeMaxDynamicSharedMemorySize,
+                                   prop.sharedMemPerBlockOptin));
+        config.ready.store(true);
+      });
+    }
+  }
+  int blocks;
+  check(hggcOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel,
+                                                      Warps * 32, bytes));
+  if (blocks && Warps * blocks >= best.warps * best.blocks)
+    best = {Warps, blocks, bytes};
+}
+
+template <bool UseAIU>
+bool launch_persistent(const BF* x, uint8_t* out, float* scales, int rows,
+                       int k, hggcStream_t stream) {
+  auto* prop = get_device_prop();
+  const int stride = (k * sizeof(BF) + 127) / 128 * 128;
+  int device;
+  check(hggcGetDevice(&device));
+  Geometry best;
+  consider<2, UseAIU>(best, stride, *prop, device, stream);
+  consider<4, UseAIU>(best, stride, *prop, device, stream);
+  consider<8, UseAIU>(best, stride, *prop, device, stream);
+  if (!best.warps) return false;
+  int grid = std::min(prop->multiProcessorCount * best.blocks,
+                      (rows - 1) / best.warps + 1);
+  if (best.warps == 8)
+    per_token_quant_fp8_persistent_kernel<8, UseAIU>
+        <<<grid, 256, best.bytes, stream>>>(x, out, scales, rows, k);
+  else if (best.warps == 4)
+    per_token_quant_fp8_persistent_kernel<4, UseAIU>
+        <<<grid, 128, best.bytes, stream>>>(x, out, scales, rows, k);
+  else
+    per_token_quant_fp8_persistent_kernel<2, UseAIU>
+        <<<grid, 64, best.bytes, stream>>>(x, out, scales, rows, k);
+  return true;
+}
+
+}  // namespace
+
+void launch_sail_row_quant(const void* input, uint8_t* q, float* scales,
+                           int rows, int k, const float* upper, bool fused,
+                           float limit) {
+  if (!rows) return;
+  const auto* x = static_cast<const BF*>(input);
+  auto stream = get_current_cuda_stream();
+  if (upper) {
+    if (fused)
+      row_quant<true><<<rows, threads, k * sizeof(BF), stream>>>(
+          x, q, scales, k, upper, limit);
+    else
+      row_quant<false>
+          <<<rows, threads, 0, stream>>>(x, q, scales, k, upper, limit);
+  } else if (fused) {
+    silu_and_mul_post_per_token_quant_fp8_kernel<<<
+        rows, threads, k * sizeof(BF) + threads / 32 * sizeof(float), stream>>>(
+        x, q, scales, k, limit);
+  } else {
+    bool launched = false;
+    if (rows >= 16 * get_device_prop()->multiProcessorCount &&
+        (reinterpret_cast<uintptr_t>(x) & 15) == 0) {
+      if (k % 1024 == 0 && (reinterpret_cast<uintptr_t>(x) & 127) == 0)
+        launched = launch_persistent<true>(x, q, scales, rows, k, stream);
+      else
+        launched = launch_persistent<false>(x, q, scales, rows, k, stream);
+    }
+    if (!launched)
+      per_token_quant_fp8_small_batch_kernel<<<rows, threads, 0, stream>>>(
+          x, q, scales, k);
+  }
+  check(hggcGetLastError());
+}

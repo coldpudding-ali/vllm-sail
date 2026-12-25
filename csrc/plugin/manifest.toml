@@ -5,6 +5,7 @@ schema = 2
 [[extension]]
 name = "_C"
 device_sources = [
+  "csrc/plugin/quant/per_token_fp8.hg",
   "csrc/plugin/sampler_bf16.hg",
   "csrc/plugin/per_token_fp8.hg",
   "csrc/plugin/step5/step5_native_prefill_h8.hg",
@@ -23,6 +24,7 @@ device_sources = [
   "csrc/plugin/hy_v4/hy_v4_ihc_boundary.hg",
 ]
 bindings = [
+  "csrc/plugin/quant/quant_bindings.cpp",
   "csrc/plugin/ppu_bindings.cpp",
   "csrc/plugin/step5/step5_dsa_selector_v2_bindings.cpp",
   "csrc/plugin/lora/punica_ops.cpp",

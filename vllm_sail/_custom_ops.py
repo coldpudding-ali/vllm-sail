@@ -586,6 +586,40 @@ def ppu_sgmv_expand_slice(
     )
 
 
+@torch.compiler.assume_constant_result
+def _row_quant_available() -> bool:
+    from vllm_sail.utils.deep_gemm import is_ppu_15
+
+    return (
+        is_ppu_15()
+        and _ext_loaded("_C")
+        and hasattr(torch.ops._ppu_C, "row_quant_fp8_out")
+    )
+
+
+def can_row_quant(x: torch.Tensor, *, fused: bool = False) -> bool:
+    divisor = 2 if fused else 1
+    return (
+        x.device.type == "cuda"
+        and x.dtype == torch.bfloat16
+        and x.ndim == 2
+        and x.is_contiguous()
+        and x.shape[0] <= 2**31 - 1
+        and 0 < x.shape[1] <= 8192 * divisor
+        and x.shape[1] % (16 * divisor) == 0
+        and _row_quant_available()
+    )
+
+
+def row_quant_fp8(x, scale_ub=None, *, swiglu_limit=None):
+    _require("_C", "row_quant_fp8_out")
+    width = x.shape[1] if swiglu_limit is None else x.shape[1] // 2
+    quant = x.new_empty((x.shape[0], width), dtype=torch.float8_e4m3fn)
+    scales = x.new_empty((x.shape[0], 1), dtype=torch.float32)
+    torch.ops._ppu_C.row_quant_fp8_out(x, scale_ub, swiglu_limit, quant, scales)
+    return quant, scales
+
+
 def hy_v4_ihc_boundary(
     residual: torch.Tensor,
     x: torch.Tensor | None,

@@ -37,6 +37,16 @@
         "test_ids": ["fp8-linear"]
       },
       {
+        "id": "per-token-fp8-python",
+        "paths": [
+          "vllm_sail/patch/enhancement/fp8_quant.py",
+          "vllm_sail/_custom_ops.py",
+          "vllm_sail/model_executor/kernels/linear/scaled_mm/ppu.py",
+          "vllm_sail/patch/enhancement/models/deepseek_v4.py"
+        ],
+        "test_ids": ["per-token-fp8"]
+      },
+      {
         "id": "deepseek-indexer-int8-python",
         "paths": ["vllm_sail/models/deepseek_v4/ops/indexer.py", "vllm_sail/patch/enhancement/models/deepseek_v4.py", "vllm_sail/patch/enhancement/models/deepseek_v4_compressor.py"],
         "test_ids": ["deepseek-indexer-int8"]
@@ -159,6 +169,7 @@
     {"id": "numeric-flash-mla", "test": "tests/e2e/kernels/test_flash_mla_numeric.py", "boards": ["ppu10", "ppu15"], "requires": ["flash_mla", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {"test_packed_mla_cache_gather_matches_golden": ["ppu10"], "test_packed_mla_cache_rope_half_round_trips_exactly": ["ppu10"], "test_packed_mla_cache_routes_to_the_ppu_op": ["ppu10"]}},
     {"id": "numeric-pla", "test": "tests/e2e/kernels/test_pla_numeric.py", "boards": ["ppu10", "ppu15"], "requires": ["pla", "pla.decode", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
     {"id": "norm-quant", "test": "tests/e2e/tier_b/test_norm_quant.py", "boards": ["ppu10", "ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
+    {"id": "per-token-fp8", "test": "tests/e2e/tier_b/test_per_token_fp8_port.py", "boards": ["ppu15"], "requires": ["compressed_tensors", "deep_gemm", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
     {"id": "step5-dsa-sm80", "test": "tests/e2e/kernels/test_step5_dsa_sm80.py", "boards": ["ppu10"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
     {"id": "step5-dsa-optimizations", "test": "tests/e2e/kernels/test_step5_dsa_optimizations.py", "boards": ["ppu10", "ppu15"], "requires": ["torch", "triton", "vllm", "vllm_sail"], "board_overrides": {
       "test_sm80_direct_v1_preserves_oracle_metadata_graph_and_tail": ["ppu10"],

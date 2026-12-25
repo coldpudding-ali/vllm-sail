@@ -516,6 +516,17 @@ class PPUDeepGemmFP8ScaledMMLinearKernel(Fp8LinearKernel):
             return False, "The provided metadata is not supported."
         return True, None
 
+    def input_quant_key(self):
+        if (
+            ppu_envs.VLLM_SAIL_FUSE_SHARED_SILU_FP8
+            and self.config.activation_quant_key == kFp8DynamicTokenSym
+            and self.config.weight_quant_key == kFp8StaticChannelSym
+            and self.quant_fp8._forward_method == self.quant_fp8.forward_cuda
+            and self.quant_fp8.num_token_padding is None
+        ):
+            return kFp8DynamicTokenSym
+        return None
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         # Base class stores weight as [K, N] (col-major).
         # fp8_gemm_nt channelwise requires row-major [N, K], transpose here.

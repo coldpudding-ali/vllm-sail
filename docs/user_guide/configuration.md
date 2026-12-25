@@ -37,6 +37,18 @@ list of runtime backend toggles (`VLLM_SAIL_MOE_BACKEND`,
 `VLLM_SAIL_DENSE_BACKEND`, `VLLM_GDN_DECODE_KERNEL`, `VLLM_SAIL_QSA_KERNEL`,
 DeepGEMM/PLA/DeepSelect/DeepEP switches and fused quantization flags).
 
+On Zhenwu M890, `VLLM_SAIL_OPT_PER_TOKEN_FP8=1` enables the native dynamic
+per-token FP8 quantizer, and `VLLM_SAIL_FUSE_SHARED_SILU_FP8=1` enables fused
+clamped SwiGLU and FP8 quantization for supported DeepSeek shared experts.
+Both are opt-in. Unsupported inputs retain the existing implementation. See
+[Runtime Environment Variables](environment_variables.md) for their settings.
+
+Without a scale upper bound, these kernels follow SGLang's per-token FP8
+rounding: the dense path permits zero scales for zero rows, and fused SwiGLU
+uses a `1e-10` minimum row maximum. This differs from vLLM's default scale
+floor, so enabling these flags is not a bitwise-equivalence guarantee. When
+`scale_ub` is supplied, the quantizer preserves vLLM's bounded-scale behavior.
+
 For example, to request the MoE DeepGEMM backend:
 
 ```bash

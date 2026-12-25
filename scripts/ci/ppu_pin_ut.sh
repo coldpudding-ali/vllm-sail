@@ -91,4 +91,35 @@ if tests <= 0 or tests - skipped <= 0:
     )
     raise SystemExit(1)
 PY
+
+# The single-card M890 pin job has the PR wheels but no changed-file list.
+# Run just this operator suite against same-revision wheels, outside the checkout.
+if [[ "${REQUIRE_PR_ARTIFACT}" == true && "${PPU_CI_SOURCE_SHA:-}" == "${EXPECTED_SAIL_COMMIT}" ]]; then
+    python - "${WORK_DIR}" <<'PY' | tee -a "${UT_RESULTS_DIR}/pin-ut.log"
+import json
+import os
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+from scripts.ci import ppu_ops_runner as ops
+
+work = Path(sys.argv[1])
+isolated = work / "isolated"
+config = ops.ROOT / "scripts/ci/ppu_ops_tests.json"
+catalog = json.loads(config.read_bytes())["test_catalog"]
+entry, = (test for test in catalog if test["id"] == "per-token-fp8")
+ops.copy_test_tree(ops.ROOT, isolated)
+env = ops.clean_environment(os.environ, ops.ROOT, isolated)
+result, = ops.run_files([entry], "ppu15", config, isolated, work, env)
+print(entry["test"], result)
+print((work / "logs/per-token-fp8.log").read_text())
+junit = work / "junit/per-token-fp8.xml"
+if junit.is_file():
+    for prop in ET.parse(junit).iter("property"):
+        print(prop.get("name"), prop.get("value"))
+if result["outcome"] != "success":
+    raise SystemExit("M890 per-token FP8 device checks failed")
+PY
+fi
 echo "PPU PIN UT PASS"

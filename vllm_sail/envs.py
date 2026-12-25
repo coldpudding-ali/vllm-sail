@@ -66,6 +66,8 @@ if TYPE_CHECKING:
     VLLM_SAIL_USE_TRITON_INT8_QUANT: bool = True
     VLLM_SAIL_FP8_LOAD_POLICY: str | None = None
     VLLM_SAIL_ENABLE_FP8_TO_INT8: bool = False
+    VLLM_SAIL_OPT_PER_TOKEN_FP8: bool = False
+    VLLM_SAIL_FUSE_SHARED_SILU_FP8: bool = False
     VLLM_SAIL_KPOOL_DECODE_LOGITS: str = "paged"
     VLLM_SAIL_KPOOL_MAX_DENSE_POOLS: int = 1 << 21
     VLLM_SAIL_QSA_KERNEL: str = "auto"
@@ -121,6 +123,8 @@ if TYPE_CHECKING:
     VLLM_PPU_USE_TRITON_INT8_QUANT: bool = True
     VLLM_PPU_FP8_LOAD_POLICY: str | None = None
     VLLM_PPU_ENABLE_FP8_TO_INT8: bool = False
+    VLLM_PPU_OPT_PER_TOKEN_FP8: bool = False
+    VLLM_PPU_FUSE_SHARED_SILU_FP8: bool = False
     VLLM_PPU_STEP5_DSA_SCORES: str = "v0"
     VLLM_PPU_STEP5_DSA_SCORE_MAX_BYTES: int = 1 << 30
     VLLM_PPU_STEP5_DSA_SCORE_DECODE: str = "v0"
@@ -1053,6 +1057,25 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         description=(
             "Default loading-time FP8 conversion policy when no explicit "
             "`--quantization` argument is supplied."
+        ),
+    ),
+    _bool_spec(
+        "VLLM_SAIL_OPT_PER_TOKEN_FP8",
+        section="Quantization",
+        default=False,
+        description=(
+            "On Zhenwu M890, use the native row quantizer for contiguous BF16 "
+            "activations with dynamic per-token E4M3 scaling."
+        ),
+    ),
+    _bool_spec(
+        "VLLM_SAIL_FUSE_SHARED_SILU_FP8",
+        section="Quantization",
+        default=False,
+        description=(
+            "On Zhenwu M890, fuse clamped SwiGLU with per-token FP8 quantization "
+            "for DeepSeek V4/V4.1 shared experts whose down projection accepts "
+            "prequantized activations."
         ),
     ),
     _bool_spec(

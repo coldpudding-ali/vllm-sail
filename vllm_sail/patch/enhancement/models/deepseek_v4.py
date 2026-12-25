@@ -375,6 +375,62 @@ def _deepseek_v4_moe_init(self, vllm_config, *args, **kwargs):
         int8_mega_moe_config.reset(token)
 
 
+@patch(
+    "vllm.models.deepseek_v4.nvidia.model",
+    "DeepseekV4MLP.forward",
+    reason="Fuse clamped shared-expert SwiGLU and per-token FP8 down-projection input.",
+    remove_when="DeepSeek shared experts query a platform activation-quantization hook.",
+)
+def shared_expert_forward(self, x):
+    from vllm_sail import envs
+
+    original = getattr(shared_expert_forward, PATCH_MARKER)[
+        "vllm.models.deepseek_v4.nvidia.model.DeepseekV4MLP.forward"
+    ]
+    if not current_platform.is_ppu() or not envs.VLLM_SAIL_FUSE_SHARED_SILU_FP8:
+        return original(self, x)
+
+    from vllm.model_executor.layers.activation import SiluAndMulWithClamp
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        QuantizedActivation,
+        get_input_quant_key,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kFp8DynamicTokenSym,
+    )
+
+    from vllm_sail._custom_ops import (
+        can_row_quant,
+        row_quant_fp8,
+    )
+
+    if not (
+        self.down_proj.prefix.endswith("shared_experts.down_proj")
+        and self.down_proj.input_is_parallel
+        and isinstance(self.act_fn, SiluAndMulWithClamp)
+        and self.act_fn._forward_method == self.act_fn.forward_cuda
+        and self.act_fn.alpha == 1.0
+        and self.act_fn.beta == 0.0
+        and get_input_quant_key(self.down_proj) == kFp8DynamicTokenSym
+    ):
+        return original(self, x)
+
+    gate_up, _ = self.gate_up_proj(x)
+    if can_row_quant(gate_up, fused=True):
+        quant, scale = row_quant_fp8(
+            gate_up,
+            getattr(self.down_proj, "input_scale_ub", None),
+            swiglu_limit=self.act_fn.swiglu_limit,
+        )
+        activation = QuantizedActivation(
+            quant, scale, gate_up.dtype, quant.shape, kFp8DynamicTokenSym
+        )
+    else:
+        activation = self.act_fn(gate_up)
+    out, _ = self.down_proj(activation)
+    return out
+
+
 # Only import this optional extension for a dedicated eager prefill service.
 if sail_envs.VLLM_SAIL_EPLB_PREFILL_BOOTSTRAP:
     from . import prefill_eplb as _prefill_eplb  # noqa: F401

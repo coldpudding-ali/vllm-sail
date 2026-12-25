@@ -8,6 +8,10 @@ from vllm.model_executor.layers.quantization import input_quant_fp8 as _quant
 from vllm.platforms import current_platform
 
 from vllm_sail import envs as ppu_envs
+from vllm_sail._custom_ops import (
+    can_row_quant,
+    row_quant_fp8,
+)
 from vllm_sail.patch.utils import patch
 
 _META = dict(
@@ -46,6 +50,19 @@ def forward_cuda(self, x, scale=None, scale_ub=None, use_triton=False):
         )
         return q, scales
     # PPU MODIFICATION: begin
+    # The opt-in row quantizer also supports an explicit scale upper bound.
+    if (
+        not self.is_group_quant
+        and current_platform.is_ppu()
+        and ppu_envs.VLLM_SAIL_OPT_PER_TOKEN_FP8
+        and self.use_per_token_if_dynamic
+        and not self.static
+        and scale is None
+        and self.num_token_padding is None
+        and _quant._FP8_DTYPE == torch.float8_e4m3fn
+        and can_row_quant(x)
+    ):
+        return row_quant_fp8(x, scale_ub)
     # Use HGGC by default on M890. Keep the upstream op visible to compiler
     # fusion and preserve upstream handling of padding and scale bounds.
     if (
