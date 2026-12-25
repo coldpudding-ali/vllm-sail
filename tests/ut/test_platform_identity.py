@@ -169,8 +169,9 @@ def test_management_queries_are_lazy(platform_classes, monkeypatch):
 
 
 @pytest.mark.upstream_source
+@pytest.mark.parametrize("visible_ids", [None, [1, 0]], ids=["from-mask", "assigned"])
 def test_hgml_queries_use_the_upstream_device_namespaces(
-    platform_classes, upstream_source_root, monkeypatch
+    platform_classes, upstream_source_root, monkeypatch, visible_ids
 ):
     platform, cuda_base = platform_classes
     interface = upstream_source_root / "vllm/platforms/interface.py"
@@ -188,7 +189,11 @@ def test_hgml_queries_use_the_upstream_device_namespaces(
         implementation = function(
             interface,
             f"Platform.{method}",
-            {"os": os, "_assigned_physical_gpu_ids": assigned},
+            {
+                "os": os,
+                "_assigned_physical_gpu_ids": assigned,
+                "_assigned_visible_device_ids": visible_ids,
+            },
         )
         monkeypatch.setattr(
             cuda_base, method, classmethod(implementation), raising=False
@@ -217,6 +222,7 @@ def test_hgml_queries_use_the_upstream_device_namespaces(
     # DeviceCapability is replaced by a tuple-like stand-in in the fixture.
     assert platform.device_count() == 2
     assert platform.logical_device_id_to_visible_device_id(0) == 1
+    assert platform.logical_device_id_to_visible_device_id(1) == 0
     assert platform.get_device_capability(0) == (8, 2)
     assert platform.get_device_name(0) == "PPU 1"
     assert platform.get_device_total_memory(0) == 2048
