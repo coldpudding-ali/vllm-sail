@@ -430,13 +430,19 @@ def test_mla_attention_spec_indexer_geometry_defaults_none(installed) -> None:
     assert spec.indexer_q_head_dim is None
 
 
+@pytest.fixture(params=["opaque", "head_major", "slot_major"])
+def head_slot_layout(installed, request):
+    from vllm.v1.kv_cache_interface import KVHeadSlotLayout
+
+    return KVHeadSlotLayout(request.param)
+
+
 @pytest.mark.requires_runtime
-@pytest.mark.parametrize("head_major", [False, True])
-def test_mla_stage_projection_preserves_indexer_geometry(installed, head_major) -> None:
+def test_mla_stage_projection_preserves_indexer_geometry(head_slot_layout) -> None:
     from vllm.v1.kv_cache_interface import KVCacheGroup
 
     spec = _make_mla_spec(
-        indexer_n_head=64, indexer_q_head_dim=128, kv_head_major_slots=head_major
+        indexer_n_head=64, indexer_q_head_dim=128, head_slot_layout=head_slot_layout
     )
     group = KVCacheGroup(
         kv_cache_specs={"a": spec, "b": spec},
@@ -448,19 +454,18 @@ def test_mla_stage_projection_preserves_indexer_geometry(installed, head_major) 
     assert stage.layer_names == ["b"]
     projected = stage.kv_cache_specs["b"]
     assert (projected.indexer_n_head, projected.indexer_q_head_dim) == (64, 128)
-    assert projected.kv_head_major_slots is head_major
+    assert projected.head_slot_layout is head_slot_layout
     assert group.layer_names == ["a", "b"]
 
 
 @pytest.mark.requires_runtime
-@pytest.mark.parametrize("head_major", [False, True])
-def test_mla_spec_dataclass_operations_preserve_indexer_geometry(installed, head_major):
+def test_mla_spec_dataclass_operations_preserve_indexer_geometry(head_slot_layout):
     from dataclasses import fields, replace
 
     from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
     spec = _make_mla_spec(
-        indexer_n_head=64, indexer_q_head_dim=128, kv_head_major_slots=head_major
+        indexer_n_head=64, indexer_q_head_dim=128, head_slot_layout=head_slot_layout
     )
     same = replace(spec)
     resized = replace(spec, block_size=256)
@@ -483,7 +488,7 @@ def test_mla_spec_dataclass_operations_preserve_indexer_geometry(installed, head
     assert type(unique_spec) is MLAAttentionSpec
     assert (unique_spec.indexer_n_head, unique_spec.indexer_q_head_dim) == (64, 128)
     assert all(
-        item.kv_head_major_slots is head_major
+        item.head_slot_layout is head_slot_layout
         for item in (same, *group.kv_cache_specs.values())
     )
 
