@@ -47,17 +47,13 @@ def test_ppu_inherits_validating_mla_prefill_hook(
         {"logger": NS(debug_once=lambda *args: None)},
     )
 
-    class NvmlCudaPlatform:
+    class CudaPlatformBase:
         get_mla_prefill_backend_cls = classmethod(hook)
-
-        @classmethod
-        def get_device_capability(cls):
-            return device
 
     modules = {
         "torch": NS(backends=NS(cuda=NS(enable_cudnn_sdp=lambda value: None))),
         "vllm.logger": NS(init_logger=logging.getLogger),
-        "vllm.platforms.cuda": NS(NvmlCudaPlatform=NvmlCudaPlatform),
+        "vllm.platforms.cuda": NS(CudaPlatformBase=CudaPlatformBase),
         "vllm.platforms.interface": NS(
             DeviceCapability=tuple, PlatformEnum=NS(CUDA=object())
         ),
@@ -78,6 +74,7 @@ def test_ppu_inherits_validating_mla_prefill_hook(
     platform = module.PPUPlatform
     assert "get_mla_prefill_backend_cls" not in platform.__dict__
     assert platform.is_ppu()
+    monkeypatch.setattr(platform, "get_device_capability", lambda: device)
     config = NS(mla_dimensions=NS())
     if rejection:
         with pytest.raises(ValueError, match="FLASH_ATTN"):
