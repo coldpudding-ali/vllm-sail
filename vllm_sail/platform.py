@@ -2,31 +2,25 @@
 """The PPU platform.
 
 PPU hardware is CUDA-compatible, so this class inherits
-:class:`vllm.platforms.cuda.NvmlCudaPlatform` and reuses upstream vLLM's CUDA
+:class:`vllm.platforms.cuda.CudaPlatformBase` and reuses upstream vLLM's CUDA
 attention backends, distributed communication, compilation and kernel
-infrastructure wholesale. Only genuine PPU differences are overridden.
-
-Deliberately inherited from ``NvmlCudaPlatform`` (do not re-implement):
-``set_device``, ``get_current_memory_usage``, ``get_vit_attn_backend``,
-``get_device_communicator_cls``, ``supports_fp8``,
-``opaque_attention_op``, ``get_static_graph_wrapper_cls``,
-``stateless_init_device_torch_dist_pg``, ``device_count``,
-``check_if_supports_dtype``, ``insert_blocks_to_device``,
-``swap_out_blocks_to_host``, ``support_hybrid_kv_cache``,
-``support_static_graph_mode``, ``num_compute_units``,
-``use_custom_op_collectives``.
+infrastructure. Device management queries use the SAIL SDK's HGML library.
 """
 
 from __future__ import annotations
 
+import os
 from functools import cache
+from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 from vllm.logger import init_logger
-from vllm.platforms.cuda import NvmlCudaPlatform
+from vllm.platforms.cuda import CudaPlatformBase
 from vllm.platforms.interface import DeviceCapability, PlatformEnum
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+from vllm_sail.native.hgml import HgmlError, get_hgml
 
 if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig, VllmConfig
@@ -105,7 +99,7 @@ def _get_backend_priorities(
     ]
 
 
-class PPUPlatform(NvmlCudaPlatform):
+class PPUPlatform(CudaPlatformBase):
     """vLLM platform for PPU accelerators.
 
     ``_enum`` is deliberately ``PlatformEnum.CUDA`` rather than
@@ -140,6 +134,210 @@ class PPUPlatform(NvmlCudaPlatform):
     ray_noset_device_env_vars: list[str] = [
         "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES",
     ]
+
+    @classmethod
+    def device_control_id_to_physical_device_id(cls, device_id: str) -> int:
+        if device_id.strip().startswith(("GPU-", "PPU-")):
+            return get_hgml().index_by_uuid(device_id.strip())
+        index = int(device_id)
+        if index < 0:
+            raise ValueError(f"Invalid PPU device ID {device_id!r}")
+        return index
+
+    @classmethod
+    def _visible_physical_ids(cls) -> list[int] | None:
+        visible = os.environ.get(cls.device_control_env_var)
+        if visible is None:
+            return None
+        if not visible or visible.split(",", 1)[0] == "-1":
+            return []
+
+        entries = visible.split(",")
+        numeric = all(entry.isascii() and entry.isdecimal() for entry in entries)
+        uuids = all(
+            entry.startswith(("GPU-", "PPU-"))
+            and len(entry) > 4
+            and not any(char.isspace() for char in entry)
+            for entry in entries
+        )
+        if not (numeric or uuids):
+            raise ValueError(
+                f"Cannot resolve {cls.device_control_env_var}={visible!r} via HGML: "
+                "expected only ordinals or only UUIDs"
+            )
+        indices = [cls.device_control_id_to_physical_device_id(e) for e in entries]
+        if len(set(indices)) != len(indices):
+            raise ValueError(f"Duplicate PPU devices in {cls.device_control_env_var}")
+        return indices
+
+    @classmethod
+    def _hgml_visible_ids(cls) -> range | list[int]:
+        indices = cls._visible_physical_ids()
+        if indices == []:
+            return indices
+        count = get_hgml().count()
+        if indices is None:
+            return range(count)
+        if max(indices) >= count:
+            raise ValueError(
+                f"{cls.device_control_env_var} references an ordinal outside "
+                f"HGML's {count} devices"
+            )
+        return indices
+
+    @classmethod
+    def device_count(cls) -> int:
+        if torch.cuda.is_initialized():
+            # Query the runtime count directly. Some Torch versions prefer
+            # a management-library probe even after initialization.
+            return torch._C._cuda_getDeviceCount()
+        try:
+            return len(cls._hgml_visible_ids())
+        except (HgmlError, ValueError) as exc:
+            raise RuntimeError(
+                f"Cannot determine visible PPU count before Torch initialization: {exc}"
+            ) from exc
+
+    @classmethod
+    def _logical_to_torch_device_id(
+        cls, device_id: int, assigned: list[int] | None
+    ) -> int:
+        if assigned is None:
+            return device_id
+        physical_id = assigned[device_id]
+        visible_ids = cls._visible_physical_ids()
+        if visible_ids is None:
+            return physical_id
+        if len(visible_ids) != cls.device_count() or physical_id not in visible_ids:
+            raise ValueError(
+                f"Cannot map assigned PPU {physical_id} to a Torch-visible ordinal "
+                f"using {cls.device_control_env_var}"
+            )
+        return visible_ids.index(physical_id)
+
+    @classmethod
+    def get_device_capability(cls, device_id: int = 0) -> DeviceCapability | None:
+        try:
+            if device_id < 0:
+                raise IndexError(f"Negative visible PPU ordinal {device_id}")
+            if torch.cuda.is_initialized():
+                if device_id >= cls.device_count():
+                    raise IndexError(f"PPU ordinal {device_id} is not visible to Torch")
+                return DeviceCapability(*torch.cuda.get_device_capability(device_id))
+            index = cls._hgml_visible_ids()[device_id]
+            return DeviceCapability(*get_hgml().capability(index))
+        except (RuntimeError, IndexError, ValueError) as exc:
+            logger.debug(
+                "Cannot query capability of visible PPU %s: %s", device_id, exc
+            )
+            return None
+
+    @classmethod
+    def _get_logical_device_property(cls, device_id: int, property_name: str):
+        from vllm.platforms.interface import get_assigned_physical_gpu_ids
+
+        if device_id < 0:
+            raise IndexError(f"Negative logical PPU ordinal {device_id}")
+        initialized = torch.cuda.is_initialized()
+        assigned = get_assigned_physical_gpu_ids()
+        try:
+            # Assigned IDs already identify a physical PPU, including devices
+            # outside this process's mask. Unassigned IDs follow Torch's
+            # visible ordering once the runtime has applied the mask.
+            if not initialized or assigned is not None:
+                if assigned is None and os.environ.get(cls.device_control_env_var):
+                    index = cls._hgml_visible_ids()[device_id]
+                else:
+                    index = cls.device_id_to_physical_device_id(device_id)
+                return getattr(get_hgml(), property_name)(index)
+        except (HgmlError, IndexError, ValueError) as exc:
+            if not initialized:
+                raise RuntimeError(
+                    f"Cannot query {property_name} of logical PPU {device_id} "
+                    f"before Torch initialization: {exc}"
+                ) from exc
+            logger.debug(
+                "HGML %s query for logical PPU %s failed: %s",
+                property_name,
+                device_id,
+                exc,
+            )
+
+        visible_id = cls._logical_to_torch_device_id(device_id, assigned)
+        if not 0 <= visible_id < cls.device_count():
+            raise IndexError(f"Logical PPU {device_id} is not visible to Torch")
+        return getattr(torch.cuda.get_device_properties(visible_id), property_name)
+
+    @classmethod
+    def get_device_name(cls, device_id: int = 0) -> str:
+        return cls._get_logical_device_property(device_id, "name")
+
+    @classmethod
+    def get_device_uuid(cls, device_id: int = 0) -> str:
+        return get_hgml().uuid(cls.device_id_to_physical_device_id(device_id))
+
+    @classmethod
+    def get_device_total_memory(cls, device_id: int = 0) -> int:
+        return cls._get_logical_device_property(device_id, "total_memory")
+
+    @classmethod
+    def is_fully_connected(cls, physical_device_ids: list[int]) -> bool:
+        # A positive HGML peer status alone does not establish the guarantees
+        # required by vLLM's CUDA custom all-reduce or NVLink fabric paths.
+        return False
+
+    @classmethod
+    def is_confidential_compute(cls) -> bool:
+        return False
+
+    @classmethod
+    def log_warnings(cls) -> None:
+        # vLLM invokes this during platform import. Keep SDK initialization
+        # deferred until the first device query.
+        pass
+
+    @classmethod
+    def get_all_gpu_pci_bus_ids(cls) -> dict[int, str]:
+        hgml = get_hgml()
+        buses = {index: hgml.pci_bus_id(index) for index in range(hgml.count())}
+        if not buses:
+            raise HgmlError("HGML returned no PPU PCI bus IDs")
+        return buses
+
+    @classmethod
+    def _get_physical_device_numa_node(cls, index: int) -> int | None:
+        try:
+            node = get_hgml().numa_node(index)
+            cpulist = Path(f"/sys/devices/system/node/node{node}/cpulist")
+            if cpulist.read_text().strip():
+                return node
+        except (HgmlError, OSError):
+            pass
+        return None
+
+    @classmethod
+    def get_device_numa_node(cls, device_id: int = 0) -> int | None:
+        try:
+            index = cls.device_id_to_physical_device_id(device_id)
+        except (HgmlError, IndexError, ValueError):
+            return None
+        return cls._get_physical_device_numa_node(index)
+
+    @classmethod
+    def get_all_device_numa_nodes(cls) -> list[int] | None:
+        try:
+            nodes = []
+            indices = cls._hgml_visible_ids()
+            if torch.cuda.is_initialized() and len(indices) != cls.device_count():
+                return None
+            for index in indices:
+                node = cls._get_physical_device_numa_node(index)
+                if node is None:
+                    return None
+                nodes.append(node)
+            return nodes
+        except (HgmlError, IndexError, ValueError):
+            return None
 
     @classmethod
     def is_ppu(cls) -> bool:

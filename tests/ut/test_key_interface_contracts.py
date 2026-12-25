@@ -22,8 +22,8 @@ from tests.support.upstream import dataclass_method, resolve_symbol
             ("is_cuda", "is_cuda_alike", "is_out_of_tree", "is_sleep_mode_available"),
         ),
         (
-            "vllm.platforms.cuda.NvmlCudaPlatform",
-            ("get_device_capability", "get_device_name"),
+            "vllm.platforms.cuda.CudaPlatformBase",
+            ("set_device", "get_device_communicator_cls", "check_and_update_config"),
         ),
         (
             "vllm.model_executor.custom_op.CustomOp",

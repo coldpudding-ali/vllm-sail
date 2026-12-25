@@ -106,7 +106,7 @@ def fake_platform_env(monkeypatch):
     cuda_enum = object()
     calls: list[str] = []
 
-    class NvmlCudaPlatform:
+    class CudaPlatformBase:
         @classmethod
         def import_kernels(cls) -> None:
             calls.append("super.import_kernels")
@@ -137,7 +137,7 @@ def fake_platform_env(monkeypatch):
             )
         ),
         "vllm.logger": types.SimpleNamespace(init_logger=logging.getLogger),
-        "vllm.platforms.cuda": types.SimpleNamespace(NvmlCudaPlatform=NvmlCudaPlatform),
+        "vllm.platforms.cuda": types.SimpleNamespace(CudaPlatformBase=CudaPlatformBase),
         "vllm.platforms.interface": types.SimpleNamespace(
             DeviceCapability=tuple, PlatformEnum=types.SimpleNamespace(CUDA=cuda_enum)
         ),
