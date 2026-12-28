@@ -330,7 +330,8 @@ def test_kpool_real_chunk_metadata_keeps_full_cache_and_compact_tail_coordinates
 ):
     """Real split, chunk builder, dataclass, and expansion; cache writes and native scoring are boundaries."""
     from dataclasses import dataclass
-    from typing import NamedTuple
+
+    from tests.support.source import load_shardq_split
 
     torch = pytest.importorskip("torch")
     np = pytest.importorskip("numpy")
@@ -341,6 +342,7 @@ def test_kpool_real_chunk_metadata_keeps_full_cache_and_compact_tail_coordinates
         pcp_partitioned=False,
         num_reqs=2,
         query_start_loc_cpu=query_start,
+        query_start_loc=query_start,
         seq_lens_cpu_upper_bound=seq_lens,
     )
     config = NS(
@@ -356,24 +358,17 @@ def test_kpool_real_chunk_metadata_keeps_full_cache_and_compact_tail_coordinates
     split_namespace = dict(
         __name__=__name__,
         np=np,
-        NamedTuple=NamedTuple,
-        get_tp_group=lambda: NS(world_size=2, rank_in_group=0),
         split_decodes_and_prefills=lambda *a, **kw: (0, 2, 0, 12),
     )
-    shard_path = upstream_source_root / "vllm/v1/attention/ops/shardq.py"
     function(
         upstream_source_root / "vllm/v1/attention/backend.py",
         "max_decode_query_len",
         split_namespace,
     )
-    for name in (
-        "zigzag_split",
-        "can_use_sequence_parallel_shardq",
-        "ShardQSplit",
-        "build_shardq_split",
-    ):
-        function(shard_path, name, split_namespace)
-    split = split_namespace["build_shardq_split"](common, config) if shard else None
+    build_split = load_shardq_split(
+        upstream_source_root, split_namespace, NS(world_size=2, rank_in_group=0)
+    )
+    split = build_split(common, config) if shard else None
     indices = (
         torch.tensor(split.local_token_ids, dtype=torch.int64)
         if split is not None

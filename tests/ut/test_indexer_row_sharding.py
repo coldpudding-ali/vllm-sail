@@ -9,6 +9,8 @@ import pytest
 class Values:
     """CPU buffer boundary double; numpy() returns a writable shared view without copying outputs."""
 
+    device = "cpu"
+
     def __init__(self, values):
         import numpy as np
 
@@ -51,11 +53,9 @@ class Values:
 @pytest.fixture
 def row_shard_case():
     def make(compress_ratio, shard, upstream_source_root):
-        from typing import NamedTuple
-
         import numpy as np
 
-        from tests.support.source import function
+        from tests.support.source import function, load_shardq_split
 
         compressed_calls, shard_calls = [], []
         table, slot_mapping, compressed_slots = object(), object(), object()
@@ -69,12 +69,9 @@ def row_shard_case():
             speculative_config=None,
             model_config=NS(hf_text_config=NS(index_topk=8)),
         )
-        shard_path = upstream_source_root / "vllm/v1/attention/ops/shardq.py"
         shard_namespace = {
             "__name__": __name__,
-            "NamedTuple": NamedTuple,
             "np": np,
-            "get_tp_group": lambda: NS(world_size=2, rank_in_group=0),
             "split_decodes_and_prefills": lambda *args, **kwargs: (0, 1, 0, 8),
         }
         function(
@@ -82,15 +79,9 @@ def row_shard_case():
             "max_decode_query_len",
             shard_namespace,
         )
-        for name in ("zigzag_split", "can_use_sequence_parallel_shardq", "ShardQSplit"):
-            function(shard_path, name, shard_namespace)
-        assert shard_namespace["ShardQSplit"]._fields == (
-            "num_decode_tokens",
-            "token_ids",
-            "num_tokens_per_rank",
-            "sequence_parallel",
+        build_split = load_shardq_split(
+            upstream_source_root, shard_namespace, NS(world_size=2, rank_in_group=0)
         )
-        build_split = function(shard_path, "build_shardq_split", shard_namespace)
         common = NS(
             pcp_partitioned=False,
             num_reqs=1,
@@ -122,7 +113,7 @@ def row_shard_case():
             vllm_config=config,
             tp_size=2,
             use_shardq=shard,
-            use_sp_shardq=False,
+            use_q_proj_pcp=False,
             fused_mqa_topk_eligible=False,
             device="cpu",
             _prefill_split_seq_lens=lambda value: value,
@@ -143,7 +134,13 @@ def row_shard_case():
         def split(*args):
             shard_calls.append(args)
             assert args == (common, config, False)
-            return build_split(*args)
+            plan = build_split(*args)
+            assert not plan.q_proj_pcp and plan.num_decode_tokens == 0
+            assert plan.num_tokens_per_rank == [4, 4]
+            np.testing.assert_array_equal(
+                plan.local_token_ids, plan.local_token_ids_cpu
+            )
+            return plan
 
         def searchsorted(sorted_values, values, right=False, out_int32=False, out=None):
             result = np.searchsorted(

@@ -34,6 +34,12 @@ def case(modules):
             hf_text_config=NS(model_type="glm_moe_dsa", num_hidden_layers=78),
         ),
     )
+    config.parallel_config.for_group = lambda kind: NS(
+        prefill_context_parallel_size=config.parallel_config.tensor_parallel_size
+        if kind == "attention"
+        else 1,
+        decode_context_parallel_size=1,
+    )
     layer = NS(
         impl=FlashImpl(),
         num_heads=8,
@@ -74,6 +80,7 @@ def case(modules):
     mla = modules(
         "vllm.model_executor.layers.attention.mla_attention",
         MLAAttention=Attention,
+        ParallelGroup=NS(ATTENTION="attention", INDEXER="indexer"),
         allocate_shardq_buffers=Mock(),
     )
     modules(
@@ -81,8 +88,7 @@ def case(modules):
         FlashMLASparseImpl=FlashImpl,
         FlashMLASparseMetadataBuilder=Flash,
     )
-    # Exercise the installed methods, including the original implementations
-    # captured at import time and the common builder selected via super().
+    # Upstream now handles BF16 ShardQ metadata without a builder patch.
     load_patch(PATCH)
     return NS(
         layer=layer,
@@ -179,8 +185,7 @@ def test_shared_indexer_layout(
     case.builder.vllm_config = case.config
     case.builder.use_shardq = True
     case.builder.use_fp8_kv_cache = False
-    path = "common" if expected else "upstream"
-    assert case.builder.build(12, metadata=34) == (path, 12, 34)
+    assert case.builder.build(12, metadata=34) == ("upstream", 12, 34)
 
 
 @pytest.mark.upstream_source
@@ -197,11 +202,9 @@ def test_full_order_consumers_keep_source_rows(
     case, upstream_source_root, tp, tokens, mixed, share
 ):
     """A full-order consumer must still find the row at its original offset."""
-    from typing import NamedTuple
-
     import numpy as np
 
-    from tests.support.source import function
+    from tests.support.source import load_shardq_split
 
     config = case.config
     config.parallel_config.tensor_parallel_size = tp
@@ -230,31 +233,31 @@ def test_full_order_consumers_keep_source_rows(
 
     common = NS(
         num_reqs=1,
+        query_start_loc=NS(device="cpu"),
         query_start_loc_cpu=NS(diff=lambda: np.array([tokens]).view(QueryLengths)),
         seq_lens_cpu_upper_bound=np.array([tokens]),
     )
-    group = NS(world_size=tp)
+    group = NS(world_size=tp, rank_in_group=0)
     namespace = dict(
         __name__=__name__,
         np=np,
-        NamedTuple=NamedTuple,
-        get_tp_group=lambda: group,
         max_decode_query_len=lambda _: 3 if not mixed else 1,
         split_decodes_and_prefills=lambda *a, **kw: (0, 1, 0, tokens),
     )
-    path = upstream_source_root / "vllm/v1/attention/ops/shardq.py"
-    for name in ("zigzag_split", "can_use_sequence_parallel_shardq", "ShardQSplit"):
-        function(path, name, namespace)
-    build = function(path, "build_shardq_split", namespace)
+    build = load_shardq_split(upstream_source_root, namespace, group)
     split = build(common, config) if getattr(cache, "use_shardq", False) else None
     if not mixed and not share:
         # With no reuse the next step recomputes indices. Keep the fast path.
-        assert split.num_tokens_per_rank.tolist() == [1025, 1024]
+        assert split.num_tokens_per_rank == [1025, 1024]
         return
 
     for rank in range(tp):
         group.rank_in_group = rank
-        source = split.local_token_ids if split is not None else np.arange(tokens)
+        source = (
+            build(common, config).local_token_ids_cpu
+            if split is not None
+            else np.arange(tokens)
+        )
         rows = np.full(tokens, -1)
         rows[: len(source)] = source
         if mixed:
@@ -317,30 +320,47 @@ def test_unsupported_config_keeps_original_path(case, path, value):
     assert vars(case.layer.indexer.indexer_op.k_cache) == {"head_dim": 128}
 
 
-@pytest.mark.parametrize(
-    "model_type,ppu,shard,fp8,enabled,expected",
-    [
-        ("glm_moe_dsa", True, True, False, True, "common"),
-        ("glm5_next_text", True, True, False, True, "common"),
-        ("glm_moe_dsa", True, False, False, True, "upstream"),
-        ("glm5_next_text", False, True, False, True, "upstream"),
-        ("glm_moe_dsa", True, True, True, True, "upstream"),
-        ("glm_moe_dsa", True, True, False, False, "upstream"),
-        ("glm5_next_text", True, True, False, False, "upstream"),
-        ("deepseek_v32", True, True, False, True, "upstream"),
-        ("kimi_k3", True, True, False, True, "upstream"),
-        ("hy_v4", True, True, False, True, "upstream"),
-        (None, True, True, False, True, "upstream"),
-    ],
-)
-def test_only_glm_sharded_bf16_skips_fp8_local_builder(
-    case, model_type, ppu, shard, fp8, enabled, expected
-):
-    case.config.model_config.hf_text_config.model_type = model_type
-    case.config.attention_config.sparse_mla_shard_q = enabled
+@pytest.mark.parametrize("size", [1, 4, 8])
+def test_default_shardq_uses_the_attention_group(case, size):
+    case.config.attention_config.sparse_mla_shard_q = None
+    case.config.parallel_config.for_group = lambda kind: NS(
+        prefill_context_parallel_size=size if kind == "attention" else 1,
+        decode_context_parallel_size=1,
+    )
+    case.init_mla(case.layer)
+    assert case.layer.use_shardq is (size == 8)
 
-    case.current_platform.is_ppu = lambda: ppu
-    case.builder.vllm_config = case.config
-    case.builder.use_shardq = shard
-    case.builder.use_fp8_kv_cache = fp8
-    assert case.builder.build(12, metadata=34) == (expected, 12, 34)
+
+@pytest.mark.upstream_source
+@pytest.mark.parametrize("fp8", [False, True])
+def test_upstream_shardq_builder_only_creates_fp8_metadata_for_fp8(
+    upstream_source_root, fp8
+):
+    from tests.support.source import function
+
+    class Metadata:
+        pass
+
+    metadata, local = Metadata(), Metadata()
+    metadata.shardq = NS(attn_metadata=local)
+    common = object()
+    base = NS(build=Mock(return_value=metadata))
+    builder = NS(
+        use_fp8_kv_cache=fp8,
+        fp8_use_mixed_batch=False,
+        _build_fp8_separate_prefill_decode=Mock(return_value="global"),
+        _build_fp8_separate_prefill_decode_local=Mock(return_value="local"),
+    )
+    build = function(
+        upstream_source_root / "vllm/v1/attention/backends/mla/flashmla_sparse.py",
+        "FlashMLASparseMetadataBuilder.build",
+        {"super": lambda: base, "FlashMLASparseMetadata": Metadata},
+    )
+    assert build(builder, 0, common) is metadata
+    base.build.assert_called_once_with(0, common, False)
+    if fp8:
+        assert metadata.fp8_extra_metadata == "global"
+        assert local.fp8_extra_metadata == "local"
+    else:
+        builder._build_fp8_separate_prefill_decode.assert_not_called()
+        builder._build_fp8_separate_prefill_decode_local.assert_not_called()

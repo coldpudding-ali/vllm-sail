@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Honor vLLM's sparse_mla_shard_q setting for GLM with BF16 KV on PPU."""
+"""Enable GLM BF16 ShardQ for full-TP attention groups on PPU."""
 
 from __future__ import annotations
 
@@ -9,15 +9,11 @@ import torch
 from vllm.config import CUDAGraphMode, get_current_vllm_config
 from vllm.model_executor.layers.attention import mla_attention as mla
 from vllm.platforms import current_platform
-from vllm.v1.attention.backends.mla.flashmla_sparse import (
-    FlashMLASparseImpl,
-    FlashMLASparseMetadataBuilder,
-)
+from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseImpl
 
 from vllm_sail.patch.utils import patch
 
 _init = mla.MLAAttention.__init__
-_build = FlashMLASparseMetadataBuilder.build
 
 
 def _mtp_needs_full_topk(spec) -> bool:
@@ -37,11 +33,11 @@ def _mtp_needs_full_topk(spec) -> bool:
 
 
 def _glm_shardq_enabled(config) -> bool:
-    """Limit both hooks to the two GLM text architectures and BF16."""
+    """Limit the opt-in to the two GLM text architectures and BF16."""
     text = getattr(config.model_config, "hf_text_config", None)
     return (
         getattr(text, "model_type", None) in ("glm_moe_dsa", "glm5_next_text")
-        and config.attention_config.sparse_mla_shard_q
+        and config.attention_config.sparse_mla_shard_q is not False
         and config.model_config.dtype == torch.bfloat16
         # A skipped layer reports "auto" even when its indexer group serves FP8.
         and config.cache_config.cache_dtype in ("auto", "bfloat16")
@@ -54,8 +50,13 @@ def _eligible(layer, config, shardq_eligible: bool) -> bool:
     if not _glm_shardq_enabled(config):
         return False
     parallel = config.parallel_config
+    attention = parallel.for_group(mla.ParallelGroup.ATTENTION)
+    indexer = parallel.for_group(mla.ParallelGroup.INDEXER)
     if (
         parallel.tensor_parallel_size <= 1
+        or attention.prefill_context_parallel_size != parallel.tensor_parallel_size
+        or attention.decode_context_parallel_size != 1
+        or indexer.decode_context_parallel_size != 1
         or parallel.prefill_context_parallel_size != 1
         or parallel.decode_context_parallel_size != 1
         or parallel.use_ubatching
@@ -126,25 +127,3 @@ def init_mla(self, *args, **kwargs):
         cache.use_shardq = True
         cache.shardq_layer_name = self.layer_name
         self.shardq_index_entry_bytes = cache.head_dim
-
-
-@patch(
-    "vllm.v1.attention.backends.mla.flashmla_sparse",
-    "FlashMLASparseMetadataBuilder.build",
-    reason=(
-        "Upstream constructs rank-local FP8 metadata for every ShardQ split "
-        "and asserts that the full batch has FP8 metadata. BF16 needs only "
-        "the common sparse MLA metadata."
-    ),
-    remove_when="upstream guards local FP8 metadata construction by the cache dtype.",
-)
-@wraps(_build)
-def build_metadata(self, *args, **kwargs):
-    if (
-        current_platform.is_ppu()
-        and self.use_shardq
-        and not self.use_fp8_kv_cache
-        and _glm_shardq_enabled(self.vllm_config)
-    ):
-        return super(FlashMLASparseMetadataBuilder, self).build(*args, **kwargs)
-    return _build(self, *args, **kwargs)

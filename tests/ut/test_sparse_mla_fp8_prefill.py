@@ -11,7 +11,8 @@ from __future__ import annotations
 import ast
 import importlib.util
 from pathlib import Path
-from types import MethodType, SimpleNamespace as NS
+from types import MethodType
+from types import SimpleNamespace as NS
 
 import pytest
 
@@ -19,6 +20,7 @@ from tests.support.source import definition
 from vllm_sail import envs
 
 # The patch module imports torch at module scope, so every test needs it.
+pytestmark = pytest.mark.requires_runtime
 torch = pytest.importorskip("torch")
 
 MODULE = (
@@ -101,8 +103,8 @@ def fp8_prefill(monkeypatch, modules, patch_utils_module):
     mixed_calls, upstream_kernel_calls = [], []
     upstream_separate_calls = []
 
-    def use_fp8_mixed_batch(num_heads, use_hisparse, pcp_dcp_kv_gather):
-        mixed_calls.append((num_heads, use_hisparse, pcp_dcp_kv_gather))
+    def use_fp8_mixed_batch(num_heads, use_hisparse, use_dcp):
+        mixed_calls.append((num_heads, use_hisparse, use_dcp))
         return num_heads < 32
 
     def _bf16_flash_mla_kernel(
@@ -173,9 +175,7 @@ def fp8_prefill(monkeypatch, modules, patch_utils_module):
             kv.reshape(-1, kv.shape[-1]),
             None,
         ),
-        current_workspace_manager=lambda: NS(
-            get_simultaneous=lambda *specs: workspace
-        ),
+        current_workspace_manager=lambda: NS(get_simultaneous=lambda *specs: workspace),
         current_stream=lambda: NS(wait_event=lambda event: None),
         round_up=lambda value, multiple: (
             (value + multiple - 1) // multiple * multiple
@@ -232,13 +232,12 @@ def _impl(**overrides):
     return impl
 
 
-# Deployments that must not reach the quantized kernel. ``pcp_dcp`` is a runtime
-# flag rather than config, so each caller applies it to its own input.
+# The layer can use DCP even when the model-wide DCP size is one.
 UNSUPPORTED = [
     "platform",
     "capability",
     "dcp",
-    "pcp_dcp",
+    "layer_dcp",
     "bf16_cache",
     "bf16_model",
     "hisparse",
@@ -339,10 +338,10 @@ def test_mixed_batch_route_rejects_an_unsupported_deployment(fp8_prefill, disabl
     the only place these checks can run.
     """
     _break_one_condition(fp8_prefill, disable)
-    gather = disable == "pcp_dcp"
+    use_dcp = disable == "layer_dcp"
 
     with pytest.raises(RuntimeError, match=f"{ENV}=0"):
-        fp8_prefill.upstream.use_fp8_mixed_batch(12, False, gather)
+        fp8_prefill.upstream.use_fp8_mixed_batch(12, False, use_dcp=use_dcp)
 
     assert not fp8_prefill.mixed_calls
 
@@ -596,8 +595,7 @@ def test_shardq_prefill_hands_the_kernel_the_workspace_and_skips_the_copy(
     assert call["out"].data_ptr() == run.attn_out.data_ptr()
     assert tuple(run.attn_out.shape) == (TOKENS, HEADS, 512)
     assert any(
-        "writes straight into the output workspace" in m
-        for m in fp8_prefill.messages
+        "writes straight into the output workspace" in m for m in fp8_prefill.messages
     )
 
 

@@ -18,7 +18,7 @@ schema = 1
 
 # The exact upstream vLLM ref the corpus is translated from. Bumping this means
 # re-running tools/port_upstream_kernels.py and reviewing the diff.
-upstream_ref = "0aa7fa1d45820c68f84311eff691df5ce99b8a7a"
+upstream_ref = "26e4285ae427e415147d35d091963a8047c25168"
 
 # Compiled tiers, in the order CMake receives them. `x` must never appear here.
 # Must stay above [tiers]: a bare key after a table header belongs to that table.

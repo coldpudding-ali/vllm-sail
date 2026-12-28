@@ -207,7 +207,7 @@ def _unsupported(reason: str) -> RuntimeError:
     )
 
 
-def _require_quantized_prefill(pcp_dcp_kv_gather: bool) -> None:
+def _require_quantized_prefill(use_dcp: bool) -> None:
     """Raise unless this deployment fits the quantized prefill kernel.
 
     Called from ``use_fp8_mixed_batch``, which upstream runs while building the
@@ -240,14 +240,11 @@ def _require_quantized_prefill(pcp_dcp_kv_gather: bool) -> None:
     cache_dtype = vllm_config.cache_config.cache_dtype
     model_dtype = vllm_config.model_config.dtype
     index_topk = vllm_config.model_config.hf_text_config.index_topk
-    if pcp_dcp_kv_gather:
-        # The cross-rank gather path builds its own chunk workspace and LSE.
-        raise _unsupported("PCP+DCP gathers the prefill KV across ranks itself")
     if vllm_config.attention_config.hisparse_config is not None:
         # HiSparse converts the top-k indices per call, so the kernel width is
         # not the config's index_topk.
         raise _unsupported("HiSparse converts the top-k indices per call")
-    if vllm_config.parallel_config.decode_context_parallel_size > 1:
+    if use_dcp or vllm_config.parallel_config.decode_context_parallel_size > 1:
         # The DCP merge consumes an LSE the quantized call does not compute.
         raise _unsupported("DCP merges an LSE the quantized kernel does not return")
     if cache_dtype != "fp8_ds_mla":
@@ -309,16 +306,16 @@ def _assert_quantized_prefill_inputs(
     ),
 )
 def use_fp8_mixed_batch(
-    num_heads: int, use_hisparse: bool, pcp_dcp_kv_gather: bool
+    num_heads: int, use_hisparse: bool, use_dcp: bool
 ) -> bool:
     if sail_envs.VLLM_SAIL_SPARSE_MLA_FP8_PREFILL:
-        _require_quantized_prefill(pcp_dcp_kv_gather)
+        _require_quantized_prefill(use_dcp)
         logger.info_once(
             "VLLM_SAIL_SPARSE_MLA_FP8_PREFILL=1: sparse-MQA prefill takes the "
             "separate prefill/decode path on PPU (fp8_use_mixed_batch=False)."
         )
         return False
-    return _upstream_use_fp8_mixed_batch(num_heads, use_hisparse, pcp_dcp_kv_gather)
+    return _upstream_use_fp8_mixed_batch(num_heads, use_hisparse, use_dcp)
 
 
 @patch(

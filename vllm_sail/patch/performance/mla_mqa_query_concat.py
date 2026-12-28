@@ -5,8 +5,8 @@
 
 ``MLAAttention._prepare_mqa_query`` absorbs the query with ``torch.bmm`` into a
 contiguous ``(B, N, L)`` NoPE buffer, returns ``(nope, pe)`` and leaves the
-concatenation to the caller: ``shard_q`` on the ShardQ path, the method itself
-on the gather path, ``forward_impl`` for ``mqa_q_prepared``. On every one of
+concatenation to the caller: ``shard_q`` on the ShardQ path, ``_forward_mqa``
+on the gather path, ``prepare_mqa_query`` for ``mqa_q_prepared``. On every one of
 them ``torch.cat`` reads 113 MB of NoPE back just to write it beside the RoPE
 part (Kimi-K3.1-Pro, TP8, 8192-token prefill: 226 MB moved in 705 us,
 0.32 TB/s, about 5x off the ZW-M890P copy roofline), and the non-contiguous
@@ -75,7 +75,6 @@ def _prepare_mqa_query_in_place(
     self,
     mqa_q: torch.Tensor,
     qrep_decode: bool,
-    gather_query: bool,
 ) -> torch.Tensor:
     """Upstream ``_prepare_mqa_query`` reduced to the plain bmm absorb path.
 
@@ -113,17 +112,6 @@ def _prepare_mqa_query_in_place(
     # tuple: no caller concatenates.
     mqa_q = mqa_q_cat
     # PPU MODIFICATION: end
-    if not gather_query:
-        return mqa_q
-    if self.impl.dcp_world_size > 1:
-        assert self.dcp_manager is not None
-        if self.use_pcp:
-            if self.impl.dcp_world_size > self.impl.pcp_world_size:
-                mqa_q = get_tp_group().all_gather(mqa_q, dim=1)
-        else:
-            if not qrep_decode:
-                assert self.dcp_manager.query_gather is not None
-                mqa_q = self.dcp_manager.query_gather(mqa_q)
     return mqa_q
 
 
@@ -157,13 +145,12 @@ def _prepare_mqa_query(
     mqa_q: torch.Tensor,
     qrep_decode: bool,
     fused_q_heads: int | None = None,
-    gather_query: bool = True,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Absorb the MQA query (and, with `gather_query`, DCP-gather it)."""
+    """Absorb the MQA query. The caller handles any DCP communication."""
     if not current_platform.is_ppu() or not _in_place_concat_applies(
         self, fused_q_heads
     ):
         return _upstream_prepare_mqa_query(
-            self, mqa_q, qrep_decode, fused_q_heads, gather_query
+            self, mqa_q, qrep_decode, fused_q_heads
         )
-    return _prepare_mqa_query_in_place(self, mqa_q, qrep_decode, gather_query)
+    return _prepare_mqa_query_in_place(self, mqa_q, qrep_decode)

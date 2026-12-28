@@ -51,7 +51,6 @@ from vllm_sail.patch.enhancement import residual  # noqa: F401
 # imports at module scope, so installation is explicit.
 compressed_tensors_ppu.install()
 cumem.install()
-from vllm_sail.patch.enhancement import linear_quant_target  # noqa: F401
 
 triton_warmup.install()
 deep_gemm_int8_profiling_warmup.install()

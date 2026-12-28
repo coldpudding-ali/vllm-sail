@@ -72,8 +72,8 @@ def concat_patch(monkeypatch, patch_utils_module):
 
     calls = []
 
-    def original(self, mqa_q, qrep_decode, fused_q_heads=None, gather_query=True):
-        calls.append((self, mqa_q, qrep_decode, fused_q_heads, gather_query))
+    def original(self, mqa_q, qrep_decode, fused_q_heads=None):
+        calls.append((self, mqa_q, qrep_decode, fused_q_heads))
         return ("upstream", mqa_q)
 
     upstream.MLAAttention = type(
@@ -82,9 +82,7 @@ def concat_patch(monkeypatch, patch_utils_module):
     upstream.is_quantized_kv_cache = kv_cache_interface.is_quantized_kv_cache
     monkeypatch.setitem(sys.modules, "vllm_sail.patch.utils", patch_utils_module)
 
-    spec = importlib.util.spec_from_file_location(
-        "_test_mla_mqa_query_concat", MODULE
-    )
+    spec = importlib.util.spec_from_file_location("_test_mla_mqa_query_concat", MODULE)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return NS(
@@ -148,11 +146,9 @@ def test_reapplication_is_rejected(concat_patch):
 def test_delegates_to_upstream_off_ppu(concat_patch):
     concat_patch.platforms.current_platform.is_ppu = lambda: False
     layer, q = _layer(), object()
-    result = concat_patch.upstream.MLAAttention._prepare_mqa_query(
-        layer, q, True, 64, False
-    )
+    result = concat_patch.upstream.MLAAttention._prepare_mqa_query(layer, q, True, 64)
     assert result == ("upstream", q)
-    assert concat_patch.calls == [(layer, q, True, 64, False)]
+    assert concat_patch.calls == [(layer, q, True, 64)]
 
 
 @pytest.mark.parametrize(
@@ -174,7 +170,7 @@ def test_delegates_to_upstream_on_every_other_path(concat_patch, override):
     if override.get("kv_cache_dtype"):
         layer.impl.supports_quant_query_input = True
     result = concat_patch.upstream.MLAAttention._prepare_mqa_query(
-        layer, q, False, fused_q_heads, True
+        layer, q, False, fused_q_heads
     )
     assert result == ("upstream", q)
     assert len(concat_patch.calls) == 1
@@ -220,96 +216,43 @@ def _check_in_place(torch, layer, q, qrep_decode, result):
     assert isinstance(result, torch.Tensor)
     assert result.shape == (B, N, L + R) and result.is_contiguous()
     torch.testing.assert_close(result, _expected(torch, layer, q, qrep_decode))
-    (args, kwargs), = layer.lora
+    ((args, kwargs),) = layer.lora
     assert kwargs == {"is_query": True}
     assert args[0].shape == (N, B, P)
     assert args[1].shape == (B, N, L) and args[1].stride(1) == L + R
 
 
-@pytest.mark.parametrize("gather_query", [False, True])
+@pytest.mark.requires_runtime
 @pytest.mark.parametrize("qrep_decode", [False, True])
-def test_in_place_path_returns_one_contiguous_tensor(
-    concat_patch, gather_query, qrep_decode
-):
+def test_in_place_path_returns_one_contiguous_tensor(concat_patch, qrep_decode):
     torch, layer, q = _torch_case(concat_patch.upstream)
     result = concat_patch.upstream.MLAAttention._prepare_mqa_query(
-        layer, q, qrep_decode, None, gather_query
+        layer, q, qrep_decode, None
     )
     _check_in_place(torch, layer, q, qrep_decode, result)
     assert not concat_patch.calls
 
 
-def _gather_recorder(gathered):
-    """Record each gather call and tag the tensor so the caller sees it flowed."""
-
-    def record(value):
-        gathered.append(value)
-        return value + 1
-
-    return record
-
-
-def test_dcp_pcp_gathers_the_finished_tensor(concat_patch):
-    # Heads split across DCP ranks (dcp > pcp): the finished tensor is gathered.
+@pytest.mark.requires_runtime
+@pytest.mark.parametrize("pcp_size", [1, 2])
+@pytest.mark.parametrize("use_pcp", [False, True])
+def test_dcp_communication_is_deferred_to_the_caller(concat_patch, pcp_size, use_pcp):
     torch, layer, q = _torch_case(
         concat_patch.upstream,
-        impl=NS(supports_quant_query_input=False, dcp_world_size=2, pcp_world_size=1),
-        dcp_manager=NS(),
+        impl=NS(
+            supports_quant_query_input=False, dcp_world_size=2, pcp_world_size=pcp_size
+        ),
+        dcp_manager=NS(query_gather=lambda _: pytest.fail("premature DCP gather")),
     )
-    gathered = []
-    concat_patch.upstream.get_tp_group = lambda: NS(
-        all_gather=lambda value, dim: (gathered.append((value, dim)), value + 1)[1]
-    )
-    layer.use_pcp = True
-    result = concat_patch.upstream.MLAAttention._prepare_mqa_query(
-        layer, q, False, None, True
-    )
-    assert len(gathered) == 1
-    (value, dim), = gathered
-    assert dim == 1 and value.shape == (B, N, L + R) and value.is_contiguous()
-    torch.testing.assert_close(result, _expected(torch, layer, q, False) + 1)
-
-
-def test_dcp_non_pcp_gathers_the_finished_tensor(concat_patch):
-    torch, layer, q = _torch_case(
-        concat_patch.upstream,
-        impl=NS(supports_quant_query_input=False, dcp_world_size=2, pcp_world_size=2),
-    )
-    gathered = []
-    layer.dcp_manager = NS(query_gather=_gather_recorder(gathered))
-    result = concat_patch.upstream.MLAAttention._prepare_mqa_query(
-        layer, q, False, None, True
-    )
-    assert len(gathered) == 1
-    (value,) = gathered
-    assert value.shape == (B, N, L + R) and value.is_contiguous()
-    torch.testing.assert_close(result, _expected(torch, layer, q, False) + 1)
-    # A replicated query is already gathered; nothing to do.
-    gathered.clear()
-    result = concat_patch.upstream.MLAAttention._prepare_mqa_query(
-        layer, q, True, None, True
-    )
-    assert not gathered
-    torch.testing.assert_close(result, _expected(torch, layer, q, True))
-
-
-def test_pcp_without_extra_gather_returns_the_local_tensor(concat_patch):
-    # Sequence-only PCP split (dcp == pcp): upstream gathers nothing either.
-    torch, layer, q = _torch_case(
-        concat_patch.upstream,
-        impl=NS(supports_quant_query_input=False, dcp_world_size=2, pcp_world_size=2),
-        dcp_manager=NS(),
-    )
-    layer.use_pcp = True
-    result = concat_patch.upstream.MLAAttention._prepare_mqa_query(
-        layer, q, False, None, True
-    )
+    layer.use_pcp = use_pcp
+    concat_patch.upstream.get_tp_group = lambda: pytest.fail("premature TP gather")
+    result = concat_patch.upstream.MLAAttention._prepare_mqa_query(layer, q, False)
     _check_in_place(torch, layer, q, False, result)
 
 
 @pytest.mark.upstream_source
-@pytest.mark.parametrize("gather_query", [False, True])
-def test_matches_upstream_absorb_and_gather(upstream_source_root, gather_query):
+@pytest.mark.parametrize("qrep_decode", [False, True])
+def test_matches_upstream_absorb(upstream_source_root, qrep_decode):
     """Same numerics as upstream on the rewritten path; upstream hands back a tuple."""
     torch, layer, q = _torch_case(None)
     namespace = {
@@ -317,9 +260,9 @@ def test_matches_upstream_absorb_and_gather(upstream_source_root, gather_query):
         "is_quantized_kv_cache": lambda dtype: dtype != "auto",
     }
     upstream = function(upstream_source_root / UPSTREAM, TARGET, namespace)
-    nope, pe = upstream(layer, q, False, None, gather_query)
+    nope, pe = upstream(layer, q, qrep_decode)
     in_place = function(MODULE, "_prepare_mqa_query_in_place", namespace)
-    result = in_place(layer, q, False, gather_query)
+    result = in_place(layer, q, qrep_decode)
     assert isinstance(nope, torch.Tensor) and isinstance(pe, torch.Tensor)
     torch.testing.assert_close(result[..., :L], nope)
     torch.testing.assert_close(result[..., L:], pe)
@@ -343,4 +286,6 @@ def test_platform_is_only_touched_inside_the_bodies():
             continue
         for call in ast.walk(node):
             if isinstance(call, ast.Attribute) and call.attr == "is_ppu":
-                raise AssertionError(f"module-scope platform access at line {call.lineno}")
+                raise AssertionError(
+                    f"module-scope platform access at line {call.lineno}"
+                )

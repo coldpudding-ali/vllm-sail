@@ -67,6 +67,36 @@ def function(relative, name, namespace):
     return namespace[node.name]
 
 
+def load_shardq_split(root, namespace, group):
+    """Load the upstream PCP partitioner and ShardQ metadata with a host copy."""
+    from dataclasses import dataclass, field
+    from types import SimpleNamespace
+    from typing import NamedTuple
+
+    ops = root / "vllm/v1/attention/ops"
+    attention = object()
+
+    def get_pcp_group(kind):
+        assert kind is attention
+        return group
+
+    namespace.update(
+        NamedTuple=NamedTuple,
+        field=field,
+        ParallelGroup=SimpleNamespace(ATTENTION=attention),
+        get_pcp_group=get_pcp_group,
+        async_tensor_h2d=lambda array, device: array.copy(),
+    )
+    for name in ("QuerySegment", "segment_token_ids", "zigzag_partition"):
+        function(ops / "pcp.py", name, namespace)
+    path = ops / "shardq.py"
+    namespace["ShardQMetadata"] = dataclass(slots=True)(
+        function(path, "ShardQMetadata", namespace)
+    )
+    function(path, "can_use_q_proj_pcp", namespace)
+    return function(path, "build_shardq_split", namespace)
+
+
 def linear_support_base(root):
     """Exercise the real linear support checks on source-only kernel doubles."""
     directory = root / "vllm/model_executor/kernels/linear"

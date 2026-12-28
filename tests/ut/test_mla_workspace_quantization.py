@@ -64,6 +64,8 @@ def _make_case(ppu, quantized):
     }
     layer = NS(
         _take_deferred_rope_kv_cache=lambda: None,
+        dcp_q_replicate=False,
+        dcp_manager=None,
         num_heads=2,
         v_head_dim=4,
         qk_nope_head_dim=2,
@@ -347,6 +349,8 @@ def sparse_forward_case(upstream_source_root):
     q = torch.arange(4 * 2 * 4, dtype=torch.float32).reshape(4, 2, 4)
     layer = NS(
         _take_deferred_rope_kv_cache=lambda: None,
+        dcp_q_replicate=False,
+        dcp_manager=None,
         num_heads=2,
         kv_b_proj=NS(),
         W_UV_dcp=None,
@@ -383,11 +387,12 @@ def sparse_forward_case(upstream_source_root):
     )
     projected = []
 
-    def project(value, *, out):
+    def project(value, out):
         projected.append(value.clone())
         out.copy_(value.reshape(out.shape))
 
     for helper in (
+        "_forward_mqa",
         "_fused_decode_query_heads",
         "_prepare_mqa_query",
         "_apply_lora_projection",
@@ -418,7 +423,11 @@ def test_real_shardq_forward_routes_metadata_and_restores_output(
     torch, layer, namespace, metadata, q, output, projected = sparse_forward_case
     events = []
     local_metadata = object()
-    shardq = NS(attn_metadata=local_metadata, gathered_context=None)
+    shardq = NS(
+        attn_metadata=local_metadata,
+        gathered_context=None,
+        num_decode_tokens=decode_rows,
+    )
     metadata.shardq = shardq
     metadata.num_decode_tokens = decode_rows
     metadata.num_decodes = int(decode_rows > 0)
@@ -468,7 +477,8 @@ def test_real_shardq_forward_routes_metadata_and_restores_output(
 @pytest.mark.upstream_source
 @pytest.mark.parametrize("copied", [False, True])
 @pytest.mark.parametrize(
-    "pcp,merge_rows", [(False, 4), (True, 4), (True, 1), (True, 0)]
+    "pcp,merge_rows,dcp_size",
+    [(False, 4, 2), (True, 4, 2), (True, 1, 2), (True, 0, 2), (True, 1, 4)],
 )
 def test_real_dcp_merge_uses_only_lse_prefix_and_keeps_prefill_rows(
     upstream_source_root,
@@ -476,6 +486,7 @@ def test_real_dcp_merge_uses_only_lse_prefix_and_keeps_prefill_rows(
     copied,
     pcp,
     merge_rows,
+    dcp_size,
 ):
     torch, layer, namespace, metadata, q, output, projected = sparse_forward_case
     attended = torch.arange(32, dtype=torch.float32).reshape(4, 2, 4)
@@ -484,7 +495,9 @@ def test_real_dcp_merge_uses_only_lse_prefix_and_keeps_prefill_rows(
     kv_cache = object()
     layer.use_pcp = pcp
     metadata.pcp_partitioned = pcp
-    layer.impl = NS(is_sparse=True, dcp_world_size=2, pcp_world_size=2)
+    layer.impl = NS(
+        is_sparse=True, dcp_world_size=dcp_size, pcp_world_size=2 if pcp else 1
+    )
 
     def attend(query, cache, used_meta, owner):
         assert cache is kv_cache and used_meta is metadata and owner is layer
@@ -499,11 +512,11 @@ def test_real_dcp_merge_uses_only_lse_prefix_and_keeps_prefill_rows(
     def combine(value, used_lse, *, seq_lens, query_start_loc):
         assert used_lse is lse and value.shape[0] == merge_rows
         assert torch.equal(value, attended[:merge_rows])
-        assert seq_lens is (metadata.decode.seq_lens if pcp else metadata.seq_lens)
-        assert torch.equal(
-            query_start_loc,
-            metadata.query_start_loc[:2] if pcp else metadata.query_start_loc,
-        )
+        if pcp:
+            assert seq_lens is metadata.decode.seq_lens
+            assert torch.equal(query_start_loc, metadata.query_start_loc[:2])
+        else:
+            assert seq_lens is None and query_start_loc is None
         events.append("combine")
         return value + 100
 
@@ -512,6 +525,11 @@ def test_real_dcp_merge_uses_only_lse_prefix_and_keeps_prefill_rows(
         events.append("finalize")
         return value + 1000
 
+    def gather_tp(query, dim):
+        assert pcp and dim == 1
+        return gather(query)
+
+    namespace["get_tp_group"] = lambda: NS(all_gather=gather_tp)
     layer.impl.forward_mqa = attend
     layer.dcp_manager = NS(query_gather=gather, combine=combine)
     namespace.update(cast=lambda kind, value: value, finalize_mla_pcp_decode=finalize)
@@ -525,6 +543,6 @@ def test_real_dcp_merge_uses_only_lse_prefix_and_keeps_prefill_rows(
     assert result is output and torch.equal(projected[0], expected)
     assert torch.equal(output[:4], expected.reshape(4, 8))
     assert output[4].tolist() == ([0.0] * 8 if pcp else [-99.0] * 8)
-    assert events == ([] if pcp else ["gather"]) + ["attend"] + (
-        ["combine"] if merge_rows else []
-    ) + (["finalize"] if pcp else [])
+    assert events == (["gather"] if dcp_size > layer.impl.pcp_world_size else []) + [
+        "attend"
+    ] + (["combine"] if merge_rows else []) + (["finalize"] if pcp else [])
