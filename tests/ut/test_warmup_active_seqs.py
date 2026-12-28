@@ -31,7 +31,7 @@ def test_sizing_matches_scheduler_and_still_fills_token_budget(
         vllm_config=NS(
             num_lookahead_tokens=7,
             num_scheduled_spec_tokens=7,
-            parallel_config=NS(decode_context_parallel_size=1),
+            parallel_config=NS(max_dcp_size=1),
         ),
         speculative_config=NS(max_num_new_slots_for_drafting=0),
         decode_query_len=8,

@@ -228,11 +228,13 @@ def test_real_kpool_constructor_and_installer_preserve_dispatch_contract(
     modules("vllm.platforms", current_platform=platform)
     modules("vllm.utils.torch_utils", _encode_layer_name=lambda name: name)
     modules("vllm_sail.ops")
+    groups = NS(INDEXER=object())
+    indexer_config = NS(decode_context_parallel_size=dcp_world)
     config = NS(
         kernel_config=NS(sparse_indexer_topk_backend="triton"),
         attention_config=NS(resolve_indexer_logits_dtype=lambda default: default),
         parallel_config=NS(
-            decode_context_parallel_size=dcp_world,
+            for_group={groups.INDEXER: indexer_config}.__getitem__,
             prefill_context_parallel_size=1,
             cp_kv_cache_interleave_size=8,
         ),
@@ -256,7 +258,10 @@ def test_real_kpool_constructor_and_installer_preserve_dispatch_contract(
         has_deep_gemm=lambda: True,
         has_cutedsl=lambda: False,
         get_current_vllm_config_or_none=lambda: config,
-        get_dcp_group=lambda: NS(rank_in_group=1),
+        ParallelGroup=groups,
+        get_dcp_world_size_and_rank=lambda enabled: (dcp_world, 1)
+        if enabled
+        else (1, 0),
         STR_DTYPE_TO_TORCH_DTYPE={"float32": "fp32"},
         sparse_attn_indexer_kpool=lambda *args: calls.append(("upstream", args))
         or "upstream",
@@ -316,6 +321,7 @@ def test_real_kpool_constructor_and_installer_preserve_dispatch_contract(
     )
     assert compilation.enabled_custom_ops == ({cls.name} if enabled else set())
     assert compilation.disabled_custom_ops == (set() if enabled else {cls.name})
+    assert cache.parallel_group is groups.INDEXER
     assert layer._parallel_config is config.parallel_config
     assert layer.dcp_world_size == dcp_world
     assert layer.dcp_rank == (1 if dcp_world > 1 else 0)

@@ -56,6 +56,7 @@ def has_humming() -> bool:
 
 _CONSUMERS = {
     "has_cutedsl": (
+        "vllm.model_executor.layers.attention.sparse_mla_attention",
         "vllm.model_executor.layers.sparse_attn_indexer",
         "vllm.models.deepseek_v32.nvidia.glm53_decode",
         "vllm.models.deepseek_v4.common.ops.cache_utils",

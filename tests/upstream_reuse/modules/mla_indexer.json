@@ -23,7 +23,10 @@
     },
     "tests/v1/attention/test_sparse_indexer_decode_seq_lens.py": {
       "seconds": 24,
-      "min_passed": 11
+      "min_passed": 11,
+      "allowed_skips": {
+        "ROCm query quantizer": 1
+      }
     }
   }
 }

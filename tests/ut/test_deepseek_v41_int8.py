@@ -957,8 +957,10 @@ def sparse_indexer(installed):
 
     state = installed
     state.config.model_config.max_model_len = 32
+    group = object()
+    indexer_config = types.SimpleNamespace(decode_context_parallel_size=1)
     state.config.parallel_config = types.SimpleNamespace(
-        decode_context_parallel_size=1,
+        for_group={group: indexer_config}.__getitem__,
         prefill_context_parallel_size=1,
         pcp_shard_decode_requests=False,
     )
@@ -1044,7 +1046,9 @@ def sparse_indexer(installed):
         max_model_len=32,
     ):
         indexer = Indexer.__new__(Indexer)
-        cache = types.SimpleNamespace(prefix="v41.indexer", kv_cache=object())
+        cache = types.SimpleNamespace(
+            prefix="v41.indexer", kv_cache=object(), parallel_group=group
+        )
         init(
             indexer,
             cache,

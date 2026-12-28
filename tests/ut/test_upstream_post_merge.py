@@ -10138,7 +10138,7 @@ def cpu_registration_probe(tmp_path, cpu_patch_probe, monkeypatch):
 def test_cpu_registration_without_hgml(cpu_registration_probe, monkeypatch, mask):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", mask)
     rc, result = cpu_registration_probe(
-        "_C_stable_libtorch",
+        "_C",
         """
 import sys
 from collections import namedtuple
@@ -10175,19 +10175,20 @@ assert hgml.get_hgml().numa_node(0) == 0
 def test_cpu_registration_reports_missing_or_broken_extension(
     cpu_registration_probe, tmp_path, broken
 ):
-    # Upstream #77128 imports _C even on empty wheels. A CPU-only import
-    # shim would hide the same registration failure in real PPU pods.
+    # Only an absent _C is shimmed on empty wheels. Unknown imports and
+    # broken real extensions must still surface during registration.
+    extension = "_C" if broken else "_unknown_extension"
     if broken:
         (tmp_path / "vllm/_C.py").write_text("raise ImportError('broken extension')")
     rc, result = cpu_registration_probe(
-        "_C", "import vllm.platforms.cuda", target=_sha(901)
+        extension, "import vllm.platforms.cuda", target=_sha(901)
     )
     assert rc == 1
     assert result["stage"] == "plugin_registration"
     assert result["error_summary"] == (
         "ImportError: broken extension"
         if broken
-        else "ModuleNotFoundError: No module named 'vllm._C'"
+        else "ModuleNotFoundError: No module named 'vllm._unknown_extension'"
     )
 
 
@@ -10220,7 +10221,7 @@ hgml.get_hgml().name(0)
 
 def test_cpu_registration_hgml_with_no_devices(cpu_registration_probe):
     rc, result = cpu_registration_probe(
-        "_C_stable_libtorch",
+        "_C",
         """
 from types import SimpleNamespace
 from vllm_sail.native import hgml
