@@ -597,3 +597,31 @@ def test_first_executed_layer_refreshes_plan_once_per_batch(
             if not indexer:
                 assert state.plan[3]["_fwd_plan"].sm_scale == impl.scale
                 assert kwargs["kv_block_indexes"] is topk[: state.tokens]
+
+
+def test_onlyscore_workspace_cache_separates_split_policies(runtime, monkeypatch):
+    allocate = Mock(side_effect=[NS(numel=lambda: 32), NS(numel=lambda: 96)])
+    monkeypatch.setitem(
+        sys.modules, "msa_for_sail.api", NS(allocate_graph_workspace=allocate)
+    )
+    torch = runtime.ns["torch"]
+    torch.uint8 = np.uint8
+    torch.device = Mock()
+    torch.empty = lambda size, **kwargs: NS(numel=lambda: size)
+    pool = runtime.ns["PlanWorkspacePool"]()
+    params = dict(
+        num_tokens=256,
+        max_qo_len=256,
+        num_qo_heads=8,
+        num_kv_heads=1,
+        kv_block_num=0,
+        output_maxscore=True,
+        use_fp8_kvcache=True,
+        device=0,
+    )
+    assert pool.get(**params).numel() == 32
+    expanded = pool.get(**params, num_kv_splits=-1)
+    assert expanded.numel() == 96
+    assert pool.get(**params) is expanded
+    assert pool.get(**params, num_kv_splits=-1) is expanded
+    assert [c.kwargs["num_kv_splits"] for c in allocate.call_args_list] == [1, -1]

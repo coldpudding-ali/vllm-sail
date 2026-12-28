@@ -472,6 +472,21 @@ class PPUInt8ScaledMMLinearKernel(Int8LinearKernel):
 class PPUDeepGemmFP8ScaledMMLinearKernel(Fp8LinearKernel):
     """PPU DeepGEMM for FP8 tensor or channel weights and tensor or token inputs."""
 
+    def __init__(self, c: Fp8LinearLayerConfig, layer_param_names):
+        super().__init__(c, layer_param_names)
+        # apply_weights queries this capability on every projection. Resolve
+        # it once, before compressed-tensors publishes the key on the layer.
+        self._sp_input_key = None
+        if (
+            ppu_envs.VLLM_SAIL_SP_ALL_GATHER_FP8_MIN_TOKENS
+            and c.activation_quant_key == kFp8DynamicTokenSym
+            and self.fp8_dtype == torch.float8_e4m3fn
+            and self.get_output_padding() is None
+            and not getattr(c, "activation_scale_ue8m0", False)
+            and current_platform.is_device_capability((8, 9))
+        ):
+            self._sp_input_key = kFp8DynamicTokenSym
+
     @classmethod
     def is_supported(cls, compute_capability=None):
         if not current_platform.is_ppu():
@@ -517,6 +532,8 @@ class PPUDeepGemmFP8ScaledMMLinearKernel(Fp8LinearKernel):
         return True, None
 
     def input_quant_key(self):
+        if self._sp_input_key is not None:
+            return self._sp_input_key
         if (
             ppu_envs.VLLM_SAIL_FUSE_SHARED_SILU_FP8
             and self.config.activation_quant_key == kFp8DynamicTokenSym

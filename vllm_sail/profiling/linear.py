@@ -55,6 +55,8 @@ def _ColumnParallelLinear_forward(
     input_,
 ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
     # PPU MODIFICATION: begin
+    from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+
     from vllm_sail.utils.nvtx_ops import (
         nvtx_pop_range_for_gemm,
         nvtx_push_range_for_gemm,
@@ -70,8 +72,14 @@ def _ColumnParallelLinear_forward(
 
     if NVTX_PROFILE:
         tmp_weight = getattr(self, "weight", None)
+        activation = input_ if isinstance(input_, QuantizedActivation) else None
         nvtx_push_range_for_gemm(
-            "ColumnParallelLinear", input_, tmp_weight, None, None, bias
+            "ColumnParallelLinear",
+            activation.data if activation is not None else input_,
+            tmp_weight,
+            None,
+            activation.scale if activation is not None else None,
+            bias,
         )
     # PPU MODIFICATION: end
     output_parallel = self.quant_method.apply(self, input_, bias)

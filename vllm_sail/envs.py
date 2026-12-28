@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     VLLM_SAIL_STRICT_COMPAT: bool = False
     VLLM_SAIL_FUSED_RMSNORM_QUANT: bool = False
     VLLM_SAIL_USE_OPT_TOKEN_GROUP_QUANT: bool = False
+    VLLM_SAIL_SP_ALL_GATHER_FP8_MIN_TOKENS: int = 256
     # VLLM_SAIL_DENSE_BF16_DEEPGEMM defaults ON on M890 and later
     # (capability >= 8.9); ZW-810E keeps the legacy opt-in default False.
     # The two MoE DeepGEMM switches below default ON unconditionally.
@@ -111,6 +112,7 @@ if TYPE_CHECKING:
     VLLM_PPU_STRICT_COMPAT: bool = False
     VLLM_PPU_FUSED_RMSNORM_QUANT: bool = False
     VLLM_PPU_USE_OPT_TOKEN_GROUP_QUANT: bool = False
+    VLLM_PPU_SP_ALL_GATHER_FP8_MIN_TOKENS: int = 256
     VLLM_PPU_DENSE_BF16_DEEPGEMM: bool = False
     VLLM_PPU_USE_PLA: bool = True
     VLLM_PPU_DEEPGEMM_MOE_TP_FUSED: bool = True
@@ -612,6 +614,18 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         section="Backend selection",
         default=False,
         description="Enable the optimized token-group quantization path.",
+    ),
+    EnvSpec(
+        name="VLLM_SAIL_SP_ALL_GATHER_FP8_MIN_TOKENS",
+        section="Backend selection",
+        kind="int",
+        default=256,
+        description=(
+            "Minimum local rows per TP rank for FP8 AllGather before MiniMax M3 "
+            "QKV on Zhenwu M890. Requires dynamic per-token FP8 DeepGEMM. "
+            "Set the same value on every rank. Set to 0 to disable."
+        ),
+        getter=_nonnegative_int("VLLM_SAIL_SP_ALL_GATHER_FP8_MIN_TOKENS", 256),
     ),
     # Triton implementation of dynamic per-token int8 quant; faster than the
     # compiled kernel on PPU.

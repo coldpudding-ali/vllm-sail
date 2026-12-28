@@ -74,7 +74,7 @@ class PlanWorkspacePool:
 
     def __init__(self) -> None:
         self._workspace: torch.Tensor | None = None
-        self._bounds: dict[tuple[int, int], int] = {}
+        self._bounds: dict[tuple[int, int, int], int] = {}
 
     def get(
         self,
@@ -87,9 +87,10 @@ class PlanWorkspacePool:
         output_maxscore: bool,
         use_fp8_kvcache: bool,
         device: int,
+        num_kv_splits: int = 1,
     ) -> torch.Tensor:
         rows = -(-max(num_tokens, 1) // max_qo_len)
-        key = (rows, max_qo_len)
+        key = (rows, max_qo_len, num_kv_splits)
         need = self._bounds.get(key)
         if need is None:
             from msa_for_sail.api import allocate_graph_workspace
@@ -101,7 +102,7 @@ class PlanWorkspacePool:
                 max_qo_len=max_qo_len,
                 page_size=PAGE_SIZE,
                 kv_block_num=kv_block_num,
-                num_kv_splits=1,
+                num_kv_splits=num_kv_splits,
                 device=device,
                 output_maxscore=output_maxscore,
                 use_fp8_kvcache=use_fp8_kvcache,

@@ -51,7 +51,10 @@ from vllm_sail.models.minimax_m3_msa.gating import (
     decide_from_config,
     decide_from_current_config,
 )
-from vllm_sail.models.minimax_m3_msa.kernels import force_init_local_scores
+from vllm_sail.models.minimax_m3_msa.kernels import (
+    clamp_sorted_topk_to_causal,
+    force_init_local_scores,
+)
 
 logger = init_logger(__name__)
 
@@ -172,6 +175,9 @@ class MiniMaxM3IndexerSailMSAMetadataBuilder(MiniMaxM3IndexerTritonMetadataBuild
         kv_lens = seq_lens[:num_reqs].cpu().to(torch.int32)
 
         device = plan_device(seq_lens)
+        # OnlyScore can choose splits per row for a single FP8 prefill.
+        # Size its workspace with the same policy as the actual plan.
+        splits = -1 if self.indexer_fp8 and num_reqs == 1 and base.num_prefills else 1
         workspace = self._plans.get(
             num_tokens=int(qo_lens.sum()),
             max_qo_len=max(int(qo_lens.max()), 1),
@@ -181,6 +187,7 @@ class MiniMaxM3IndexerSailMSAMetadataBuilder(MiniMaxM3IndexerTritonMetadataBuild
             output_maxscore=True,
             use_fp8_kvcache=self.indexer_fp8,
             device=device,
+            num_kv_splits=splits,
         )
         plan = self._ops.fmha_sail_plan(
             qo_lens,
@@ -193,8 +200,7 @@ class MiniMaxM3IndexerSailMSAMetadataBuilder(MiniMaxM3IndexerTritonMetadataBuild
             output_maxscore=True,
             causal=True,
             use_fp8_kvcache=self.indexer_fp8,
-            # OnlyScore: no output and no split-KV reduction.
-            num_kv_splits=1,
+            num_kv_splits=splits,
             device=device,
             given_workspace=workspace,
         )
@@ -335,7 +341,11 @@ class MiniMaxM3IndexerSailMSAImpl(MiniMaxM3IndexerImpl):
                 num_valid_pages=md.sail_max_k_tiles,
                 output=out,
             )
-            clamp_topk_to_causal(out, md.sail_num_valid_pages)
+            # Native page IDs are ascending. Invalid IDs already form a tail.
+            if out.is_contiguous() and out.shape[-1] == 16:
+                clamp_sorted_topk_to_causal(out, md.sail_num_valid_pages)
+            else:
+                clamp_topk_to_causal(out, md.sail_num_valid_pages)
 
         # The attend reads ``buf`` directly; this return is vestigial.
         return None, None

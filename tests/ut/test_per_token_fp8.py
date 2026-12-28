@@ -205,6 +205,7 @@ def test_down_projection_exposes_only_compatible_quantization_key(case):
     envs = NS(VLLM_SAIL_FUSE_SHARED_SILU_FP8=case != "disabled")
     method = object()
     kernel = NS(
+        _sp_input_key=None,
         config=NS(
             activation_quant_key="tensor" if case == "activation" else "token",
             weight_quant_key="tensor" if case == "weight" else "channel",

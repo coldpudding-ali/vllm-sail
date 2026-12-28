@@ -414,6 +414,7 @@ _EXPECTED_TARGETS = {
     "vllm.models.kimi_k3.nvidia.ops.dsa_indexer.dsa_fused_prologue",
     ("vllm.models.kimi_k3.common.dsa_cache.SelfAddressedMLASpec.from_spec"),
     "vllm.model_executor.models.llama4.Llama4MoE.custom_routing_function",
+    "vllm.models.minimax_m3.nvidia.model.MiniMaxM3DecoderLayer.forward_after_input_norm",
     "vllm.models.minimax_m3.nvidia.model.MiniMaxM3Model._init_fused_moe_finalize",
     "vllm.models.minimax_m3.nvidia.model.GateLinear",
     "vllm.models.minimax_m3.nvidia.model._use_mega_moe",

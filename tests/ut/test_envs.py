@@ -34,6 +34,7 @@ BOOL_DEFAULTS = {
     "MEGA_MOE_ULTRA_EP": False,
     "FUSED_RMSNORM_QUANT": False,
     "USE_OPT_TOKEN_GROUP_QUANT": False,
+    "SP_ALL_GATHER_FP8_MIN_TOKENS": 256,
     "OPT_PER_TOKEN_FP8": False,
     "FUSE_SHARED_SILU_FP8": False,
     "USE_PLA": True,

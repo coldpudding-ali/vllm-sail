@@ -5,7 +5,9 @@ from vllm.models.minimax_m3.nvidia import model as _model
 from vllm.models.minimax_m3.nvidia.model import MiniMaxM3Model
 from vllm.platforms import current_platform
 
+from vllm_sail import envs as sail_envs
 from vllm_sail.models.minimax_m3_mlp import init_mlp as _mlp_body
+from vllm_sail.patch._upstream.minimax_m3_sp import MiniMaxM3DecoderLayer as _SPDecoder
 from vllm_sail.patch.bodies import bind_body
 from vllm_sail.patch.utils import patch
 
@@ -17,6 +19,24 @@ _original_maybe_init_gemm_rs = _model._maybe_init_gemm_rs
 _original_bind_gemm_rs = _model._bind_gemm_rs
 _original_norm_forward = _model.MiniMAXGemmaRMSNorm.forward
 _ppu_mlp_init = bind_body(_mlp_body, _model)
+_original_after_norm = _model.MiniMaxM3DecoderLayer.forward_after_input_norm
+_ppu_after_norm = bind_body(_SPDecoder.forward_after_input_norm, _model)
+
+
+@patch(
+    "vllm.models.minimax_m3.nvidia.model",
+    "MiniMaxM3DecoderLayer.forward_after_input_norm",
+    reason="Gather locally quantized FP8 rows and scales before sequence-parallel QKV on PPU.",
+    remove_when="MiniMax supports per-token FP8 sequence-parallel AllGather through a projection hook.",
+)
+def forward_after_input_norm(self, positions, hidden_states, residual):
+    if (
+        current_platform.is_ppu()
+        and self.use_sequence_parallel
+        and sail_envs.VLLM_SAIL_SP_ALL_GATHER_FP8_MIN_TOKENS
+    ):
+        return _ppu_after_norm(self, positions, hidden_states, residual)
+    return _original_after_norm(self, positions, hidden_states, residual)
 
 
 @patch(
