@@ -1356,8 +1356,10 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         """Fused prefill over gathered bf16 KV, per chunk, copied into ``out``.
 
         Body mirrors upstream ``_forward_prefill_mega`` (same chunk plan,
-        workspace and index combining); only the kernel call and the output
-        handling are PPU-specific.
+        retained workspace and index combining). Compressed columns can be
+        shared by consumers of the same KV source; SWA columns are layer-local
+        and are always refreshed. Only the kernel call and output handling are
+        PPU-specific.
         """
         # Upstream v0.32.0 cast positions to int32 inside forward_mqa; vllm
         # main (8b10bda) dropped that cast and forwards the runner's int64
@@ -1387,26 +1389,70 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         assert chunk_plan, "prefill chunk plan must be non-empty when num_prefills > 0"
         workspace_manager = current_workspace_manager()
         combined_topk = round_up(top_k + self.window_size, 128)
-        for chunk_start, chunk_end, chunk_n, chunk_m in chunk_plan:
-            chunk_size = chunk_end - chunk_start
-            kv_ws, idx_ws, lens_ws = workspace_manager.get_simultaneous(
-                ((chunk_size, chunk_m, q.shape[-1]), torch.bfloat16),
-                ((self.max_num_batched_tokens, combined_topk), torch.int32),
-                ((self.max_num_batched_tokens,), torch.int32),
+        index_specs = (
+            ((self.max_num_batched_tokens, combined_topk), torch.int32),
+            ((self.max_num_batched_tokens,), torch.int32),
+        )
+        get_retained = getattr(workspace_manager, "get_retained", None)
+        forward_key = None
+        if not swa_only and get_retained is not None:
+            from vllm.forward_context import get_forward_context
+
+            # Metadata and paged-cache addresses can be reused between steps.
+            # An opaque per-forward token also prevents a consumer-only call
+            # from finding a previous batch's retained compressed columns.
+            forward_key = get_forward_context().additional_kwargs.setdefault(
+                "vllm_sail.dsv41.prefill_kv", object()
             )
+        for chunk in chunk_plan:
+            chunk_start, chunk_end, chunk_n, chunk_m = chunk
+            chunk_size = chunk_end - chunk_start
+            kv_spec = ((chunk_size, chunk_m, q.shape[-1]), torch.bfloat16)
+            intact = False
+            if swa_only or get_retained is None:
+                # Older vLLM wheels lack the retained-workspace API. Keep the
+                # original always-gather path there instead of caching views
+                # into scratch storage whose writes we cannot track.
+                kv_ws, idx_ws, lens_ws = workspace_manager.get_simultaneous(
+                    kv_spec, *index_specs
+                )
+            else:
+                assert flashmla_metadata is not None
+                idx_ws, lens_ws = workspace_manager.get_simultaneous(*index_specs)
+                # The inherited warmup reserves KV plus index scratch side by
+                # side. Put KV at the tail, away from small intervening scratch
+                # requests; the manager detects overwrite, growth and lane /
+                # microbatch changes. Retain only the latest source and chunk,
+                # so multi-chunk batches do not grow memory with context length.
+                kv_ws, intact = get_retained(
+                    (
+                        forward_key,
+                        self.compressed_cache_prefix,
+                        self.compress_ratio,
+                        flashmla_metadata.block_size,
+                        tuple(chunk),
+                        q.shape[-1],
+                    ),
+                    *kv_spec,
+                )
             if not swa_only:
                 assert flashmla_metadata is not None
-                dequantize_and_gather_k_cache(
-                    kv_ws[:chunk_size, :chunk_n],
-                    self._compressed_kv_cache(),
-                    seq_lens=seq_lens[chunk_start:chunk_end] // self.compress_ratio,
-                    gather_lens=None,
-                    block_table=flashmla_metadata.block_table[num_decodes:][
-                        chunk_start:chunk_end
-                    ],
-                    block_size=flashmla_metadata.block_size // self.compress_ratio,
-                    offset=0,
-                )
+                # Sources and the first local reader of a pipeline replica
+                # must refresh new rows. Older vLLM only marks sources.
+                if not intact or getattr(
+                    self, "always_gathers_compressed_kv", self.is_kv_source
+                ):
+                    dequantize_and_gather_k_cache(
+                        kv_ws[:chunk_size, :chunk_n],
+                        self._compressed_kv_cache(),
+                        seq_lens=seq_lens[chunk_start:chunk_end] // self.compress_ratio,
+                        gather_lens=None,
+                        block_table=flashmla_metadata.block_table[num_decodes:][
+                            chunk_start:chunk_end
+                        ],
+                        block_size=flashmla_metadata.block_size // self.compress_ratio,
+                        offset=0,
+                    )
             dequantize_and_gather_k_cache(
                 kv_ws[:chunk_size],
                 self.swa_cache_layer.kv_cache,
