@@ -33,6 +33,7 @@ patch_module = pytest.importorskip(
 
 # Globals of *this* module: a ``triton.jit`` body resolves callees here.
 _encode_e4m3fn = patch_module._encode_e4m3fn
+_quant_to_fp8 = patch_module._quant_to_fp8
 _quant_to_int8 = patch_module._quant_to_int8
 
 _NEEDS_GPU = pytest.mark.skipif(
@@ -44,6 +45,13 @@ _NEEDS_GPU = pytest.mark.skipif(
 def _encode_probe(x_ptr, out_ptr, BLOCK: tl.constexpr):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     tl.store(out_ptr + offs, _encode_e4m3fn(tl.load(x_ptr + offs)))
+
+
+@triton.jit
+def _fp8_probe(x_ptr, out_ptr, BLOCK: tl.constexpr):
+    offs = tl.arange(0, BLOCK)
+    y = _quant_to_fp8(tl.load(x_ptr + offs), 448.0, USE_FNUZ=False, SW_FP8=True)
+    tl.store(out_ptr + offs, y)
 
 
 @triton.jit
@@ -82,6 +90,30 @@ def test_attention_pin_follows_the_shared_gate() -> None:
 # ---------------------------------------------------------------------------
 # Quantizers
 # ---------------------------------------------------------------------------
+
+
+def test_software_fp8_wrapper_compiles_for_810e() -> None:
+    """Pin UT runs on M890, whose native FP8 support can mask an invalid cast."""
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    source = ASTSource(
+        fn=_fp8_probe,
+        signature={"x_ptr": "*fp32", "out_ptr": "*u8", "BLOCK": "constexpr"},
+        constexprs={"BLOCK": 1024},
+    )
+    # Compile only. Never launch an 810E binary on a different device.
+    triton.compile(source, target=GPUTarget("cuda", 80, 32))
+
+
+@_NEEDS_GPU
+def test_software_fp8_wrapper_compiles_and_saturates() -> None:
+    # Exercise the wrapper too. Compiling a native cast fails on 810E.
+    x = torch.linspace(-500.0, 500.0, 1024)
+    expected = x.clamp(-448, 448).to(torch.float8_e4m3fn).view(torch.uint8)
+    out = torch.empty_like(expected, device="cuda")
+    _fp8_probe[(1,)](x.cuda(), out, BLOCK=x.numel())
+    assert torch.equal(out.cpu(), expected)
 
 
 @_NEEDS_GPU
