@@ -1274,6 +1274,33 @@ def test_prepare_rejects_changes_outside_torch(
         image_stack.install_torch(sdk)
 
 
+def parse_build_diagnostics(text):
+    fields = {}
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        assert sep and key, f"Invalid build diagnostics: {line!r}"
+        assert key == "status" or key not in fields, f"Duplicate build field: {key}"
+        fields[key] = value
+    return fields
+
+
+@pytest.mark.parametrize(
+    "extra,reason",
+    [
+        ("pip installation progress", "Invalid build diagnostics"),
+        ("=missing-key", "Invalid build diagnostics"),
+        ("sdk_sha256=second", "Duplicate build field: sdk_sha256"),
+    ],
+)
+def test_build_diagnostics_reject_noise_and_duplicates(extra, reason):
+    text = (
+        "status=running\nsdk_sha256=first\nstack_source=image+torch\nstatus=succeeded\n"
+    )
+    assert parse_build_diagnostics(text)["status"] == "succeeded"
+    with pytest.raises(AssertionError, match=reason):
+        parse_build_diagnostics(text + extra)
+
+
 @pytest.mark.parametrize("header", [True, False])
 def test_prepare_records_replacement_provenance_and_checks_header(
     image_stack, stack_trees, torch_archive, tmp_path, monkeypatch, header, capsys
@@ -1317,7 +1344,6 @@ def test_prepare_records_replacement_provenance_and_checks_header(
         return
     image_stack.main()
     captured = capsys.readouterr()
-    from scripts.ci.ppu_ops_select import read_diagnostics
 
     manifest = tmp_path / "build-manifest.txt"
     text = SCRIPT.read_text()
@@ -1334,7 +1360,8 @@ def test_prepare_records_replacement_provenance_and_checks_header(
         check=True,
     )
     manifest.write_text(manifest.read_text() + captured.out)
-    assert read_diagnostics(manifest)["stack_source"] == "image+torch"
+    diagnostics = parse_build_diagnostics(manifest.read_text())
+    assert diagnostics["stack_source"] == "image+torch"
     record = output.read_text()
     observed = json.loads(record)
     assert observed["stack_source"] == "image+torch"

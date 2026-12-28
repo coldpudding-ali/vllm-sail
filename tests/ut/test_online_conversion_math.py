@@ -3,6 +3,8 @@
 
 import pytest
 
+pytestmark = pytest.mark.requires_runtime
+
 torch = pytest.importorskip("torch")
 
 from vllm_sail.model_executor.layers.quantization.online_conversion.quant_utils import (  # noqa: E402

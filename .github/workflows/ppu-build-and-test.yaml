@@ -1,4 +1,6 @@
 name: PPU build and test
+# A late full-suite request only signals the default-branch reporter. No
+# preview jobs run for that label, and it must not cancel a running preview.
 run-name: >-
   ${{ github.event_name == 'pull_request' &&
   !github.event.pull_request.draft &&
@@ -7,6 +9,9 @@ run-name: >-
   github.event.label.name == 'ci-preview') &&
   format('PPU preview PR #{0} @ {1} ({2})', github.event.pull_request.number, github.sha,
   contains(github.event.pull_request.labels.*.name, 'ready-run-all-tests') && 'all' || 'pr') ||
+  (github.event_name == 'pull_request' && github.event.action == 'labeled' &&
+  github.event.label.name == 'ready-run-all-tests' &&
+  format('PPU full suite request PR #{0}', github.event.pull_request.number)) ||
   'PPU build and test' }}
 
 # The formal ready-label and /ci command path dispatches ppu-pr-ci.yaml from the
@@ -78,7 +83,9 @@ on:
         default: ""
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+    # Opt in on label application. Avoid an extra run on every PR open.
+    # synchronize is needed for pushes, unlabeled for cancellation.
+    types: [synchronize, reopened, ready_for_review, labeled, unlabeled]
     paths:
       - ".github/workflows/**"
       - "scripts/ci/**"

@@ -253,6 +253,7 @@ def test_non_ppu_probes_and_entry_preserve_upstream(installed):
     assert p.resolve_backend(NS(_backend="deep_select"), None, 64, 2) == "cuda-result"
 
 
+@pytest.mark.requires_runtime
 @pytest.mark.parametrize("mask", [False, True])
 def test_upstream_entry_preserves_larger_strided_output(mask):
     torch = pytest.importorskip("torch")

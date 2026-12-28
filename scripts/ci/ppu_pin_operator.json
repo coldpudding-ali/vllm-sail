@@ -1,0 +1,20 @@
+{
+  "test_catalog": [
+    {
+      "id": "per-token-fp8",
+      "test": "tests/e2e/tier_b/test_per_token_fp8_port.py",
+      "boards": [
+        "ppu15"
+      ],
+      "requires": [
+        "compressed_tensors",
+        "deep_gemm",
+        "torch",
+        "triton",
+        "vllm",
+        "vllm_sail"
+      ],
+      "board_overrides": {}
+    }
+  ]
+}

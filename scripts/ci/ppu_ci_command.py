@@ -547,23 +547,6 @@ class Controller:
         )
         return f"PPU CI retry requested: {run['html_url']}/attempts/{run['run_attempt'] + 1}"
 
-    def notify(self):
-        pr = self.event.get("pull_request", {})
-        if (
-            self.event.get("action") != "labeled"
-            or self.event.get("label", {}).get("name") not in READY
-            or pr.get("state") != "open"
-            or pr.get("draft")
-        ):
-            return
-        login, tag = pr["user"]["login"], "<!-- ppu-ci-authorized -->"
-        if login.lower() in self.trusted or self.can_write(login):
-            return
-        if self.find_comment(pr["number"], tag):
-            return
-        body = f"{tag}\n@{login}: {HELP}. New commits require `/ci run`. `--allow-stale` permits running behind the base branch. CI selects the required test lanes from the PR diff."
-        self.api("POST", f"/issues/{pr['number']}/comments", {"body": body})
-
     def inputs(self, **extra_patterns):
         inputs = self.event.get("inputs", {})
         base = dict(pr_number=r"[1-9][0-9]*", head_sha=r"[0-9a-f]{40}", requester=LOGIN)
@@ -670,9 +653,7 @@ def load_event(mode, env):
 def main(argv=None, env=None, github=None, sleep=time.sleep, *, controller=Controller):
     env = os.environ if env is None else env
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "mode", choices=("command", "notify", "validate", "report", "preview")
-    )
+    parser.add_argument("mode", choices=("command", "validate", "report", "preview"))
     mode = parser.parse_args(argv).mode
     try:
         event = load_event(mode, env)

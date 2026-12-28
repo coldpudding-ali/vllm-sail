@@ -263,6 +263,7 @@ def test_native_sorted_clamp_masks_only_the_causal_tail(kernels, count):
     assert np.all(storage[:16] == -77) and np.all(storage[-16:] == -77)
 
 
+@pytest.mark.requires_runtime
 def test_clamp_keeps_ascending_causal_ids_with_a_negative_tail():
     torch = pytest.importorskip("torch")
     from vllm_sail.models.minimax_m3_msa.common import clamp_topk_to_causal

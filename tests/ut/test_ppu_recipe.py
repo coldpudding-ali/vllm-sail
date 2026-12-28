@@ -299,6 +299,38 @@ def _flag_values(args):
     return {name: value for name, value, _ in ppu_recipe._parse_flag_entries(args)}
 
 
+def _nightly_launch(base_slug, slug, preset, devices, hardware="zhenwu_m890"):
+    rows = ppu_e2e_select.build_recipe_matrix(
+        f"{base_slug},{slug}", "model_sanity", hardware=hardware
+    )["include"]
+    base, case = rows
+    assert [base["key"], case["key"]] == [base_slug, slug]
+    assert case["preset"] == preset
+    assert case["ppu_count"] == devices
+    for key in ("recipe_path", "variant", "model_id", "golden_model_key"):
+        assert case[key] == base[key]
+
+    def launch(row):
+        path = ROOT / row["policy_path"]
+        resolved = ppu_recipe.resolve_recipe(
+            ROOT / row["recipe_path"], policy_path=path, tier="model_sanity"
+        )
+        assert resolved["config_digest"] == row["config_digest"]
+        assert not resolved["dummy_weights"]
+        policy = yaml.safe_load(path.read_text())
+        stages = policy["tiers"]["model_sanity"]["stages"]
+        for stage in stages:
+            assert stage.pop("preset", None) == row.get("preset")
+        return _flag_values(resolved["argv"][3:]), stages, policy["accuracy_gate"]
+
+    original, stages, gate = launch(base)
+    flags, other_stages, other_gate = launch(case)
+    assert (other_stages, other_gate) == (stages, gate)
+    assert flags.get("--revision") == original.get("--revision")
+    assert flags != original
+    return flags
+
+
 def _assert_default_model_flags(recipe, resolved):
     # Default TP recipes concatenate base, variant and enabled feature args;
     # prefix caching is supplied by the policy, not by the recipe.
@@ -426,6 +458,18 @@ def test_hy4_flash_recipe_is_catalog_only_until_ci_qualification() -> None:
     assert "recipes/models/Tencent-Hunyuan/Hy4-flash-FP8.yaml" in catalog
 
 
+@pytest.mark.parametrize("base, tp", [("deepseek-v4-pro", 8), ("glm-5.3-flash", 2)])
+def test_nightly_mtp_preserves_tensor_parallel_width(base, tp):
+    flags = _nightly_launch(base, f"{base}-decode", "decode", tp)
+    assert flags["--tensor-parallel-size"] == str(tp)
+    assert "--enable-expert-parallel" not in flags
+    spec = json.loads(flags["--speculative-config"])
+    assert spec["method"] == "mtp"
+    assert spec["num_speculative_tokens"] == 2
+    baseline = ppu_e2e_select.build_recipe_matrix(base, "model_sanity")["include"]
+    assert baseline[0]["ppu_count"] == tp
+
+
 def test_glm53_flash_tp2_recipe_contract_and_default_fast_sanity() -> None:
     recipe = RECIPES_DIR / "zai-org" / "GLM-5.3-Flash.yaml"
     policy = POLICY_DIR / "models" / "glm-5.3-flash.yaml"
@@ -449,6 +493,26 @@ def test_glm53_flash_tp2_recipe_contract_and_default_fast_sanity() -> None:
     assert any(
         item["key"] == "glm-5.3-flash" and item["ppu_count"] == 2 for item in fast
     )
+
+
+@pytest.mark.parametrize(
+    "base, suffix, preset, axis",
+    [
+        ("glm-5.3", "-decode", "decode", "tensor"),
+        ("glm-5.3-flash", "-dp-ep", "dp_ep_low_latency", "data"),
+        ("minimax-m3-mxfp4", "-dp-ep", "dp_ep_low_latency", "data"),
+    ],
+)
+def test_m890_nightly_mxfp4_parallelism(base, suffix, preset, axis):
+    flags = _nightly_launch(base, base + suffix, preset, 8)
+    assert flags[f"--{axis}-parallel-size"] == "8"
+    assert ("--enable-expert-parallel" in flags) == (axis == "data")
+    if base.startswith("glm"):
+        spec = json.loads(flags["--speculative-config"])
+        assert spec["method"] == "mtp"
+        assert spec["num_speculative_tokens"] == 2
+    else:
+        assert "--speculative-config" not in flags
 
 
 def test_resolve_glm53_matches_catalog_and_supports_presets() -> None:
@@ -1026,6 +1090,27 @@ def test_minimax_quantized_serving_presets(model, variant) -> None:
         kv = json.loads(flags["--kv-transfer-config"])
         assert kv["kv_connector"] == "MooncakeConnector"
         assert kv["kv_role"] == ("kv_producer" if role == "prefill" else "kv_consumer")
+
+
+@pytest.mark.parametrize(
+    "base, suffix, preset, tokens",
+    [
+        ("minimax-m3", "-dp-ep", "dp_ep_low_latency", 0),
+        ("deepseek-v4.1-flash", "-decode", "decode", 5),
+        ("minimax-m3.1-flash", "-decode", "decode", 7),
+    ],
+)
+def test_m890_nightly_dp_ep(base, suffix, preset, tokens):
+    flags = _nightly_launch(base, base + suffix, preset, 8)
+    assert flags["--data-parallel-size"] == "8"
+    assert "--enable-expert-parallel" in flags
+    assert flags["--all2all-backend"] == "deepep_low_latency"
+    if tokens:
+        spec = json.loads(flags["--speculative-config"])
+        assert spec["method"] == "dspark"
+        assert spec["num_speculative_tokens"] == tokens
+    else:
+        assert "--speculative-config" not in flags
 
 
 def test_model_sanity_policy_selects_eight_card_dp_ep_preset() -> None:
@@ -3100,7 +3185,7 @@ def test_rendered_recipe_matrix_includes_gates_and_public_content() -> None:
         "## Registered Serving Presets (Benchmark & Disagg Catalog)", 1
     )[1]
     assert "`glm-5.3-decode`" in fast_section
-    assert "`glm-5.3-decode`" not in nightly_section
+    assert "`glm-5.3-decode`" in nightly_section
     for token in (
         "— (baseline)",
         "`fp8` (`fp8`)",
@@ -4401,8 +4486,7 @@ def test_topology_placeholder_validation_and_substitution(tmp_path: Path) -> Non
 def test_single_node_selector_skips_multinode_pd_and_810e_policies(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Checked-in repo matrix: GLM-5.3 has prefill (TP4) + decode (TP8) in fast_sanity,
-    # and only prefill (TP4) in model_sanity; catalog-only fp8 is absent.
+    # Both tiers cover GLM-5.3 prefill and decode. Only prefill is PR-default.
     fast_checked = ppu_e2e_select.build_recipe_matrix(
         "", "fast_sanity", include_all=True
     )["include"]
@@ -4423,7 +4507,8 @@ def test_single_node_selector_skips_multinode_pd_and_810e_policies(
     nightly_checked = ppu_e2e_select.build_recipe_matrix("", "model_sanity")["include"]
     nightly_by_key = {item["key"]: item for item in nightly_checked}
     assert nightly_by_key["glm-5.3"]["preset"] == "prefill"
-    assert "glm-5.3-decode" not in nightly_by_key
+    assert nightly_by_key["glm-5.3-decode"]["preset"] == "decode"
+    assert nightly_by_key["glm-5.3-decode"]["ppu_count"] == 8
 
     # Synthetic multi-node, PD disagg, and 810E policies in an isolated tree
     _copy_catalog(tmp_path)
@@ -8277,7 +8362,28 @@ def test_all_model_sanity_policies_match_committed_890p_goldens() -> None:
     from tests.e2e.models import _accuracy_gate as accuracy_gate
 
     matrix = ppu_e2e_select.build_recipe_matrix("", "model_sanity")["include"]
-    assert len(matrix) == 13
+    # Pin existing coverage and require every declared Nightly path exactly once.
+    declared = set()
+    for path in (POLICY_DIR / "models").glob("*.yaml"):
+        policy = yaml.safe_load(path.read_text())
+        if policy["hardware"] == "zhenwu_m890" and "model_sanity" in policy["tiers"]:
+            declared.add(path.stem)
+    assert {
+        "deepseek-v4-flash",
+        "deepseek-v4-flash-dp-ep",
+        "deepseek-v4-pro",
+        "deepseek-v4.1-flash",
+        "glm-5.3",
+        "glm-5.3-flash",
+        "kimi-k2.6",
+        "minimax-m3",
+        "minimax-m3-mxfp4",
+        "minimax-m3.1-flash",
+        "qwen3.8-flash-next",
+        "qwen3.8-flash-next-dp8-ep",
+        "step-5-preview",
+    } <= declared
+    assert sorted(item["key"] for item in matrix) == sorted(declared)
     for item in matrix:
         policy_path = ROOT / item["policy_path"]
         recipe_path = ROOT / item["recipe_path"]

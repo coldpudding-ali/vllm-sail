@@ -164,6 +164,7 @@ def test_k8s_bisect_stages_fetched_objects_and_packs_only_result(tmp_path, case)
         "TARGET_SHA": CANDIDATE_SHA,
         "CONTROL_SHA": VLLM_SHA,
         "FALLBACK_GREEN_SHAS": SAIL_SHA,
+        "ACCEPTANCE_DIGEST": "a" * 64,
         "PPU_CI_DEVICE_COUNT": "2" if case == "two-devices" else "1",
         "NVIDIA_VISIBLE_DEVICES": "3",
         "PPU_CI_SOURCE_SHA": SAIL_SHA,
@@ -190,6 +191,7 @@ if sys.argv[1] == "bisect":
     assert out.parent not in work.parents and work != out.parent
     assert arg("--red-sha") == e["TARGET_SHA"] and arg("--last-green-sha") == e["CONTROL_SHA"]
     assert arg("--fallback-green-shas") == e["FALLBACK_GREEN_SHAS"]
+    assert arg("--acceptance-digest") == e["ACCEPTANCE_DIGEST"]
     if e["SAIL_K8S_CURSOR_REL"]:
         assert Path(arg("--cursor-file")).read_text() == "{}"
     else:

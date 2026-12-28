@@ -5,7 +5,10 @@ import types
 
 import pytest
 
+pytestmark = pytest.mark.requires_runtime
+
 torch = pytest.importorskip("torch")
+pytest.importorskip("vllm")
 
 
 @pytest.fixture
@@ -19,7 +22,8 @@ def modules(monkeypatch):
         )
 
     monkeypatch.setattr(torch.cuda, "_lazy_init", forbidden)
-    monkeypatch.setattr(torch._C, "_cuda_getDeviceCount", forbidden)
+    if hasattr(torch._C, "_cuda_getDeviceCount"):
+        monkeypatch.setattr(torch._C, "_cuda_getDeviceCount", forbidden)
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     monkeypatch.setattr(
         torch.cuda,
@@ -35,20 +39,35 @@ def modules(monkeypatch):
     assert torch.cuda.is_initialized() == initialized_before
 
 
-def test_packed_storage_and_exact_head_loader(modules):
-    plugin = modules[2]
+def test_packed_storage_and_exact_head_loader(modules, monkeypatch):
+    _, upstream, plugin = modules
+    group = types.SimpleNamespace()
+    allocations = []
 
-    class Storage(plugin.Int8DPSharedEngramStorage):
-        def _allocate_shm(self, num_bytes):
-            self.requested_bytes = num_bytes
-            storage = torch.full((num_bytes,), 193, dtype=torch.uint8)
-            return storage, storage
+    def share_shm_table(num_bytes, allocation_group):
+        allocations.append((num_bytes, allocation_group))
+        host = torch.full((num_bytes,), 193, dtype=torch.uint8)
+        return host, host.clone()
 
-    storage = Storage(3, 256, 32, types.SimpleNamespace())
-    assert storage.requested_bytes == 3 * 260
+    monkeypatch.setattr(
+        upstream.DPSharedEngramStorage, "share_shm_table", staticmethod(share_shm_table)
+    )
+    storage = plugin.Int8DPSharedEngramStorage(3, 256, 32, group)
+    assert allocations == [(3 * 260, group)]
+    assert storage.group is group
+    assert storage.huge_pages is False
     assert storage.weight.dtype == torch.int8
     assert storage.weight_scale_inv.dtype == torch.float32
     assert storage.weight_scale_inv.data_ptr() - storage.weight.data_ptr() == 3 * 256
+    device_weight, device_scale = storage.get_views(
+        storage.weight, storage.weight_scale_inv
+    )
+    assert device_weight.data_ptr() != storage.weight.data_ptr()
+    assert device_scale.data_ptr() - device_weight.data_ptr() == 3 * 256
+    assert (device_weight.dtype, device_scale.dtype) == (torch.int8, torch.float32)
+    assert (device_weight.shape, device_scale.shape) == ((3, 256), (3, 1))
+    with pytest.raises(RuntimeError, match="storage must not be replaced"):
+        storage.get_views(storage.weight.clone(), storage.weight_scale_inv)
     for target in (storage.weight, storage.weight_scale_inv):
         target.engram_vocab_start = 2
         loaded = (
@@ -64,7 +83,8 @@ def test_packed_storage_and_exact_head_loader(modules):
                 plugin.load_weight(target, invalid)
             assert torch.equal(target, before)
     with pytest.raises(ValueError, match="four-byte aligned"):
-        Storage(1, 3, 32, types.SimpleNamespace())
+        plugin.Int8DPSharedEngramStorage(1, 3, 32, group)
+    assert allocations == [(3 * 260, group)]
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -104,10 +124,14 @@ def test_real_constructor_attributes_and_tp_ownership(
     group = types.SimpleNamespace(rank_in_group=0, cpu_group=object())
     monkeypatch.setattr(plugin, "get_engram_dp_group", lambda: group)
     # Mock only allocation; execute the parent/child constructors and set_weight_attrs.
+    allocations = []
+
+    def share_shm_table(num_bytes, allocation_group):
+        allocations.append((num_bytes, allocation_group))
+        return (torch.empty(num_bytes, dtype=torch.uint8),) * 2
+
     monkeypatch.setattr(
-        plugin.Int8DPSharedEngramStorage,
-        "_allocate_shm",
-        lambda _, size: (torch.empty(size, dtype=torch.uint8),) * 2,
+        upstream.DPSharedEngramStorage, "share_shm_table", staticmethod(share_shm_table)
     )
     monkeypatch.setattr(
         plugin,
@@ -144,10 +168,12 @@ def test_real_constructor_attributes_and_tp_ownership(
         assert target.engram_vocab_start == 5
         assert callable(target.weight_loader)
     if shared:
+        assert allocations == [(12 * 260, group)]
         assert obj._shared_memory is not None
         assert obj.weight.data_ptr() == obj._shared_memory.weight.data_ptr()
         assert obj.weight_scale_inv.weight_loader.__self__ is obj._shared_memory
     else:
+        assert not allocations
         assert (obj._packed is not None) is (dtype == "int8")
         expected_loader = (
             plugin.load_weight
@@ -168,6 +194,10 @@ def test_real_constructor_attributes_and_tp_ownership(
 
 def test_constructor_rejects_invalid_shared_and_uva_settings(modules, monkeypatch):
     _, upstream, plugin = modules
+    with pytest.raises(ValueError, match="Channelwise Engram does not support"):
+        plugin.ChannelwiseEngramEmbedding(
+            2, 256, (2,), cpu_offload=True, dp_shared_memory=True
+        )
     monkeypatch.setattr(upstream, "get_engram_dp_size", lambda: 1)
     with pytest.raises(ValueError, match="cpu_offload"):
         plugin.ChannelwiseEngramEmbedding(

@@ -10,6 +10,7 @@ from tests.support.source import function
 INDEXER = "vllm_sail/attention/ops/mla_sparse.py"
 
 
+@pytest.mark.requires_runtime
 @pytest.mark.parametrize("policy", ["mxfp4", "int8", "fp8"])
 @pytest.mark.parametrize("model_bound,capacity", [(7, 7), (300, 205)])
 def test_prefill_passes_window_bound_and_masks_relative_columns(

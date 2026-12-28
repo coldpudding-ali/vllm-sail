@@ -283,8 +283,9 @@ def int8_storage(modules):
         return Tensor(shape, kw["dtype"])
 
     class Shared:
-        def _allocate_shm(self, size):
-            allocations.append((size, "shared"))
+        @staticmethod
+        def share_shm_table(size, group):
+            allocations.append((size, group))
             return Tensor((size,), "uint8"), Tensor((size,), "uint8")
 
         def load_weight(self, param, loaded):
@@ -389,7 +390,7 @@ def test_int8_shared_storage_preserves_upstream_allocation_and_barrier(
         use_thp=use_thp,
         weight_dtype="int8",
     )
-    assert state.allocations == [(10 * 260, "shared")]
+    assert state.allocations == [(10 * 260, state.group.value)]
     assert (embedding.weight.dtype, embedding.weight_scale_inv.dtype) == (
         "int8",
         "fp32",

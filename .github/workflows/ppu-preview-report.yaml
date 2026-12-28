@@ -3,10 +3,8 @@ name: Report PPU preview
 on:
   workflow_run:
     workflows: [PPU build and test]
+    # Mark verified attempts pending on start, including native reruns.
     types: [in_progress, completed]
-  pull_request_target:
-    branches: [main]
-    types: [labeled]
 
 permissions: {}
 cache-mode: none
@@ -17,10 +15,11 @@ jobs:
   resolve-pr:
     if: >-
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
-      github.event_name == 'workflow_run' &&
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.path == '.github/workflows/ppu-build-and-test.yaml' &&
-      startsWith(github.event.workflow_run.display_title, 'PPU preview PR #')
+      (startsWith(github.event.workflow_run.display_title, 'PPU preview PR #') ||
+      (github.event.action == 'completed' &&
+      startsWith(github.event.workflow_run.display_title, 'PPU full suite request PR #')))
     runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions: {}
@@ -33,7 +32,8 @@ jobs:
           PREVIEW_TITLE: ${{ github.event.workflow_run.display_title }}
         run: |
           pattern='^PPU preview PR #([1-9][0-9]*) @ [0-9a-f]{40} \((pr|all)\)$'
-          if [[ "$PREVIEW_TITLE" =~ $pattern ]]; then
+          request='^PPU full suite request PR #([1-9][0-9]*)$'
+          if [[ "$PREVIEW_TITLE" =~ $pattern || "$PREVIEW_TITLE" =~ $request ]]; then
             printf 'pr_number=%s\n' "${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
           fi
 
@@ -42,9 +42,7 @@ jobs:
     if: >-
       ${{ !cancelled() &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
-      ((github.event_name == 'pull_request_target' && github.event.label.name == 'ready-run-all-tests' &&
-      github.event.pull_request.number) ||
-      (needs.resolve-pr.result == 'success' && needs.resolve-pr.outputs.pr_number != '')) }}
+      needs.resolve-pr.result == 'success' && needs.resolve-pr.outputs.pr_number != '' }}
     runs-on: sail-cluster
     container:
       image: ghcr.io/actions/actions-runner:latest
@@ -58,7 +56,7 @@ jobs:
       pull-requests: read
       statuses: write
     concurrency:
-      group: ppu-ci-command-${{ github.event.pull_request.number || needs.resolve-pr.outputs.pr_number }}
+      group: ppu-ci-command-${{ needs.resolve-pr.outputs.pr_number }}
       cancel-in-progress: false
       queue: max
     steps:

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Device numerical tests for the V4.1 main cache, native Q/SWA, and Engram."""
 
+import io
 import types
 
 import pytest
@@ -363,24 +364,37 @@ def test_upstream_ngram_hash_to_int8_lookup():
                 lookup(owner, ids.to(dtype), out)
 
 
-def test_int8_engram_shared_storage_layout_and_loader():
+def test_int8_engram_shared_storage_layout_and_loader(monkeypatch):
+    from vllm.models.deepseek_v41.common.engram import DPSharedEngramStorage
+
     from vllm_sail.models.deepseek_v41.engram import (
         Int8DPSharedEngramStorage,
         load_weight,
     )
 
-    class Storage(Int8DPSharedEngramStorage):
-        def _allocate_shm(self, num_bytes):
-            self.requested_bytes = num_bytes
-            storage = torch.full((num_bytes,), 193, dtype=torch.uint8)
-            return storage, storage
+    group = types.SimpleNamespace()
+    requests = []
+    backing = io.BytesIO()
 
-    storage = Storage(3, 256, 32, types.SimpleNamespace())
-    assert storage.requested_bytes == 3 * 260
+    def share_shm_file(num_bytes, allocation_group):
+        assert allocation_group is group
+        requests.append(num_bytes)
+        storage = torch.full((num_bytes,), 193, dtype=torch.uint8)
+        return storage, storage, backing
+
+    monkeypatch.setattr(
+        DPSharedEngramStorage, "share_shm_file", staticmethod(share_shm_file)
+    )
+    storage = Int8DPSharedEngramStorage(3, 256, 32, group)
+    assert requests == [3 * 260]
+    assert backing.closed
     assert storage.weight.dtype == torch.int8
     assert storage.weight_scale_inv.dtype == torch.float32
     assert storage.weight_scale_inv.data_ptr() - storage.weight.data_ptr() == 3 * 256
-    for target in (storage.weight, storage.weight_scale_inv):
+    views = storage.get_views(storage.weight, storage.weight_scale_inv)
+    for target, view in zip(
+        (storage.weight, storage.weight_scale_inv), views, strict=True
+    ):
         target.engram_vocab_start = 2
         loaded = (
             torch.arange(7 * target.shape[1])
@@ -389,5 +403,6 @@ def test_int8_engram_shared_storage_layout_and_loader():
         )
         load_weight(target, loaded)
         assert torch.equal(target, loaded[2:5])
+        assert torch.equal(view, target)
         with pytest.raises(ValueError, match="implicit casting is forbidden"):
             load_weight(target, loaded.double())

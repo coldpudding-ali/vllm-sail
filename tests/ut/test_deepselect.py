@@ -141,6 +141,7 @@ def test_deepselect_keeps_dependency_and_abi_errors(monkeypatch):
         function(DEEP_SELECT, "_wheel", {})()
 
 
+@pytest.mark.requires_runtime
 @pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
 def test_deepselect_pads_input_and_preserves_k_and_strided_output(dtype):
     torch = pytest.importorskip("torch")
@@ -181,6 +182,7 @@ def test_deepselect_pads_input_and_preserves_k_and_strided_output(dtype):
     assert out[2].tolist() == [-1, -1, -1]
 
 
+@pytest.mark.requires_runtime
 def test_deepselect_preserves_native_fp32_rejection():
     """Old-library FP32 rejection raises directly; no downcast or silent switch."""
     torch = pytest.importorskip("torch")
@@ -203,6 +205,7 @@ def test_deepselect_preserves_native_fp32_rejection():
         fn(scores, 8)
 
 
+@pytest.mark.requires_runtime
 def test_deepselect_can_allocate_int64_indices_without_row_ends():
     torch = pytest.importorskip("torch")
     expected = torch.tensor([[1, 0]], dtype=torch.int64)

@@ -474,6 +474,7 @@ def test_upstream_sparse_pipeline_reuses_schedule_within_a_step(
     assert [name for name, *_ in calls].count("expand") == 2
 
 
+@pytest.mark.requires_runtime
 def test_paged_adapter_keeps_ragged_request_ids_and_weights_exact():
     torch = pytest.importorskip("torch")
     calls = []

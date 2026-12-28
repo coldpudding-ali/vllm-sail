@@ -58,6 +58,8 @@ jobs:
     timeout-minutes: 15
     outputs:
       verified_pin: ${{ steps.pin.outputs.verified_pin }}
+      sail_main_sha: ${{ steps.pin.outputs.sail_main_sha }}
+      acceptance_digest: ${{ steps.pin.outputs.acceptance_digest }}
       selected_gear: ${{ steps.route.outputs.selected_gear }}
       target_sha: ${{ steps.route.outputs.target_sha }}
       rc_tag: ${{ steps.route.outputs.rc_tag }}
@@ -90,8 +92,18 @@ jobs:
           verified="$(git show "${sail_main}:.github/vllm-main-verified.commit")"
           [[ "$verified" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid SAIL main pin" >&2; exit 1; }
           mkdir -p state
+          policy=scripts/ci/patch_drift_acceptance.json
+          entry="$(git ls-tree "$sail_main" -- "$policy")"
+          if [[ -z "$entry" && "${GITHUB_REF}" != refs/heads/main ]]; then
+            printf '[]\n' > state/acceptance.json
+          else
+            git show "${sail_main}:${policy}" > state/acceptance.json
+          fi
+          sha256sum state/acceptance.json | cut -d' ' -f1 > state/acceptance.digest
+          printf 'acceptance_digest=%s\n' "$(cat state/acceptance.digest)" >> "$GITHUB_OUTPUT"
           printf '%s\n' "$verified" > state/verified.commit
           printf 'verified_pin=%s\n' "$verified" >> "$GITHUB_OUTPUT"
+          printf 'sail_main_sha=%s\n' "$sail_main" >> "$GITHUB_OUTPUT"
 
       - name: Discover prior cursor
         id: prior
@@ -353,6 +365,7 @@ jobs:
           fi
           route_json="$(python3 scripts/ci/ppu_upstream_post_merge.py route \
             --verified-pin-file state/verified.commit \
+            --acceptance-digest "$(cat state/acceptance.digest)" \
             --ls-remote-file state/ls-remote.txt \
             --gear "${REQUESTED_GEAR}" \
             --schedule-cron "${SCHEDULE_CRON}" \
@@ -449,6 +462,8 @@ jobs:
       MAX_JOBS: "16"
       CARGO_BUILD_JOBS: "16"
       VERIFIED_PIN: ${{ needs.route.outputs.verified_pin }}
+      SAIL_MAIN_SHA: ${{ needs.route.outputs.sail_main_sha }}
+      ACCEPTANCE_DIGEST: ${{ needs.route.outputs.acceptance_digest }}
       TARGET_SHA: ${{ needs.route.outputs.target_sha }}
       LAST_GREEN_SHA: ${{ needs.route.outputs.last_green_sha }}
       FALLBACK_GREEN_SHAS: ${{ needs.route.outputs.fallback_green_shas || '' }}
@@ -496,6 +511,20 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/post-merge-cpu
+          # Main may advance after routing. Read policy at the exact pin source.
+          [[ "$SAIL_MAIN_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid SAIL main SHA" >&2; exit 1; }
+          if ! git cat-file -e "${SAIL_MAIN_SHA}^{commit}" 2>/dev/null; then
+            git fetch --quiet --depth=1 origin "$SAIL_MAIN_SHA"
+          fi
+          policy=scripts/ci/patch_drift_acceptance.json
+          entry="$(git ls-tree "$SAIL_MAIN_SHA" -- "$policy")"
+          if [[ -z "$entry" && "${GITHUB_REF}" != refs/heads/main ]]; then
+            # A topic run before the policy first lands has no reviewed exceptions.
+            printf '[]\n' > /tmp/post-merge-cpu/acceptance.json
+          else
+            git show "${SAIL_MAIN_SHA}:${policy}" > /tmp/post-merge-cpu/acceptance.json
+          fi
+          printf '%s  %s\n' "${ACCEPTANCE_DIGEST:?Missing route policy digest}" /tmp/post-merge-cpu/acceptance.json | sha256sum --check -
           verified_pin_file=/tmp/post-merge-cpu/verified.commit
           printf '%s\n' "${VERIFIED_PIN:?Missing route pin}" > "$verified_pin_file"
           control_sha="${LAST_GREEN_SHA:-$VERIFIED_PIN}"
@@ -534,6 +563,7 @@ jobs:
             fi
             python3 -m pip install -q --index-url "${SAIL_PIP_INDEX_URL}" -r requirements/build.txt
             python3 scripts/ci/ppu_upstream_post_merge.py source-build-triage \
+              --acceptance-digest "${ACCEPTANCE_DIGEST:-}" \
               --vllm-repo /tmp/vllm-src \
               --sail-root "$PWD" \
               --target-sha "${TARGET_SHA}" \
@@ -599,6 +629,7 @@ jobs:
               --sail-root "$PWD" \
               --target-sha "${TARGET_SHA}" \
               --verified-pin-file "$verified_pin_file" \
+              --acceptance-file /tmp/post-merge-cpu/acceptance.json \
               "${baseline_arg[@]}" \
               --output-json /tmp/post-merge-cpu/cpu-result.json
             rc=$?
@@ -636,12 +667,14 @@ jobs:
                 --sail-wheels-dir /tmp/post-merge-wheels/vllm-sail \
                 --candidate-sha "${CANDIDATE_SHA}" \
                 --verified-pin-file /tmp/post-merge-cpu/verified.commit \
+                --acceptance-file /tmp/post-merge-cpu/acceptance.json \
                 "${base_arg[@]}" \
                 "${stage_arg[@]}" \
                 --pip-index-url "${SAIL_PIP_INDEX_URL}" \
                 --output-json "${PROBE_RESULT_JSON}"
             '
             python3 scripts/ci/ppu_upstream_post_merge.py bisect \
+              --acceptance-digest "${ACCEPTANCE_DIGEST:-}" \
               --vllm-repo /tmp/vllm-src \
               --last-green-sha "${control_sha}" \
               --fallback-green-shas "${FALLBACK_GREEN_SHAS}" \
@@ -1506,6 +1539,7 @@ jobs:
           TARGET_SHA: ${{ needs.route.outputs.target_sha }}
           CONTROL_SHA: ${{ steps.upstream.outputs.control_sha }}
           FALLBACK_GREEN_SHAS: ${{ needs.route.outputs.fallback_green_shas || '' }}
+          ACCEPTANCE_DIGEST: ${{ needs.route.outputs.acceptance_digest }}
           PPU_CI_RECIPE_HARDWARE: zhenwu_m890
         with:
           namespace: ppu-sched
@@ -1781,6 +1815,7 @@ jobs:
         run: |
           set -euo pipefail
           sail_main_sha="$(git rev-parse HEAD)"
+          test -f scripts/ci/patch_drift_acceptance.json
           printf 'sail_main_sha=%s\n' "${sail_main_sha}" >> "$GITHUB_OUTPUT"
 
           mkdir -p /tmp/daily-cursor
@@ -1910,6 +1945,8 @@ jobs:
               tree: [
                 { path: pinPath, mode: "100644", type: "blob", sha: pinBlob.data.sha },
                 { path: manifestPath, mode: "100644", type: "blob", sha: manifestBlob.data.sha },
+                // A new reference pin starts with no reviewed exceptions.
+                { path: "scripts/ci/patch_drift_acceptance.json", mode: "100644", type: "blob", content: "[]\n" },
               ],
             });
             const newCommit = await github.rest.git.createCommit({
@@ -2303,6 +2340,7 @@ jobs:
         id: publish
         env:
           VERIFIED_PIN: ${{ needs.route.outputs.verified_pin }}
+          ACCEPTANCE_DIGEST: ${{ needs.route.outputs.acceptance_digest }}
           SELECTED_GEAR: ${{ needs.route.outputs.selected_gear || 'probe' }}
           TARGET_SHA: ${{ needs.route.outputs.target_sha || '' }}
           RC_TAG: ${{ needs.route.outputs.rc_tag || '' }}
@@ -2403,6 +2441,7 @@ jobs:
 
           printf '%s\n' "${VERIFIED_PIN:?Missing route pin}" > /tmp/post-merge-public/verified.commit
           python3 scripts/ci/ppu_upstream_post_merge.py publish \
+            --acceptance-digest "${ACCEPTANCE_DIGEST:-}" \
             --verified-pin-file /tmp/post-merge-public/verified.commit \
             --gear "${SELECTED_GEAR}" \
             --status "${status}" \

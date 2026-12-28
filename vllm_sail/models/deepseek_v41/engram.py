@@ -46,7 +46,7 @@ class Int8DPSharedEngramStorage(DPSharedEngramStorage):
             raise ValueError(
                 "The INT8 Engram FP32 scale base address must be four-byte aligned"
             )
-        host, gpu = self._allocate_shm(weight_bytes + num_rows * 4)
+        host, gpu = self.share_shm_table(weight_bytes + num_rows * 4, group)
         self.huge_pages = False
 
         def split(storage):

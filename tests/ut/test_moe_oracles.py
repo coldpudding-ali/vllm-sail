@@ -2119,15 +2119,14 @@ def test_deep_gemm_experts_support_gates(
     _set_gate(True)
     _set_platform(monkeypatch, oracles, ppu=True)
     if class_name.endswith("MXFP4"):
-        monkeypatch.setattr(
-            oracles.current_platform,
-            "is_device_capability",
-            lambda cap: cap == (8, 0),
-        )
-        assert kernel_cls._supports_current_device() is False
-        monkeypatch.setattr(
-            oracles.current_platform, "is_device_capability", lambda cap: False
-        )
+        # Restore _set_platform's non-sm80 gate without shadowing the singleton.
+        with monkeypatch.context() as sm80:
+            sm80.setattr(
+                type(oracles.current_platform),
+                "is_device_capability",
+                classmethod(lambda cls, cap: cap == (8, 0)),
+            )
+            assert kernel_cls._supports_current_device() is False
     assert kernel_cls._supports_current_device() is True
 
     # Quant-scheme gate: every PPU DeepGEMM expert accepts bf16 and the fp8/int8

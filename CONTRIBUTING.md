@@ -112,9 +112,26 @@ The on-demand workflow is dispatched from the default branch and reports the
 `PPU CI` commit status on the tested head, with links and attempt numbers. PR
 code runs with read-only permissions, no inherited secrets, disabled cache
 access and an explicitly verified checkout SHA. Authorization and reporting use
-default-branch code, separate from PR code. Approval notifications stay on
-GitHub-hosted runners; command handling, validation and reporting run in
-isolated containers on `sail-cluster`.
+default-branch code, separate from PR code. The preview reporter resolves the
+PR number on `ubuntu-slim` without token permissions. Command handling,
+validation and status reporting run in isolated containers on `sail-cluster`.
+
+#### Recheck a PR against one upstream commit
+
+On an open PR targeting the default branch, a repository writer can post
+`/ci canary --upstream-sha <40-hex-sha>` with a full lowercase vLLM commit.
+Append `--cpu-only` to stop after the wheel build and SDK CPU checks. For
+example, start with the first bad commit from bisect, then request a full run
+against the original failing candidate. Use a separate comment for each pair.
+
+[PR Canary](.github/workflows/ppu-pr-canary.yaml) checks the exact PR head
+against that commit. It compares upstream sources using the default branch's
+verified pin and previews the PR's proposed drift acceptance file. Full runs
+require a successful single-card Qwen3.8-27B TP1 Fast Sanity after CPU passes.
+The result comment records both SHAs and the Contract and Drift outcomes.
+If the head changes, post a new request. A green preview leaves formal PPU CI,
+Canary history, issue tracking and pin eligibility unchanged. After merging,
+run the regular upstream probe on the default branch to establish that evidence.
 
 The [CPU UT workflow](.github/workflows/ut.yaml) runs automatically on PRs
 targeting `main` or `master` and pushes to either branch. It also supports
@@ -217,9 +234,13 @@ requesting another run.
 - A change to the shared workflow, build or other shared CI controls requires
   the regular `/ci run`. This also applies when the merge source tree differs
   from the head, the base moved during verification, or the reporter cannot
-  verify the changed files or gate. A later `ready-run-all-tests` label
-  invalidates a previously credited narrower preview. Only an all-tests
-  preview or formal CI can satisfy that request.
+  verify the changed files or gate.
+- If you add `ready-run-all-tests` after a narrower preview, post `/ci run`
+  to request the full suite. The label alone starts no device jobs. On
+  matching PRs the reporter uses the label event's completed workflow run
+  to mark narrower preview credit pending. If that event is filtered or
+  the PR uses an older workflow, the earlier status can remain green.
+  Wait for an all-tests preview or formal CI before merging.
 
 The reporter reads GitHub metadata and verifies the merge parents, source
 tree, test selection and gate step. It never executes PR code or downloads

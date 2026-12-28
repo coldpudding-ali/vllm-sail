@@ -38,6 +38,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from scripts.ci import ppu_pin_operator
 from vllm_sail import envs
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -210,9 +211,6 @@ post_merge = _load_script_module(
 )
 wheel_manifest = _load_script_module(
     "ppu_wheel_manifest_under_test", "scripts/ci/ppu_wheel_manifest.py"
-)
-ops_runner = _load_script_module(
-    "ppu_ops_runner_under_test", "scripts/ci/ppu_ops_runner.py"
 )
 
 
@@ -428,15 +426,15 @@ def test_gate2_candidate_sha_passthrough_and_sail_native_so_reuse_without_mutati
         assert (prebuilt_dir / f"{mod_name}.abi3.so").is_file()
     assert hashlib.sha256(manifest_toml.read_bytes()).hexdigest() == manifest_sha_before
 
-    # 3. Verify ppu_ops_runner.clean_environment injects candidate SHA only when
-    #    EXPECTED_VLLM_COMMIT != verified_pin.
+    # A wheel-based operator test must use the candidate only when it differs
+    # from the verified pin.
     isolated = tmp_path / "isolated-ops"
     isolated.mkdir()
-    cand_env = ops_runner.clean_environment(
+    cand_env = ppu_pin_operator.clean_environment(
         {"EXPECTED_VLLM_COMMIT": candidate_sha}, REPO_ROOT, isolated
     )
     assert cand_env["VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT"] == candidate_sha
-    pin_env = ops_runner.clean_environment(
+    pin_env = ppu_pin_operator.clean_environment(
         {"EXPECTED_VLLM_COMMIT": VERIFIED_PIN}, REPO_ROOT, isolated
     )
     assert "VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT" not in pin_env
@@ -1059,6 +1057,7 @@ def test_gate6_ls_remote_dual_polling_sliding_window_and_rc_routing(tmp_path, ca
     shutil.copyfile(REPO_ROOT / "csrc" / "upstream" / "manifest.toml", manifest_copy)
     bump_meta = post_merge.prepare_pin_bump(repo_root=fake_repo, target_sha=sha_main_2)
     assert bump_meta["changed"] == "true"
+    assert "Reset `scripts/ci/patch_drift_acceptance.json` to `[]`" in bump_meta["body"]
     assert pin_file.read_text(encoding="utf-8") == sha_main_2 + "\n"
     from vllm_sail.native import manifest as kernel_manifest_mod
 
@@ -1777,11 +1776,9 @@ def test_review_r7_r8_moe_sum_schema_parity_and_sanitized_build_diagnostics(tmp_
     assert "status=succeeded" in cleaned
 
 
-def test_review_r2_sub1_no_pin_downgrade_fail_closed_manifest_and_rc_ops_digest(
+def test_review_r2_sub1_no_pin_downgrade_and_fail_closed_manifest(
     tmp_path, monkeypatch
 ):
-    from scripts.ci import ppu_ops_select
-
     sha_a = VERIFIED_PIN
     sha_b = _sha(801)
     sha_c = _sha(802)
@@ -1911,59 +1908,6 @@ def test_review_r2_sub1_no_pin_downgrade_fail_closed_manifest_and_rc_ops_digest(
     assert "inputs.diagnostics_mode == 'public'" in upload_public_diag["if"]
     assert "steps.sanitize_diagnostics.outcome == 'success'" in upload_public_diag["if"]
     assert upload_public_diag["with"]["path"].strip() == "artifacts/build-manifest.txt"
-
-    # 3. Counterexample 3: Both raw and sanitized build-manifest.txt are accepted by
-    #    ppu_ops_select.build_fingerprint (also used by ppu_ops_runner)!
-    sail_sha = _sha(810)
-    vllm_sha = _sha(811)
-    img_digest = "7" * 64
-    full_build_image = f"download.t-head.cn/docker_release/pytorch@sha256:{img_digest}"
-    wheel_man = {"commits": {"vllm": vllm_sha, "vllm-sail": sail_sha}}
-
-    raw_diag_file = tmp_path / "diag-raw.txt"
-    san_diag_file = tmp_path / "diag-sanitized.txt"
-    raw_diag_file.write_text(
-        "\n".join(
-            [
-                "status=succeeded",
-                f"vllm_commit={vllm_sha}",
-                f"vllm_sail_commit={sail_sha}",
-                f"build_image={full_build_image}",
-                "pytorch_sail_arch=ppu_15;ppu_10",
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    shutil.copyfile(raw_diag_file, san_diag_file)
-    post_merge.sanitize_build_manifest_file(san_diag_file)
-    post_merge.assert_zero_sensitive_leaks(san_diag_file.read_text(encoding="utf-8"))
-
-    fp_raw = ppu_ops_select.build_fingerprint(
-        ppu_ops_select.read_diagnostics(raw_diag_file),
-        wheel_man,
-        tested_sha=sail_sha,
-        expected_vllm_commit=vllm_sha,
-        build_image=full_build_image,
-    )
-    fp_san = ppu_ops_select.build_fingerprint(
-        ppu_ops_select.read_diagnostics(san_diag_file),
-        wheel_man,
-        tested_sha=sail_sha,
-        expected_vllm_commit=vllm_sha,
-        build_image=full_build_image,
-    )
-    assert fp_san == fp_raw
-    # Wrong digest in sanitized manifest must still fail closed!
-    wrong_image = f"download.t-head.cn/docker_release/pytorch@sha256:{'8' * 64}"
-    with pytest.raises(ValueError, match="Observed build image mismatch"):
-        ppu_ops_select.build_fingerprint(
-            ppu_ops_select.read_diagnostics(san_diag_file),
-            wheel_man,
-            tested_sha=sail_sha,
-            expected_vllm_commit=vllm_sha,
-            build_image=wrong_image,
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -6437,6 +6381,248 @@ def _make_pin_repo(tmp_path, pin):
     return pin_repo
 
 
+def test_revoked_review_cannot_fall_back_to_an_earlier_pass(tmp_path, cursor_dag):
+    repo, pin, a, b, c, _, _ = cursor_dag
+    sail = _make_pin_repo(tmp_path, pin)
+    pin_file = sail / ".github/vllm-main-verified.commit"
+    policy = sail / "scripts/ci/patch_drift_acceptance.json"
+    policy.parent.mkdir(parents=True)
+    target = "vllm.reviewed"
+    opaque = post_merge.opaque_target_id(target)
+    policy.write_text(
+        json.dumps(
+            [
+                {
+                    "verified_commit": pin,
+                    "target": target,
+                    "fingerprint": "a" * 64,
+                    "reason": "Reviewed.",
+                }
+            ]
+        )
+    )
+    digest = hashlib.sha256(policy.read_bytes()).hexdigest()
+    cpu = tmp_path / "cpu.json"
+    cpu.write_text(
+        json.dumps(
+            {
+                "status": "pass",
+                "reviewed_drift_count": 1,
+                "reviewed_targets": [opaque],
+                "patch_fingerprints": {},
+            }
+        )
+    )
+    path = tmp_path / "legacy.json"
+    path.write_text(
+        json.dumps({"patch_fingerprints": {target: "a" * 64, opaque: "a" * 64}})
+    )
+    for sha in (a, b):
+        public = tmp_path / sha
+        assert (
+            _cli_call(
+                "publish",
+                gear="probe",
+                status="pass",
+                sail_sha=_sha(900),
+                upstream_sha=sha,
+                ppu_status="pass",
+                verified_pin_file=pin_file,
+                cpu_result_json=cpu,
+                public_dir=public,
+                cursor_in=path,
+                acceptance_digest=digest,
+            )
+            == 0
+        )
+        path = public / "cursor.json"
+    cursor = _read_json(path)
+    assert cursor["reviewed_passes"] == {a: f"{pin}:{digest}", b: f"{pin}:{digest}"}
+    assert cursor["patch_fingerprints"] == {}
+    assert target not in path.read_text()
+    route = partial(
+        post_merge.route_three_gears,
+        verified_pin=pin,
+        release_baseline_tag="v0.34.0",
+        ls_remote_data={"main_sha": b},
+    )
+    assert (
+        route(cursor=cursor, acceptance_digest=digest)["ppu_skip_reason"]
+        == "already_tested"
+    )
+    assert (
+        route(cursor=cursor, acceptance_digest=digest, requested_gear="daily_pin_bump")[
+            "target_sha"
+        ]
+        == b
+    )
+
+    policy.write_text("[]\n")
+    revoked = hashlib.sha256(policy.read_bytes()).hexdigest()
+    decision = route(
+        cursor=cursor,
+        acceptance_digest=revoked,
+        last_green_sha_override=a,
+        changed_paths_since_ppu=["docs/note.md"],
+    )
+    assert decision["run_cpu"] and decision["run_ppu"]
+    assert decision["last_green_sha"] == decision["fallback_green_shas"] == pin
+    failed = post_merge.advance_cursor(
+        cursor,
+        verified_pin=pin,
+        selected_gear="probe",
+        target_sha=b,
+        status="fail",
+        cpu_status="fail",
+        ppu_status="skipped",
+        ppu_skip_reason="cpu_fast_check_failed",
+        acceptance_digest=revoked,
+    )
+    assert failed["last_cpu_green_sha"] == failed["last_ppu_green_sha"] == pin
+    for state in (cursor, failed):
+        for override in ("", a):
+            assert not route(
+                cursor=state,
+                acceptance_digest=revoked,
+                requested_gear="daily_pin_bump",
+                upstream_ref_override=override,
+            )["target_sha"]
+            assert (
+                post_merge.prepare_pin_bump(
+                    repo_root=sail, cursor=state, target_sha=override, vllm_repo=repo
+                )["changed"]
+                == "false"
+            )
+
+    # Both bisect entry points merge explicit controls with cursor history.
+    probe = f'test "$CANDIDATE_SHA" = "{pin}"'
+    result = tmp_path / "bisect.json"
+    assert (
+        _cli_call(
+            "bisect",
+            vllm_repo=repo,
+            last_green_sha=b,
+            fallback_green_shas=a,
+            cursor_file=path,
+            verified_pin_file=pin_file,
+            red_sha=c,
+            probe_cmd=probe,
+            acceptance_digest=revoked,
+            output_json=result,
+        )
+        == 0
+    )
+    assert _read_json(result)["history"][0]["sha"] == pin
+    triage = post_merge.run_source_only_build_triage(
+        vllm_repo=repo,
+        sail_root=REPO_ROOT,
+        target_sha=c,
+        verified_pin=pin,
+        last_green_sha=b,
+        fallback_green_shas=[a],
+        cursor=cursor,
+        acceptance_digest=revoked,
+        output_dir=tmp_path / "triage",
+        probe_cmd=probe,
+    )
+    assert triage["bisect"]["history"][0]["sha"] == pin
+    fresh = _record_probe(failed, a, pin=pin, acceptance_digest=revoked)
+    assert (
+        route(cursor=fresh, acceptance_digest=revoked, requested_gear="daily_pin_bump")[
+            "target_sha"
+        ]
+        == a
+    )
+
+
+def test_stale_review_inherited_by_docs_and_replayed_history():
+    pin, a, b, c = (_sha(i) for i in range(31, 35))
+    digest = "a" * 64
+    cur = _record_probe(None, a, pin=pin)
+    cur = _record_probe(
+        cur,
+        b,
+        pin=pin,
+        acceptance_digest=digest,
+        reviewed_targets=[post_merge.opaque_target_id("vllm.reviewed")],
+    )
+    cur = post_merge.advance_cursor(
+        cur,
+        verified_pin=pin,
+        target_sha=c,
+        selected_gear="probe",
+        cpu_status="pass",
+        ppu_status="skipped",
+        ppu_skip_reason="allowlisted_non_ppu_changes",
+        acceptance_digest=digest,
+    )
+    # Replaying an older independent pass cannot reinstate B as C's control.
+    replay = _record_probe(cur, a, pin=pin, acceptance_digest="b" * 64)
+    assert replay["last_ppu_green_sha"] == a
+    assert replay["last_cpu_green_sha"] == c
+    for state in (cur, replay):
+        decision = post_merge.route_three_gears(
+            ls_remote_data={"main_sha": c},
+            cursor=state,
+            verified_pin=pin,
+            release_baseline_tag="v0.34.0",
+            requested_gear="daily_pin_bump",
+            acceptance_digest="b" * 64,
+        )
+        assert decision["target_sha"] == a
+    with pytest.raises(ValueError, match="reviewed_passes"):
+        _record_probe({"reviewed_passes": {a: "malformed"}}, c, pin=pin)
+
+
+def test_reviewed_rc_requalifies_without_losing_independent_controls():
+    pin, a, b = _sha(20), _sha(21), _sha(22)
+    tag, branch = "v0.35.0rc1", "releases/v0.35.0"
+    cur = _record_probe(None, a, pin=pin)
+    for ref in (tag, branch):
+        cur = post_merge.advance_cursor(
+            cur,
+            verified_pin=pin,
+            selected_gear="rc_qualify",
+            target_sha=b,
+            rc_tag=ref,
+            cpu_status="pass",
+            ppu_status="pass",
+            acceptance_digest="a" * 64,
+            reviewed_targets=[post_merge.opaque_target_id("vllm.reviewed")],
+        )
+    for tags in ({tag: b}, {}):
+        refs = {"main_sha": a, "tags": tags, "release_branches": {branch: b}}
+        assert (
+            _poll_release(refs, cur, pin=pin, acceptance_digest="a" * 64)[
+                "selected_gear"
+            ]
+            == "probe"
+        )
+        decision = _poll_release(refs, cur, pin=pin, acceptance_digest="b" * 64)
+        assert decision["selected_gear"] == "rc_qualify"
+        assert decision["target_sha"] == b
+        assert decision["last_green_sha"] == a
+        assert b not in decision["fallback_green_shas"]
+
+
+def test_reviewed_drift_report_checks_status_and_returncode():
+    report = {
+        "status": "reviewed_drift",
+        "reviewed_drifted": ["vllm.reviewed"],
+        "fingerprints": {"vllm.reviewed": "a" * 64, "vllm.clean": "b" * 64},
+    }
+    assert post_merge._parse_cpu_drift_report(report, returncode=0) == (
+        "patch_baseline",
+        0,
+        1,
+        {post_merge.opaque_target_id("vllm.clean"): "b" * 64},
+    )
+    with pytest.raises(ValueError, match="inconsistent"):
+        post_merge._parse_cpu_drift_report(report, returncode=1)
+    with pytest.raises(ValueError, match="inconsistent"):
+        post_merge._parse_cpu_drift_report(report | {"status": "clean"}, returncode=0)
+
+
 def test_shared_cpu_failure_revokes_probe_docs_skip_and_pin_bump(tmp_path, cursor_dag):
     repo, pin, sha_a, sha_b, sha_c, _, sha_side = cursor_dag
     branch = "releases/v0.35.0"
@@ -6904,7 +7090,11 @@ const api = {
     getRef: async (a) => a.ref === "heads/main" ? { data: { object: { sha: p.liveMain } } } : { data: {} },
     getCommit: async (a) => ({ data: { tree: { sha: "tree-" + a.commit_sha } } }),
     createBlob: async (a) => ({ data: { sha: a.content } }),
-    createTree: async () => ({ data: { sha: "tree" } }),
+    createTree: async ({tree}) => {
+      const policy = tree.find(item => item.path === "scripts/ci/patch_drift_acceptance.json");
+      if (!policy || policy.content !== "[]\\n") throw Error("stale drift policy");
+      return { data: { sha: "tree" } };
+    },
     createCommit: async () => ({ data: { sha: "commit" } }),
     updateRef: async () => { wroteBranch = true; return { data: {} }; },
   },
@@ -6952,6 +7142,22 @@ new AsyncFunction("github", "context", "require", p.script)(
     assert race_out["ok"] is False
     assert race_out["wroteBranch"] is False
     assert "heads/main advanced" in race_out["message"]
+    success = subprocess.run(
+        [node_bin, str(writer_driver)],
+        input=json.dumps(
+            {
+                "script": daily_writer_js,
+                "prepSail": "1" * 40,
+                "liveMain": "1" * 40,
+                "meta": {"changed": "true", "sail_base_sha": "1" * 40},
+            }
+        ),
+        cwd=pin_repo,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert json.loads(success.stdout) == {"ok": True, "wroteBranch": True}
 
 
 def _make_sail_build_root(tmp_path, pin):
@@ -9164,6 +9370,7 @@ def test_cpu_bisect_installs_required_sail_wheel_after_vllm(
         return subprocess.CompletedProcess(cmd_list, 0, "", "")
 
     def _fake_cpu_fast_check(**kw):
+        assert kw["acceptance_file"] == tmp_path / "reviewed.json"
         check_calls.append(Path(kw["vllm_src"]))
         Path(kw["output_json"]).write_text(
             json.dumps(
@@ -9189,6 +9396,7 @@ def test_cpu_bisect_installs_required_sail_wheel_after_vllm(
             sail_wheels_dir=sail_wheels,
             candidate_sha=cand_sha,
             verified_pin_file=pin_file,
+            acceptance_file=tmp_path / "reviewed.json",
             pip_index_url="https://mirrors.example/simple",
             output_json=cli_out,
         )
@@ -9245,6 +9453,92 @@ def test_cpu_bisect_installs_required_sail_wheel_after_vllm(
         assert rc_fail == 2
         assert not check_calls
         assert _read_json(fail_out)["status"] == "infra_error"
+
+
+@pytest.mark.parametrize(
+    "topic,has_policy", [(False, True), (False, False), (True, True), (True, False)]
+)
+def test_canary_reads_acceptance_and_pin_from_same_main_commit(
+    tmp_path, canary_jobs, topic, has_policy
+):
+    route = canary_jobs["route"]
+    resolve = next(s["run"] for s in route["steps"] if s.get("id") == "pin")
+    assert route["outputs"]["sail_main_sha"] == "${{ steps.pin.outputs.sail_main_sha }}"
+    assert canary_jobs["cpu-fast-check"]["env"]["SAIL_MAIN_SHA"] == (
+        "${{ needs.route.outputs.sail_main_sha }}"
+    )
+    check = next(
+        s["run"]
+        for s in canary_jobs["cpu-fast-check"]["steps"]
+        if s.get("id") == "check"
+    )
+    snippet = check[: check.index("control_sha=")].replace(
+        "/tmp/post-merge-cpu", str(tmp_path / "out")
+    )
+    main = tmp_path / "main"
+    _init_git_repo(main)
+    _git(main, "branch", "-M", "main")
+    (main / ".github").mkdir()
+    (main / "scripts/ci").mkdir(parents=True)
+    pin = Path(".github/vllm-main-verified.commit")
+    policy = Path("scripts/ci/patch_drift_acceptance.json")
+    (main / pin).write_text(VERIFIED_PIN)
+    if has_policy:
+        (main / policy).write_text('["reviewed"]')
+    verified_sha = _commit(main, "verified")
+    checkout = tmp_path / "checkout"
+    _git(tmp_path, "clone", "-q", str(main), str(checkout))
+    (checkout / pin).write_text("b" * 40)
+    (checkout / policy).parent.mkdir(parents=True, exist_ok=True)
+    (checkout / policy).write_text("unreviewed")
+    sha = _commit(checkout, "proposed policy") if topic else verified_sha
+    output = tmp_path / "output"
+    resolved = subprocess.run(
+        ["bash", "-c", resolve],
+        cwd=checkout,
+        capture_output=True,
+        env={
+            **os.environ,
+            "GITHUB_SHA": sha,
+            "GITHUB_OUTPUT": str(output),
+            "GITHUB_REF": "refs/heads/topic" if topic else "refs/heads/main",
+        },
+    )
+    if not topic and not has_policy:
+        assert resolved.returncode != 0
+        assert b"patch_drift_acceptance.json" in resolved.stderr
+        assert not output.exists()
+        return
+    resolved.check_returncode()
+    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert outputs["sail_main_sha"] == verified_sha
+    # The CPU job runs in a fresh checkout after main has moved on.
+    (main / pin).write_text("c" * 40)
+    (main / policy).parent.mkdir(parents=True, exist_ok=True)
+    (main / policy).write_text("new policy")
+    _commit(main, "advance main")
+    cpu = tmp_path / "cpu"
+    _git(tmp_path, "clone", "-q", "--depth=1", main.as_uri(), str(cpu))
+    subprocess.run(
+        ["bash", "-c", snippet],
+        cwd=cpu,
+        check=True,
+        env={
+            **os.environ,
+            "VERIFIED_PIN": outputs["verified_pin"],
+            "SAIL_MAIN_SHA": outputs["sail_main_sha"],
+            "ACCEPTANCE_DIGEST": outputs["acceptance_digest"],
+            "GITHUB_REF": "refs/heads/topic" if topic else "refs/heads/main",
+        },
+    )
+    assert (tmp_path / "out/verified.commit").read_text().strip() == VERIFIED_PIN
+    assert _read_json(tmp_path / "out/acceptance.json") == (
+        ["reviewed"] if has_policy else []
+    )
+    assert (
+        outputs["acceptance_digest"]
+        == hashlib.sha256((tmp_path / "out/acceptance.json").read_bytes()).hexdigest()
+    )
 
 
 def test_canary_topic_pin_is_not_a_verified_control(tmp_path, canary_jobs):
@@ -9421,6 +9715,9 @@ raise SystemExit(0)
                     == env_replay["verified_pin_file"]
                 )
             if "cpu-check" in call:
+                assert call[call.index("--acceptance-file") + 1] == str(
+                    cpu_dir / "acceptance.json"
+                )
                 assert (
                     call[call.index("--previous-baseline") + 1]
                     == env_replay["prior_cursor_path"]
@@ -9447,6 +9744,9 @@ raise SystemExit(0)
             assert nested.returncode == 0, nested.stderr
             call = json.loads(rlog.read_text(encoding="utf-8").splitlines()[-1])
             assert "cpu-bisect-probe" in call
+            assert call[call.index("--acceptance-file") + 1] == str(
+                cpu_dir / "acceptance.json"
+            )
             assert call[call.index("--previous-baseline") + 1] == str(prior_cursor)
             assert call[call.index("--candidate-sha") + 1] == "c" * 40
         if mode_name in ("wheel_fail", "stale_mirror_infra"):
@@ -9519,6 +9819,375 @@ def cpu_diagnostic_roots(tmp_path, monkeypatch):
     return sail_root, vllm_src
 
 
+@pytest.fixture
+def cpu_patch_probe(tmp_path, cpu_diagnostic_roots):
+    sail, upstream = cpu_diagnostic_roots
+    return partial(
+        post_merge.run_sdk_cpu_fast_check,
+        sail_root=sail,
+        vllm_src=upstream,
+        verified_pin=VERIFIED_PIN,
+        target_sha=_sha(901),
+        output_json=tmp_path / "cpu-result.json",
+    )
+
+
+@pytest.mark.parametrize(
+    ("contract_rc", "drift_rc", "limit", "expected_rc", "primary"),
+    [
+        (0, 0, "", 0, "none"),
+        (1, 0, "", 1, "patch_contracts"),
+        (0, 1, "", 1, "patch_drift"),
+        (1, 1, "", 1, "patch_contracts"),
+        (1, 2, "", 1, "patch_contracts"),
+        (2, 1, "", 2, "patch_contracts"),
+        (0, 2, "", 2, "patch_drift"),
+        (1, None, "patch_contracts", 1, "patch_contracts"),
+        (0, None, "patch_contracts", 0, "none"),
+        (0, 1, "patch_drift", 1, "patch_drift"),
+    ],
+)
+def test_cpu_patch_checks_are_independent(
+    tmp_path,
+    cpu_patch_probe,
+    monkeypatch,
+    capsys,
+    contract_rc,
+    drift_rc,
+    limit,
+    expected_rc,
+    primary,
+):
+    result = tmp_path / "cpu-result.json"
+    calls = []
+    key = post_merge.opaque_target_id("vllm.changed")
+
+    def run(cmd, **kwargs):
+        if cmd[1] == "-c":
+            rc = int(cmd[2] == "import sailify")
+            return subprocess.CompletedProcess(cmd, rc, "", "")
+        if cmd[1:3] == ["-m", "pytest"]:
+            calls.append("patch_contracts")
+            return subprocess.CompletedProcess(cmd, contract_rc, "vllm.contract", "")
+        assert Path(cmd[1]).name == "check_patch_drift.py"
+        calls.append("patch_drift")
+        if drift_rc in (0, 1):
+            Path(cmd[cmd.index("--json-output") + 1]).write_text(
+                json.dumps(
+                    {
+                        "incremental_drifted": ["vllm.changed"] if drift_rc else [],
+                        "known_soft_drifted": ["vllm.known"],
+                        "reviewed_drifted": ["vllm.reviewed"],
+                        "opaque_fingerprints": {key: "b" * 64},
+                    }
+                )
+            )
+        return subprocess.CompletedProcess(
+            cmd, drift_rc, "", "ERROR: drift /tmp/private"
+        )
+
+    kernels = []
+    with monkeypatch.context() as mp:
+        mp.setattr(subprocess, "run", run)
+        mp.setattr(
+            post_merge,
+            "check_kernel_manifest_compatibility",
+            lambda *a, **kw: kernels.append(True),
+        )
+        rc = cpu_patch_probe(max_stage=limit)
+    assert calls == (
+        ["patch_contracts"] if drift_rc is None else ["patch_contracts", "patch_drift"]
+    )
+    assert bool(kernels) == (not limit and expected_rc == 0)
+    assert rc == expected_rc
+    data = _read_json(result)
+    assert data["stage"] == primary
+    statuses = {0: "pass", 1: "fail", 2: "infra_error", None: "not_run"}
+    assert data["status"] == statuses[expected_rc]
+    checks = data["patch_checks"]
+    assert checks["patch_contracts"]["status"] == statuses[contract_rc]
+    assert checks["patch_drift"]["status"] == statuses[drift_rc]
+    assert data["known_soft_drift_count"] == int(drift_rc in (0, 1))
+    assert data["reviewed_drift_count"] == int(drift_rc in (0, 1))
+    if expected_rc:
+        assert "patch_fingerprints" not in data
+        assert "reviewed_targets" not in data
+    else:
+        assert data["reviewed_targets"] == (
+            [post_merge.opaque_target_id("vllm.reviewed")] if drift_rc == 0 else []
+        )
+        assert data["patch_fingerprints"] == ({key: "b" * 64} if drift_rc == 0 else {})
+    assert not (tmp_path / "patch-drift-eval.json").exists()
+    log = capsys.readouterr().err
+    assert "/tmp/private" not in log + result.read_text()
+    if contract_rc:
+        assert data["target_signature"] == "vllm.contract"
+        assert data["error_summary"] == "vllm.contract"
+        assert "stage=patch_contracts" in log
+    if drift_rc:
+        assert "stage=patch_drift" in log
+    if contract_rc == 1 and drift_rc in (0, 1):
+        accepted = {key: "a" * 64}
+        prior = _record_probe(None, _sha(899), patch_fingerprints=accepted)
+        cursor = tmp_path / "prior.json"
+        cursor.write_text(json.dumps(prior))
+        public = tmp_path / "public"
+        summary = tmp_path / "summary.md"
+        assert (
+            _cli_call(
+                "publish",
+                gear="probe",
+                status="fail",
+                sail_sha=_sha(900),
+                upstream_sha=_sha(901),
+                cpu_result_json=result,
+                cursor_in=cursor,
+                public_dir=public,
+                step_summary=summary,
+            )
+            == 0
+        )
+        report = _read_json(public / "public-summary.json")
+        assert report["triage"]["stage"] == "patch_contracts"
+        assert report["checks"]["patch_drift"] == checks["patch_drift"]
+        assert report["checks"]["patch_contracts"]["status"] == "fail"
+        assert report["checks"]["reviewed_drift_count"] == 1
+        assert "reviewed drift: " in summary.read_text()
+        if drift_rc:
+            assert checks["patch_drift"]["target_signature"] == "vllm.changed"
+            assert "vllm.changed" in summary.read_text()
+        assert "vllm.contract" in summary.read_text()
+        updated = _read_json(public / "cursor.json")
+        assert updated["patch_fingerprints"] == accepted
+        assert updated["last_cpu_green_sha"] == prior["last_cpu_green_sha"]
+        assert _read_json(cursor) == prior
+
+
+@pytest.mark.parametrize("contract_rc", [0, 1])
+@pytest.mark.parametrize("drift_rc", [0, 1])
+@pytest.mark.parametrize(
+    ("contents", "error"),
+    [
+        (None, "FileNotFoundError"),
+        ('{"opaque_fingerprints":', "JSONDecodeError"),
+        ('{"opaque_fingerprints": {"private-target": "bogus"}}', "ValueError"),
+    ],
+)
+def test_invalid_drift_report_keeps_contract_result(
+    tmp_path,
+    cpu_patch_probe,
+    monkeypatch,
+    capsys,
+    contract_rc,
+    drift_rc,
+    contents,
+    error,
+):
+    result = tmp_path / "cpu-result.json"
+    report = tmp_path / "patch-drift-eval.json"
+    report.write_text('{"opaque_fingerprints": {}}')
+
+    def run(cmd, **kwargs):
+        if cmd[1] == "-m":
+            return subprocess.CompletedProcess(cmd, contract_rc, "vllm.contract", "")
+        if cmd[1].endswith("check_patch_drift.py"):
+            assert not report.exists()
+            if contents is not None:
+                report.write_text(contents)
+            return subprocess.CompletedProcess(
+                cmd,
+                drift_rc,
+                "checking /tmp/private",
+                "Traceback (most recent call last):\n"
+                "ImportError: missing dependency at /tmp/private "
+                "https://build:supersecret@internal.t-head.cn",
+            )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    rc = cpu_patch_probe()
+    assert rc == (1 if contract_rc else 2)
+    assert not report.exists()
+    data = _read_json(result)
+    assert data["stage"] == ("patch_contracts" if contract_rc else "patch_drift")
+    assert data["patch_checks"]["patch_drift"]["status"] == "infra_error"
+    assert "patch_fingerprints" not in data
+    log = capsys.readouterr().err
+    for channel in (log, result.read_text()):
+        post_merge.assert_zero_sensitive_leaks(channel)
+        for secret in (
+            "supersecret",
+            "internal.t-head.cn",
+            "/tmp/private",
+            "private-target",
+        ):
+            assert secret not in channel
+    if contract_rc:
+        assert data["error_summary"] == "vllm.contract"
+    else:
+        assert data["error_summary"].startswith("ImportError: missing dependency")
+    for diagnostic in (log,) if contract_rc else (log, data["traceback_excerpt"]):
+        assert "ImportError: missing dependency" in diagnostic
+        assert f"rc={drift_rc}" in diagnostic
+        assert "patch drift report" in diagnostic
+        assert error in diagnostic
+
+
+@pytest.mark.parametrize(
+    ("stage", "error"),
+    [
+        ("patch_contracts", OSError),
+        ("patch_contracts", subprocess.TimeoutExpired),
+        ("patch_drift", subprocess.TimeoutExpired),
+    ],
+)
+def test_cpu_patch_checks_record_subprocess_errors(
+    tmp_path, cpu_patch_probe, monkeypatch, capsys, stage, error
+):
+    result = tmp_path / "cpu-result.json"
+    report = tmp_path / "patch-drift-eval.json"
+    calls = []
+
+    def run(cmd, **kwargs):
+        if cmd[1] == "-c":
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        check = "patch_contracts" if cmd[1] == "-m" else "patch_drift"
+        calls.append(check)
+        if check == "patch_drift":
+            report.write_text('{"opaque_fingerprints": {}}')
+        if check == stage:
+            if error is subprocess.TimeoutExpired:
+                assert kwargs["timeout"] > 0
+                raise error(cmd, kwargs["timeout"])
+            raise error("failed to launch /tmp/private")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert cpu_patch_probe() == 2
+    assert calls == ["patch_contracts", "patch_drift"]
+    assert not report.exists()
+    data = _read_json(result)
+    assert data["stage"] == stage
+    assert data["status"] == "infra_error"
+    assert "patch_fingerprints" not in data
+    for check in calls:
+        expected = "infra_error" if check == stage else "pass"
+        assert data["patch_checks"][check]["status"] == expected
+    for channel in (capsys.readouterr().err, result.read_text()):
+        assert error.__name__ in channel
+        assert "/tmp/private" not in channel
+        post_merge.assert_zero_sensitive_leaks(channel)
+
+
+def test_cpu_patch_checks_propagate_redaction_violation(
+    tmp_path, cpu_patch_probe, monkeypatch, capsys
+):
+    result = tmp_path / "cpu-result.json"
+    report = tmp_path / "patch-drift-eval.json"
+
+    def run(cmd, **kwargs):
+        if cmd[1].endswith("check_patch_drift.py"):
+            report.write_text("{}")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def reject(*args, **kwargs):
+        raise post_merge.RedactionViolationError("blocked")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(post_merge, "_parse_cpu_drift_report", reject)
+    with pytest.raises(post_merge.RedactionViolationError, match="blocked"):
+        cpu_patch_probe()
+    assert not result.exists()
+    assert not report.exists()
+    assert not capsys.readouterr().err
+
+
+def test_cpu_drift_report_legacy_fingerprints():
+    target = "vllm.changed"
+    sig, count, reviewed, fingerprints = post_merge._parse_cpu_drift_report(
+        {
+            "known_soft_drifted": [target],
+            "fingerprints": {
+                target: "a" * 64,
+                "vllm.added": "additive",
+                "vllm.removed": "missing",
+            },
+        },
+        returncode=0,
+    )
+    assert (sig, count, reviewed) == ("patch_baseline", 1, 0)
+    assert fingerprints == {
+        post_merge.opaque_target_id(target): "a" * 64,
+        post_merge.opaque_target_id("vllm.added"): "additive",
+    }
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"incremental_drifted": ["vllm.changed"]},
+        {"status": "incremental_drift"},
+        {"removed": [None]},
+        {"opaque_fingerprints": None, "fingerprints": {}},
+    ],
+)
+def test_cpu_drift_report_rejects_invalid_success(fields):
+    with pytest.raises(ValueError):
+        post_merge._parse_cpu_drift_report(
+            {"opaque_fingerprints": {}, **fields}, returncode=0
+        )
+
+
+def test_cpu_patch_checks_sanitize_targets(
+    tmp_path, cpu_patch_probe, monkeypatch, capsys
+):
+    result = tmp_path / "cpu-result.json"
+    target = "vllm.models.step5.attention"
+    token = "ghp_" + "A" * 20
+    opaque = f"opaque_target:{post_merge.opaque_target_id(target)}"
+
+    def run(cmd, **kwargs):
+        if cmd[1] == "-c":
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[1] == "-m":
+            return subprocess.CompletedProcess(cmd, 1, f"vllm.{token}", "")
+        Path(cmd[cmd.index("--json-output") + 1]).write_text(
+            json.dumps({"removed": [target], "fingerprints": {target: "missing"}})
+        )
+        return subprocess.CompletedProcess(cmd, 1, f"REMOVED {target}", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert cpu_patch_probe() == 1
+    data = _read_json(result)
+    assert data["patch_checks"] == {
+        "patch_contracts": {"status": "fail", "target_signature": "patch_contracts"},
+        "patch_drift": {"status": "fail", "target_signature": opaque},
+    }
+    for channel in (capsys.readouterr().err, result.read_text()):
+        assert opaque in channel
+        assert target not in channel
+        assert token not in channel
+        post_merge.assert_zero_sensitive_leaks(channel)
+
+
+def test_public_patch_checks_allowlist():
+    checks = post_merge._public_patch_checks(
+        {
+            "patch_contracts": {"status": "pass", "traceback_excerpt": "/tmp/private"},
+            "patch_drift": {"status": "fail", "target_signature": "/tmp/private"},
+            "other": {"status": "pass"},
+        }
+    )
+    assert checks == {
+        "patch_contracts": {"status": "pass"},
+        "patch_drift": {"status": "fail", "target_signature": "patch_drift"},
+    }
+    assert post_merge._public_patch_checks(None) == {
+        "patch_contracts": {"status": "not_run"},
+        "patch_drift": {"status": "not_run"},
+    }
+
+
 def test_sdk_cpu_check_redacts_tracebacks_and_keeps_pass_schema(
     tmp_path, monkeypatch, capsys, cpu_diagnostic_roots
 ):
@@ -9530,12 +10199,15 @@ def test_sdk_cpu_check_redacts_tracebacks_and_keeps_pass_schema(
         json.dumps(_record_probe(None, pin_sha, pin=pin_sha)), encoding="utf-8"
     )
 
+    policy_path = tmp_path / "acceptance.json"
+    policy_path.write_text("[]")
     check_sdk = partial(
         post_merge.run_sdk_cpu_fast_check,
         vllm_src=vllm_src,
         sail_root=sail_root,
         verified_pin=pin_sha,
         previous_baseline=prior,
+        acceptance_file=policy_path,
     )
     # 1. Step 1 failure in `run_sdk_cpu_fast_check`: sanitized traceback in stderr & JSON
     fake_reg_py = tmp_path / "fake-reg-py.sh"
@@ -9575,6 +10247,8 @@ exit 1
     step1_payload = json.loads(step1_raw)
     assert step1_payload["status"] == "fail"
     assert step1_payload["stage"] == "plugin_registration"
+    assert step1_payload["patch_checks"]["patch_contracts"]["status"] == "not_run"
+    assert step1_payload["patch_checks"]["patch_drift"]["status"] == "not_run"
     assert step1_payload["target_signature"] == "vllm.v1.engine.async_llm"
     assert step1_payload["error_summary"].startswith(
         "ModuleNotFoundError: No module named 'missing_internal_pkg'"
@@ -9590,6 +10264,7 @@ exit 1
         f"assert sys.argv[sys.argv.index('--vllm-src') + 1] == {str(vllm_src.resolve())!r}\n"
         "assert '--fetch-missing' in sys.argv\n"
         "assert '--allow-known-soft-drift' in sys.argv\n"
+        f"assert sys.argv[sys.argv.index('--acceptance-file') + 1] == {str(policy_path.resolve())!r}\n"
         "cursor = json.loads(Path(sys.argv[sys.argv.index('--previous-baseline') + 1]).read_text())\n"
         f"assert cursor['last_cpu_green_sha'] == {pin_sha!r}\n"
         "assert cursor['last_probe_record']['cpu_status'] == 'pass'\n"
@@ -9623,6 +10298,7 @@ exec {sys.executable} "$@"
             sail_root=Path("."),
             vllm_src=Path("../vllm-src"),
             previous_baseline=Path("../cursor.json"),
+            acceptance_file=Path("../acceptance.json"),
             target_sha=cand_sha,
             output_json=Path("../cpu-pass.json"),
             python_exe=str(fake_pass_py),

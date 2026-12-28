@@ -700,6 +700,7 @@ case "${mode}" in
                 --output-json "${PROBE_RESULT_JSON}"
             '
             python3 "${source_dir}/scripts/ci/ppu_upstream_post_merge.py" bisect \
+                --acceptance-digest "${ACCEPTANCE_DIGEST:-}" \
                 --vllm-repo "${upstream_dir}" \
                 --last-green-sha "${CONTROL_SHA}" \
                 --fallback-green-shas "${FALLBACK_GREEN_SHAS:-}" \

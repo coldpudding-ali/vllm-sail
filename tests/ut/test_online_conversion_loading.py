@@ -5,6 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
+pytestmark = pytest.mark.requires_runtime
+
 torch = pytest.importorskip("torch")
 pytest.importorskip("vllm")
 
@@ -19,7 +21,20 @@ def standalone_layer(monkeypatch):
     monkeypatch.setattr(parameter, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(linear, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(linear, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(current_platform, "is_ppu", lambda: True, raising=False)
+
+    # Restoring an inherited classmethod through the instance leaves a bound
+    # method in its __dict__, shadowing later class-level platform overrides.
+    platform_type = type(current_platform)
+    missing = object()
+    instance_binding = vars(current_platform).get("is_ppu", missing)
+    class_binding = vars(platform_type).get("is_ppu", missing)
+    with monkeypatch.context() as platform_patch:
+        platform_patch.setattr(
+            platform_type, "is_ppu", classmethod(lambda cls: True), raising=False
+        )
+        yield
+    assert vars(current_platform).get("is_ppu", missing) is instance_binding
+    assert vars(platform_type).get("is_ppu", missing) is class_binding
 
 
 @pytest.mark.parametrize("kind", ["merged", "qkv"])
@@ -681,6 +696,7 @@ def test_bf16_moe_inherits_offline_eplb_capability():
 def test_real_qwen_base_constructor_routes_mixed_source_to_target_recipe(
     monkeypatch, inherited
 ):
+    from transformers import PreTrainedConfig
     from vllm.config.compilation import CompilationMode
     from vllm.model_executor.layers.linear import ReplicatedLinear
     from vllm.model_executor.models import qwen3_moe
@@ -704,7 +720,9 @@ def test_real_qwen_base_constructor_routes_mixed_source_to_target_recipe(
     )
     quant.maybe_update_config("renamed", hf)
     config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_text_config=hf),
+        model_config=SimpleNamespace(
+            hf_text_config=hf, hf_config=PreTrainedConfig(tie_word_embeddings=True)
+        ),
         quant_config=quant,
         parallel_config=SimpleNamespace(
             eplb_config=SimpleNamespace(num_redundant_experts=0)
@@ -730,6 +748,11 @@ def test_real_qwen_base_constructor_routes_mixed_source_to_target_recipe(
 
     # Keep actual upstream base construction; replace expensive embedding/norm
     # allocation and PP placement, not quantization selection or Linear loading.
+    monkeypatch.setattr(
+        qwen3_moe,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=False, is_last_rank=True),
+    )
     monkeypatch.setattr(
         qwen3_moe, "VocabParallelEmbedding", lambda *a, **kw: torch.nn.Identity()
     )
@@ -760,6 +783,7 @@ def test_real_qwen_base_constructor_routes_mixed_source_to_target_recipe(
     )
     model = object.__new__(cls)
     init(model, vllm_config=config, prefix="model", decoder_layer_type=Decoder)
+    assert isinstance(model.embed_tokens, torch.nn.Identity)
     assert model.layers[0].proj.quant_method.source_dtype == "fp8"
     assert model.layers[1].proj.quant_method.source_dtype == "bf16"
     assert all(layer.proj.quant_method.target_dtype == "int8" for layer in model.layers)

@@ -128,9 +128,13 @@ already tested revision, since it also bypasses the PPU skip rules.
 Read `public-summary.json` in the `upstream-post-merge-public-*` artifact.
 Check `gear`, `status`, `commits` and `checks` before interpreting a green run.
 
-- For a failed probe, use `triage.stage`, `triage.target_signature` and the
-  `bisect` range. A CPU contract failure stops before patch drift and PPU
-  smoke. Reproduce it against each reported endpoint with the command below.
+- After registration, a full CPU probe runs both patch checks. Read
+  `checks.patch_contracts` and `checks.patch_drift` for each status and the
+  first failing target. Either failure blocks kernel checks and PPU smoke.
+  A failed probe never advances the accepted patch fingerprints.
+- When both fail, `triage.stage`, the tracking issue and the `bisect` range
+  refer to the contract failure. Contract-only bisect probes skip drift.
+  Reproduce the contract check at each endpoint with the command below.
 - `daily_pin_bump` uses eligible probe history to open or update a pin PR.
   A `noop` supplies no new test evidence.
 - Use `rc_qualify` for a release candidate or release branch. Check the

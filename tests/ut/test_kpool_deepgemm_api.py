@@ -287,6 +287,7 @@ def test_glm_adapters_accept_pinned_upstream_keywords(upstream_source_root, page
     )
 
 
+@pytest.mark.requires_runtime
 def test_int8_paged_mtp_aligns_ragged_queries_contexts_and_tables():
     torch = pytest.importorskip("torch")
     q = (

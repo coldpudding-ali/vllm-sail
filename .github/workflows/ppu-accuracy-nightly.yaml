@@ -115,14 +115,15 @@ jobs:
     name: Build nightly wheels
     needs: select
     if: ${{ needs.select.result == 'success' && !inputs.skip_wheel_build }}
-    uses: ./.github/workflows/ppu-build-and-test.yaml
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/_ppu-build.yaml
     with:
       # target_sha is the exact commit selected for this run, and the same
       # value goes to the accuracy calls below, so the checkout and the wheel
       # manifest describe one tree.
       pr_head_sha: ${{ needs.select.outputs.target_sha }}
-      skip_device_tests: true
-      runtime_version: ${{ needs.select.outputs.version }}
 
   select:
     name: Select accuracy models

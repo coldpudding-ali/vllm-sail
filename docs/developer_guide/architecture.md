@@ -63,7 +63,7 @@ already-loaded aliases, including optional modules.
 | [`scripts`](../../scripts) | Local wheel builds, CI orchestration, model sanity and GSM8K evaluation runners |
 | [`tests/ut`](../../tests/ut) / [`tests/e2e`](../../tests/e2e) | CPU merge gate / device correctness, accuracy and performance tests |
 | [`tests/ppu`](../../tests/ppu) / [`tests/upstream_reuse`](../../tests/upstream_reuse) | Recipe-driven PPU CI policies / curated upstream vLLM test reuse |
-| [`tests/tensor`](../../tests/tensor) / [`tests/integration`](../../tests/integration) | PyTorch numerical tests and mocked-device loader integration tests |
+| [`tests/ut`](../../tests/ut) with `requires_runtime` | PyTorch numerical tests and mocked-device loader integration tests |
 
 ## Integration rules
 

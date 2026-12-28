@@ -141,13 +141,15 @@ python -m pytest tests/ut/test_online_conversion.py tests/ut/test_online_recipes
 Torch numerical tests and a real two-rank Gloo scale-reduction check:
 
 ```bash
-python -m pytest tests/tensor/test_online_conversion*.py -q
+python -m pytest tests/ut/test_online_conversion_math.py \
+  tests/ut/test_online_conversion_distributed.py \
+  tests/ut/test_online_conversion_warmup.py -q
 ```
 
 Real vLLM CPU parameter/loader tests (device kernels mocked):
 
 ```bash
-python -m pytest tests/integration/test_online_conversion_loading.py -q
+python -m pytest tests/ut/test_online_conversion_loading.py -q
 ```
 
 Installed PPU environment, with qlean installed for the reference gate:

@@ -9,37 +9,15 @@ import subprocess
 import sys
 from pathlib import Path
 
+from tests.support.runtime_coverage import has_runtime_importorskip
+
 ROOT = Path(__file__).parents[2]
-_RUNTIME_IMPORTORSKIP_TARGETS = frozenset({"torch", "vllm", "triton"})
-
-
-def _first_string_arg(node: ast.Call, kw_name: str) -> str | None:
-    target_node = node.args[0] if node.args else None
-    if target_node is None:
-        for kw in node.keywords:
-            if kw.arg == kw_name:
-                target_node = kw.value
-                break
-    if isinstance(target_node, ast.Constant) and isinstance(target_node.value, str):
-        return target_node.value
-    return None
-
-
-def _has_runtime_importorskip(source: str) -> bool:
-    tree = ast.parse(source)
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        func = node.func
-        is_importorskip = (
-            isinstance(func, ast.Name) and func.id == "importorskip"
-        ) or (isinstance(func, ast.Attribute) and func.attr == "importorskip")
-        if not is_importorskip:
-            continue
-        modname = _first_string_arg(node, "modname")
-        if modname and modname.split(".")[0] in _RUNTIME_IMPORTORSKIP_TARGETS:
-            return True
-    return False
+# The default-branch controller also classifies release PRs that still carry these tests.
+_LEGACY_OPS_UT_FILES = {
+    "tests/ut/test_ppu_ops_pipeline.py",
+    "tests/ut/test_ppu_ops_runner.py",
+    "tests/ut/test_ppu_ops_select.py",
+}
 
 
 def validate_skip_ppu_ut_partition(
@@ -72,12 +50,15 @@ def validate_skip_ppu_ut_partition(
     for rel in checked_ut_files:
         target = root / rel
         if not target.is_file():
+            if rel in _LEGACY_OPS_UT_FILES:
+                continue
             raise AssertionError(f"SKIP_PPU_FILES entry does not exist: {rel}")
         if cpu_by_file.get(rel, 0) <= 0:
             raise AssertionError(f"SKIP_PPU entry has no CPU UT items: {rel}")
         if pin_by_file.get(rel, 0) != 0:
             raise AssertionError(f"SKIP_PPU entry has pin-UT items: {rel}")
-        if _has_runtime_importorskip(target.read_text(encoding="utf-8")):
+        tree = ast.parse(target.read_text(encoding="utf-8"))
+        if has_runtime_importorskip(ast.walk(tree)):
             raise AssertionError(f"SKIP_PPU entry uses runtime importorskip: {rel}")
 
 
@@ -122,6 +103,7 @@ from pathlib import Path
 import pytest
 import yaml
 from _pytest.mark.expression import Expression
+from tests.support.runtime_coverage import PIN_MARKS
 
 workflow = yaml.safe_load(Path(".github/workflows/ut.yaml").read_text())
 command = next(
@@ -131,7 +113,9 @@ command = next(
 )
 cpu = Expression.compile(command[command.index("-m", 3) + 1])
 pin_script = Path("scripts/ci/ppu_pin_ut.sh").read_text()
-pin = Expression.compile(re.search(r'^\\s+-m "([^"]+)"', pin_script, re.M).group(1))
+pin_selector = re.search(r'^\\s+-m "([^"]+)"', pin_script, re.M).group(1)
+assert set(pin_selector.split(" or ")) == PIN_MARKS, pin_selector
+pin = Expression.compile(pin_selector)
 
 class UTPartition:
     def pytest_collection_modifyitems(self, items):

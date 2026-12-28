@@ -10,7 +10,7 @@ import sys
 import urllib.error
 from pathlib import Path
 
-from scripts.ci import ppu_recipe_diagnostics
+from scripts.ci import ppu_pr_canary, ppu_recipe_diagnostics
 from scripts.ci.ppu_ci_command import (
     HELP,
     Controller,
@@ -102,6 +102,10 @@ def nightly_command(event):
         return parse_command(event)
     except Rejected:
         body = event["comment"]["body"].strip()
+        if body == ppu_pr_canary.COMMAND or body.startswith(
+            ppu_pr_canary.COMMAND + " "
+        ):
+            return body
         if body == COMMAND or body.startswith(COMMAND + " "):
             return body
         raise
@@ -213,7 +217,7 @@ def _format_gsm8k(score, samples):
 
 
 class NightlyController(Controller):
-    command_help = NIGHTLY_HELP
+    command_help = f"{NIGHTLY_HELP}, {ppu_pr_canary.USAGE}"
 
     def command(self):
         super().command(parse=nightly_command)
@@ -225,6 +229,10 @@ class NightlyController(Controller):
             raise Rejected("Repository write permission is required for PR Nightly.")
 
     def execute(self, action, pr, login, cid):
+        if action == ppu_pr_canary.COMMAND or action.startswith(
+            ppu_pr_canary.COMMAND + " "
+        ):
+            return ppu_pr_canary.dispatch(self, action, pr, login, cid)
         if action != COMMAND and not action.startswith(COMMAND + " "):
             return super().execute(action, pr, login, cid)
         if action == COMMAND:

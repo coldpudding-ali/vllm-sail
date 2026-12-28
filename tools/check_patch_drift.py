@@ -369,10 +369,47 @@ def _describe(record: Any) -> str:
     return f"reason={record.reason}; remove when={record.remove_when}"
 
 
+def _read_acceptance(path: Path, verified: str) -> dict[str, str]:
+    """Only exact, reviewed body fingerprints for this verified pin apply."""
+
+    def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate field in patch drift acceptance")
+        return fields
+
+    entries = json.loads(
+        path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields
+    )
+    if not isinstance(entries, list):
+        raise ValueError("patch drift acceptance must be a list")
+    accepted = {}
+    seen = set()
+    for index, entry in enumerate(entries):
+        if (
+            not isinstance(entry, dict)
+            or set(entry) != {"verified_commit", "target", "fingerprint", "reason"}
+            or not all(isinstance(v, str) and v.strip() for v in entry.values())
+            or not re.fullmatch(r"[0-9a-f]{40}", entry["verified_commit"])
+            or not re.fullmatch(r"vllm(?:\.[A-Za-z_]\w*)+", entry["target"])
+            or not re.fullmatch(r"[0-9a-f]{64}", entry["fingerprint"])
+        ):
+            raise ValueError(f"invalid patch drift acceptance entry {index}")
+        key = (entry["verified_commit"], entry["target"])
+        if key in seen:
+            raise ValueError(f"duplicate patch drift acceptance entry {index}")
+        seen.add(key)
+        if entry["verified_commit"] == verified:
+            accepted[entry["target"]] = entry["fingerprint"]
+    return accepted
+
+
 def evaluate_drift(
     current: dict[str, str],
     baseline: dict[str, str],
     previous: dict[str, str] | None = None,
+    *,
+    accepted: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     added = sorted(target for target, value in baseline.items() if value == MISSING)
     removed = sorted(target for target, value in current.items() if value == MISSING)
@@ -383,28 +420,36 @@ def evaluate_drift(
         and target not in added
         and target not in removed
     )
-    if previous is None:
-        incremental_drifted = list(drifted)
-        known_soft_drifted: list[str] = []
-    else:
-        incremental_drifted = sorted(
-            target
-            for target in drifted
-            if _previous_hash(previous, target) != current[target]
-        )
-        known_soft_drifted = sorted(
-            target
-            for target in drifted
-            if _previous_hash(previous, target) == current[target]
-        )
+    reviewed = set()
+    incremental_drifted = []
+    known_soft_drifted = []
+    for target in drifted:
+        if accepted and accepted.get(target) == current[target]:
+            reviewed.add(target)
+        elif (
+            previous
+            and not (accepted and target in accepted)
+            and _previous_hash(previous, target) == current[target]
+        ):
+            known_soft_drifted.append(target)
+        else:
+            incremental_drifted.append(target)
     if not (added or removed or drifted):
         status = "clean"
     elif added or removed or incremental_drifted:
         status = "incremental_drift"
-    else:
+    elif known_soft_drifted:
         status = "known_soft_drift"
+    else:
+        status = "reviewed_drift"
+    # A policy exception must not become a permanent cursor allowance after
+    # revocation or a pin change. Keep the full inventory in the local report.
     opaque = dict(
-        sorted((opaque_target_id(k), v) for k, v in current.items() if v != MISSING)
+        sorted(
+            (opaque_target_id(k), v)
+            for k, v in current.items()
+            if v != MISSING and k not in reviewed
+        )
     )
     return {
         "status": status,
@@ -414,6 +459,7 @@ def evaluate_drift(
         "drifted": drifted,
         "incremental_drifted": incremental_drifted,
         "known_soft_drifted": known_soft_drifted,
+        "reviewed_drifted": sorted(reviewed),
         "fingerprints": current,
         "opaque_fingerprints": opaque,
     }
@@ -426,8 +472,9 @@ def compare(
     *,
     previous: dict[str, str] | None = None,
     allow_known_soft_drift: bool = False,
+    accepted: dict[str, str] | None = None,
 ) -> tuple[bool, dict[str, Any]]:
-    report = evaluate_drift(current, baseline, previous=previous)
+    report = evaluate_drift(current, baseline, previous=previous, accepted=accepted)
     by_target = {record.target: record for record in records}
     added = report["added"]
     removed = report["removed"]
@@ -439,6 +486,10 @@ def compare(
         )
         return False, report
 
+    for target in report["reviewed_drifted"]:
+        print(f"REVIEWED {target}")
+    if report["status"] == "reviewed_drift":
+        return False, report
     if (
         allow_known_soft_drift
         and previous is not None
@@ -460,12 +511,14 @@ def compare(
         print(f"REMOVED {target}")
         print(f"        {_describe(by_target[target])}")
     for target in drifted:
+        if target in report["reviewed_drifted"]:
+            continue
         prefix = (
             "SOFT   "
             if previous is not None and target in report["known_soft_drifted"]
             else "DRIFTED"
         )
-        print(f"{prefix} {target}")
+        print(f"{prefix} {target} sha256={current[target]}")
         print(f"        {_describe(by_target[target])}")
     return True, report
 
@@ -490,6 +543,11 @@ def main(argv: list[str] | None = None) -> int:
         "--fetch-missing",
         action="store_true",
         help="fetch missing exact commits from the vLLM origin",
+    )
+    parser.add_argument(
+        "--acceptance-file",
+        type=Path,
+        help="reviewed, pin-scoped body changes from trusted SAIL main",
     )
     parser.add_argument(
         "--previous-baseline",
@@ -526,6 +584,11 @@ def main(argv: list[str] | None = None) -> int:
             verified,
             "verified reference",
             fetch_missing=args.fetch_missing,
+        )
+        accepted = (
+            _read_acceptance(args.acceptance_file, verified)
+            if args.acceptance_file
+            else {}
         )
         _verify_installed_candidate(candidate)
         records = load_patch_records("patch drift checking")
@@ -574,6 +637,7 @@ def main(argv: list[str] | None = None) -> int:
             current,
             previous=previous,
             allow_known_soft_drift=args.allow_known_soft_drift,
+            accepted=accepted,
         )
         report.update(verified_commit=verified, candidate_commit=candidate)
         print(f"Compared verified vLLM {verified} with candidate {candidate}")

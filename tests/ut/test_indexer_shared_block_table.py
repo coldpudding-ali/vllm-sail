@@ -326,6 +326,7 @@ def test_prebuilt_metadata_keeps_request_ids_after_upstream_flattens(modules):
     assert builder._sail_decode_request_ids is None
 
 
+@pytest.mark.requires_runtime
 @pytest.mark.parametrize(
     "shape,lengths,flattened,expected",
     [

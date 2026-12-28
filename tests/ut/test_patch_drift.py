@@ -251,6 +251,117 @@ def test_cli_distinguishes_missing_and_unresolved(
         assert not output.exists()
 
 
+def test_reviewed_drift_is_scoped_and_revocable(revisions, tmp_path, monkeypatch):
+    repo, pin, candidate = revisions
+    records = [record("provider.changed"), record("provider.stable")]
+    monkeypatch.setattr(drift, "_verify_installed_candidate", lambda sha: None)
+    monkeypatch.setattr(drift, "load_patch_records", lambda _: records)
+    policy = tmp_path / "acceptance.json"
+    output = tmp_path / "result.json"
+    args = [
+        "--vllm-src",
+        str(repo),
+        "--verified-commit",
+        pin,
+        "--candidate-commit",
+        candidate,
+        "--json-output",
+        str(output),
+    ]
+    assert drift.main(args) == 1
+    target = records[0].target
+    fingerprint = json.loads(output.read_text())["fingerprints"][target]
+    entry = {
+        "verified_commit": pin,
+        "target": target,
+        "fingerprint": fingerprint,
+        "reason": "The replacement does not call the changed implementation.",
+    }
+    args.extend(["--acceptance-file", str(policy)])
+    assert drift.main(args) == 2
+    for mismatch in (
+        {"verified_commit": candidate},
+        {"target": "vllm.provider.other"},
+        {"fingerprint": "0" * 64},
+    ):
+        policy.write_text(json.dumps([entry | mismatch]))
+        assert drift.main(args) == 1
+    policy.write_text(json.dumps([entry]))
+    assert drift.main(args) == 0
+    report = json.loads(output.read_text())
+    assert report["status"] == "reviewed_drift"
+    assert report["reviewed_drifted"] == [target]
+    assert report["incremental_drifted"] == report["known_soft_drifted"] == []
+    assert report["fingerprints"][target] == fingerprint
+    assert set(report["opaque_fingerprints"]) == {
+        drift.opaque_target_id(records[1].target)
+    }
+
+    cursor = tmp_path / "cursor.json"
+    cursor.write_text(json.dumps({"patch_fingerprints": report["opaque_fingerprints"]}))
+    args.extend(["--previous-baseline", str(cursor), "--allow-known-soft-drift"])
+    records.append(record("provider.guarded"))
+    assert drift.main(args) == 1
+    mixed = json.loads(output.read_text())
+    assert mixed["incremental_drifted"] == ["vllm.provider.guarded"]
+    assert mixed["reviewed_drifted"] == [target]
+    cursor.write_text(json.dumps(mixed["opaque_fingerprints"]))
+    assert drift.main(args) == 0
+    assert drift.main(args[:-1]) == 1  # The soft target still needs explicit opt-in.
+    policy.write_text("[]")
+    assert drift.main(args) == 1
+    assert json.loads(output.read_text())["incremental_drifted"] == [target]
+
+
+def test_review_cannot_accept_added_removed_or_changed_again():
+    old, new, later = ("a" * 64, "b" * 64, "c" * 64)
+    baseline = {"added": drift.MISSING, "removed": old, "changed": old}
+    current = {"added": new, "removed": drift.MISSING, "changed": later}
+    # A stale soft cursor cannot override a different, explicitly reviewed body.
+    report = drift.evaluate_drift(
+        current, baseline, previous=current, accepted=dict.fromkeys(current, new)
+    )
+    assert report["status"] == "incremental_drift"
+    assert report["reviewed_drifted"] == []
+    assert report["added"] == ["added"]
+    assert report["removed"] == ["removed"]
+    assert report["incremental_drifted"] == ["changed"]
+
+
+def test_review_policy_rejects_ambiguous_or_invalid_entries(tmp_path):
+    pin = "a" * 40
+    entry = {
+        "verified_commit": pin,
+        "target": "vllm.provider.changed",
+        "fingerprint": "b" * 64,
+        "reason": "Reviewed upstream change.",
+    }
+    path = tmp_path / "acceptance.json"
+    for invalid in (
+        {},
+        [entry, entry],
+        [entry, entry | {"fingerprint": "c" * 64}],
+        [entry | {"target": "vllm.*"}],
+        [entry | {"verified_commit": "abc"}],
+        [entry | {"reason": " "}],
+        [entry | {"fingerprint": "additive"}],
+        [entry | {"unknown": "field"}],
+    ):
+        path.write_text(json.dumps(invalid))
+        with pytest.raises(ValueError):
+            drift._read_acceptance(path, pin)
+    path.write_text('[{"target":"a","target":"b"}]')
+    with pytest.raises(ValueError, match="duplicate field"):
+        drift._read_acceptance(path, pin)
+
+
+def test_repository_drift_policy():
+    pin = (drift.ROOT / drift.PIN_PATH).read_text().strip()
+    path = drift.ROOT / "scripts/ci/patch_drift_acceptance.json"
+    # Pin bump PRs should retire old exceptions rather than accumulating them.
+    assert len(drift._read_acceptance(path, pin)) == len(json.loads(path.read_text()))
+
+
 def test_shallow_candidate_requires_and_can_fetch_verified_reference(
     revisions, tmp_path, monkeypatch, capsys
 ):

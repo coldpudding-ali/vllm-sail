@@ -1,0 +1,208 @@
+name: PPU PR Canary
+run-name: "PR Canary #${{ inputs.pr_number }} @ ${{ inputs.head_sha }} × ${{ inputs.upstream_sha }} (${{ inputs.mode }}, comment ${{ inputs.comment_id }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        required: true
+        type: string
+      head_sha:
+        required: true
+        type: string
+      upstream_sha:
+        required: true
+        type: string
+      mode:
+        required: true
+        type: choice
+        options: [cpu, full]
+      requester:
+        required: true
+        type: string
+      comment_id:
+        required: true
+        type: string
+
+permissions: {}
+cache-mode: none
+
+concurrency:
+  group: pr-canary-${{ inputs.pr_number }}-${{ inputs.upstream_sha }}
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  validate:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+      - name: Bind writer comment to PR head and upstream SHA
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          INPUTS_JSON: ${{ toJSON(inputs) }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: python3 -m scripts.ci.ppu_pr_canary validate
+
+  build:
+    needs: validate
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/_ppu-build.yaml
+    with:
+      pr_head_sha: ${{ inputs.head_sha }}
+      vllm_ref: ${{ inputs.upstream_sha }}
+      diagnostics_mode: public
+      resolve_native_donors: true
+
+  cpu:
+    needs: build
+    runs-on: sail-cluster
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    container:
+      image: ${{ needs.build.outputs.image }}
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      contracts: ${{ steps.probe.outputs.contracts }}
+      drift: ${{ steps.probe.outputs.drift }}
+    steps:
+      - name: Isolate both checkouts from SDK Git mirror rewrites
+        run: |
+          config="$(mktemp "${RUNNER_TEMP}/git-config-clean.XXXXXX")"
+          printf 'GIT_CONFIG_GLOBAL=%s\n' "$config" >> "$GITHUB_ENV"
+          printf 'GIT_CONFIG_NOSYSTEM=1\n' >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.head_sha }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ppu-wheels-${{ github.run_id }}
+          path: wheels
+      - name: Verify both revisions and run the isolated CPU checks
+        id: probe
+        env:
+          HEAD_SHA: ${{ inputs.head_sha }}
+          TARGET_SHA: ${{ inputs.upstream_sha }}
+          SAIL_PIP_INDEX_URL: https://mirrors.aliyun.com/pypi/simple/
+          MAX_JOBS: "16"
+          CARGO_BUILD_JOBS: "16"
+        run: |
+          set -euo pipefail
+          test "$ACTIONS_CACHE_MODE" = none
+          test "$(git -c safe.directory="$PWD/trusted" -C trusted rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -c safe.directory="$PWD/candidate" -C candidate rev-parse HEAD)" = "$HEAD_SHA"
+          python3 trusted/scripts/ci/ppu_wheel_manifest.py verify wheels \
+            --sail-commit "$HEAD_SHA" --vllm-commit "$TARGET_SHA" >/dev/null
+
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          src="$work/vllm"
+          git init -q "$src"
+          git -C "$src" remote add origin https://github.com/vllm-project/vllm.git
+          git -C "$src" fetch --quiet --no-tags --depth=1 origin "$TARGET_SHA"
+          git -C "$src" checkout --quiet --detach "$TARGET_SHA"
+          test "$(git -C "$src" rev-parse HEAD)" = "$TARGET_SHA"
+          pin_file="$PWD/trusted/.github/vllm-main-verified.commit"
+          echo "Verified reference $(cat "$pin_file") on SAIL $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -d "${PPU_SDK:-/usr/local/PPU_SDK}" ]]; then
+            export PIP_CONSTRAINT="$work/constraints.txt"
+            python3 trusted/scripts/ci/ppu_image_stack.py capture \
+              --sdk "${PPU_SDK:-/usr/local/PPU_SDK}" --output "$work/stack.json" \
+              --constraints "$PIP_CONSTRAINT" >/dev/null
+          fi
+          runner=trusted/scripts/ci/ppu_upstream_post_merge.py
+          python3 "$runner" install-cpu-deps --sail-root "$PWD/candidate" \
+            --vllm-src "$src" --pip-index-url "$SAIL_PIP_INDEX_URL" --output-json "$work/deps.json"
+          python3 -m pip install -q --no-index --no-deps --force-reinstall \
+            wheels/vllm/*.whl wheels/vllm-sail/*.whl
+          rc=0
+          python3 "$runner" cpu-check --sail-root "$PWD/candidate" \
+            --target-sha "$TARGET_SHA" --vllm-src "$src" --verified-pin-file "$pin_file" \
+            --acceptance-file "$PWD/candidate/scripts/ci/patch_drift_acceptance.json" \
+            --output-json "$work/result.json" || rc=$?
+          python3 -I - "$work/result.json" "$rc" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+
+          data = json.loads(Path(sys.argv[1]).read_text())
+          checks = data["patch_checks"]
+          passed = data["status"] == "pass" and sys.argv[2] == "0"
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              for key, stage in (("contracts", "patch_contracts"), ("drift", "patch_drift")):
+                  status = checks[stage]["status"]
+                  if status not in ("pass", "fail", "infra_error", "not_run"):
+                      raise SystemExit("Invalid CPU check status")
+                  print(f"{key}={status}", file=output)
+                  passed = passed and status == "pass"
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print(f"Proposed policy matches {int(data.get('reviewed_drift_count', 0))}", file=summary)
+          raise SystemExit(0 if passed else 1)
+          PY
+
+  smoke:
+    needs: cpu
+    if: inputs.mode == 'full' && needs.cpu.result == 'success'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/_ppu-recipe-fast-sanity.yaml
+    with:
+      pr_mode: true
+      pr_head_sha: ${{ inputs.head_sha }}
+      wheel_source_sha: ${{ inputs.head_sha }}
+      build_run_id: ${{ github.run_id }}
+      vllm_ref: ${{ inputs.upstream_sha }}
+      hardware: zhenwu_m890
+      recipe_matrix: >-
+        {"include":[{"key":"qwen3.8-27b-tp1","model_id":"Qwen/Qwen3.8-27B","recipe_path":"recipes/models/Qwen/Qwen3.8-27B.yaml","policy_path":"tests/ppu/policy/probes/qwen3.8-27b-tp1.yaml","ppu_count":1}]}
+
+  report:
+    needs: [validate, build, cpu, smoke]
+    if: always() && needs.validate.result == 'success' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+      - name: Report the exact pair on the PR
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          INPUTS_JSON: ${{ toJSON(inputs) }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 -m scripts.ci.ppu_pr_canary report

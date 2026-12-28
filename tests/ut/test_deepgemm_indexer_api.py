@@ -118,6 +118,7 @@ def test_mxfp4_rejects_nonpositive_window_capacity(capacity):
     assert not calls
 
 
+@pytest.mark.requires_runtime
 @pytest.mark.parametrize(
     "contexts,lengths,expected",
     [
@@ -141,6 +142,7 @@ def test_ragged_verify_keeps_request_contexts(contexts, lengths, expected):
     assert ids.tolist() == [0, 0, 1, -4]
 
 
+@pytest.mark.requires_runtime
 def test_upstream_flattened_mtp_recovers_true_request_ownership():
     torch = pytest.importorskip("torch")
     fn = function(INDEXER, "_paged_decode_rows", {"torch": torch})
@@ -155,6 +157,7 @@ def test_upstream_flattened_mtp_recovers_true_request_ownership():
     assert ids.tolist() == [0, 0, 0, 1, 2, 2]
 
 
+@pytest.mark.requires_runtime
 def test_varlen_device_rows_preserve_explicit_request_ids_and_padding():
     torch = pytest.importorskip("torch")
     fn = function(INDEXER, "_paged_decode_rows", {"torch": torch})

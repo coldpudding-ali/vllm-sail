@@ -93,6 +93,7 @@ def mxfp4():
     return importlib.import_module("vllm_sail.models.qwen4_exp.ops.mxfp4")
 
 
+@pytest.mark.requires_runtime
 def test_mxfp4_row_geometry(mxfp4):
     assert mxfp4.MXFP4_LOGICAL_HEAD_DIM == 128
     assert mxfp4.MXFP4_PACKED_HEAD_DIM == 64
@@ -101,6 +102,7 @@ def test_mxfp4_row_geometry(mxfp4):
     assert mxfp4.MXFP4_ROW_BYTES == 68
 
 
+@pytest.mark.requires_runtime
 @pytest.mark.parametrize(
     "shape, match",
     [
@@ -119,6 +121,7 @@ def test_check_qsa_fp4_cache_layout_rejects_a_layout_it_cannot_address(
         mxfp4.check_qsa_fp4_cache_layout(cache)
 
 
+@pytest.mark.requires_runtime
 @pytest.mark.parametrize("block_rows", [64, 448])
 def test_check_qsa_fp4_cache_layout_returns_the_block_as_the_page(mxfp4, block_rows):
     """One framework block is one page, so the page row count is the block's own.
@@ -132,6 +135,7 @@ def test_check_qsa_fp4_cache_layout_returns_the_block_as_the_page(mxfp4, block_r
     assert mxfp4.check_qsa_fp4_cache_layout(cache) == block_rows
 
 
+@pytest.mark.requires_runtime
 @pytest.mark.parametrize("block_rows", [64, 256])
 @pytest.mark.parametrize("bound_view", [False, True], ids=["allocated", "bound"])
 @pytest.mark.parametrize(
@@ -211,6 +215,7 @@ def test_gather_qsa_fp4_keys_reads_the_planar_block(
         assert torch.equal(k_values[slot].view(torch.uint8), want)
 
 
+@pytest.mark.requires_runtime
 @pytest.mark.parametrize(
     "shape",
     [(2, 64, 2, 68), (2, 64, 1, 128)],
@@ -225,6 +230,7 @@ def test_gather_qsa_fp4_keys_rejects_a_shape_it_cannot_address(mxfp4, shape):
         mxfp4.gather_qsa_fp4_keys(cache, block_table, cu_seqlens, 1)
 
 
+@pytest.mark.requires_runtime
 def test_gather_qsa_fp4_keys_rejects_a_block_that_is_not_whole_tiles(mxfp4):
     """A block DeepGEMM cannot take as a page has no valid scale plane.
 
@@ -243,6 +249,7 @@ def test_gather_qsa_fp4_keys_rejects_a_block_that_is_not_whole_tiles(mxfp4):
         mxfp4.gather_qsa_fp4_keys(cache, block_table, cu_seqlens, 1)
 
 
+@pytest.mark.requires_runtime
 def test_gather_qsa_fp4_keys_rejects_a_pitch_smaller_than_a_block(mxfp4):
     """Overlapping blocks cannot be addressed, however plausible the shape looks.
 
@@ -264,6 +271,7 @@ def test_gather_qsa_fp4_keys_rejects_a_pitch_smaller_than_a_block(mxfp4):
         mxfp4.gather_qsa_fp4_keys(cache, block_table, cu_seqlens, 1)
 
 
+@pytest.mark.requires_runtime
 def test_fp4_avg_logits_call_shape(monkeypatch):
     """The prefill scorer's contract with DeepGEMM, without a device.
 
@@ -282,6 +290,9 @@ def test_fp4_avg_logits_call_shape(monkeypatch):
         calls.append((args, kwargs))
         return "logits"
 
+    # The recorder stands in for the resolved SDK symbol. Re-running lazy
+    # resolution on a host with DeepGEMM would overwrite it.
+    monkeypatch.setattr(deep_gemm, "_deep_gemm_initialized", True)
     monkeypatch.setattr(deep_gemm, "_fp4_mqa_avg_logits_impl", recorder)
     assert deep_gemm.has_fp4_mqa_avg_logits()
 
@@ -303,6 +314,7 @@ def test_fp4_avg_logits_call_shape(monkeypatch):
     assert calls[0][1]["logits_dtype"] is torch.float32
 
 
+@pytest.mark.requires_runtime
 def test_fp4_avg_metadata_extra_matches_the_schedule_assert():
     """DeepGEMM sizes the FP4 paged AVG schedule buffer from this exact tuple.
 
@@ -320,6 +332,7 @@ def test_fp4_avg_metadata_extra_matches_the_schedule_assert():
         deep_gemm.fp4_avg_metadata_extra(3, 16)
 
 
+@pytest.mark.requires_runtime
 def test_require_fp4_mqa_avg_logits_needs_both_kernels(monkeypatch):
     pytest.importorskip("vllm", reason="requires vLLM")
     from vllm_sail.models.qwen4_exp.ops import fp4_select
@@ -337,6 +350,7 @@ def test_require_fp4_mqa_avg_logits_needs_both_kernels(monkeypatch):
                 fp4_select.require_fp4_mqa_avg_logits()
 
 
+@pytest.mark.requires_runtime
 def test_topk_keeps_persistent_topk_contract_on_deepselect(monkeypatch):
     """DeepSelect must receive the selection contract persistent_topk had.
 
@@ -407,6 +421,7 @@ def _gate(patch_module, ppu_15: bool):
     return mock.patch.object(patch_module, "is_ppu_15", return_value=ppu_15)
 
 
+@pytest.mark.requires_runtime
 @pytest.mark.parametrize(
     "wrapper, upstream, fp4",
     [
@@ -447,6 +462,7 @@ def test_scoring_wrappers_delegate_on_the_chip_generation(
         assert body() is None and calls == ["fp4"]
 
 
+@pytest.mark.requires_runtime
 def test_wrappers_are_installed_on_every_target(qsa_fp4_patch):
     import inspect
 
@@ -485,6 +501,7 @@ def test_wrappers_are_installed_on_every_target(qsa_fp4_patch):
         ]
 
 
+@pytest.mark.requires_runtime
 def test_compressed_cache_init_publishes_an_mxfp4_row(qsa_fp4_patch, monkeypatch):
     import torch
     from vllm.models.qwen4_exp.common.qsa_indexer import QSACompressedKeyCache
@@ -541,11 +558,12 @@ def test_compressed_cache_init_publishes_an_mxfp4_row(qsa_fp4_patch, monkeypatch
         init(object(), **{**kwargs, "dtype": torch.float8_e4m3fn})
 
 
+@pytest.mark.requires_runtime
 def test_kernel_block_sizes_follow_the_fp4_page(qsa_fp4_patch):
     import torch
     from vllm.models.qwen4_exp.common.qsa_indexer import QSAIndexerBackend
     from vllm.v1.attention.backend import MultipleOf
-    from vllm.v1.kv_cache_interface import CircularBufferSpec, MLAAttentionSpec
+    from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec
 
     block_sizes = QSAIndexerBackend.get_supported_kernel_block_sizes
     compressed = MLAAttentionSpec(
@@ -555,11 +573,12 @@ def test_kernel_block_sizes_follow_the_fp4_page(qsa_fp4_patch):
         dtype=torch.uint8,
         tokens_per_state=4,
     )
-    raw = CircularBufferSpec(
+    raw = AttentionSpec(
         block_size=8,
         num_kv_heads=1,
         head_size=128,
         dtype=torch.bfloat16,
+        head_size_v=0,
     )
 
     with _gate(qsa_fp4_patch, True):

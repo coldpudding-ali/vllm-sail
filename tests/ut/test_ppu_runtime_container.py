@@ -9,6 +9,27 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/ci/ppu_runtime_container.sh"
 
 
+@pytest.mark.parametrize(
+    ("mode", "diagnostic"),
+    [
+        ("kernel-perf", "Unknown runtime mode: kernel-perf"),
+        ("pin-ut", "PPU_CI_SOURCE_DIR is required"),
+        ("model-test", "PPU_CI_SOURCE_DIR is required"),
+        ("upstream-reuse", "PPU_CI_SOURCE_DIR is required"),
+        ("recipe-sanity", "PPU_CI_SOURCE_DIR is required"),
+    ],
+)
+def test_runtime_wrapper_validates_mode_before_setting_up_container(mode, diagnostic):
+    result = subprocess.run(
+        ["bash", str(SCRIPT), mode],
+        env={"PATH": os.defpath},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert diagnostic in result.stderr
+
+
 def test_runtime_wrapper_uses_preloaded_image_and_explicit_ppu_devices():
     text = SCRIPT.read_text()
     assert 'bash "${script_dir}/ppu_runtime_image.sh" 9>&-' in text
@@ -47,8 +68,6 @@ def test_runtime_wrapper_mounts_inputs_read_only_and_artifacts_writable():
     assert "--env HF_HUB_OFFLINE=1" in text
     assert "--env TRANSFORMERS_OFFLINE=1" in text
     assert 'target=/artifacts"' in text
-    assert "--env BASELINE_ROOT=/source/tests/e2e/perf/baselines" in text
-    assert "--env BASELINE_OUTPUT_ROOT=/artifacts/baselines" in text
     assert "/source/scripts/ci/ppu_pin_ut.sh" in text
     assert "/source/scripts/ci/ppu_e2e_smoke.sh" in text
 
