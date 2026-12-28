@@ -267,8 +267,6 @@ jobs:
     timeout-minutes: ${{ inputs.selected_matrix != '' && 370 || 350 }}
     strategy:
       fail-fast: false
-      # Accuracy Nightly allows six jobs per hardware matrix.
-      max-parallel: ${{ inputs.hardware == 'zhenwu_810e' && inputs.nightly_matrix == '' && 2 || (inputs.light_perf && 8 || 6) }}
       matrix:
         model: ${{ fromJson(needs.prepare.outputs.matrix).include }}
     defaults:
