@@ -15,6 +15,7 @@ import urllib.request
 from functools import cached_property
 
 from scripts.ci import ppu_ci_plan as plan
+from scripts.ci.ppu_wheel_manifest import NATIVE_INPUTS
 
 COMMANDS = ("/ci run", "/ci run --allow-stale", "/ci retry", "/ci cancel")
 HELP = "Commands: " + ", ".join(f"`{command}`" for command in COMMANDS)
@@ -26,8 +27,10 @@ REUSE_LAUNCHERS = plan.REUSE_LAUNCHERS
 SKIP_PPU_FILES = plan.SKIP_PPU_FILES
 SKIP_PPU_PREFIXES = plan.SKIP_PPU_PREFIXES
 CI_REUSE_FILES = set(
-    f".github/workflows/{WORKFLOW} .github/workflows/ppu-build-and-test.yaml .github/workflows/ut.yaml .github/workflows/_ppu-build.yaml .github/workflows/_ppu-pin-ut.yaml .github/workflows/_ppu-model-tests.yaml .github/workflows/_ppu-recipe-fast-sanity.yaml .github/workflows/_ppu-upstream-reuse.yaml scripts/ci/ppu_ci_command.py scripts/ci/ppu_wheel_donors.py scripts/ci/ppu_ci_images.json scripts/ci/ppu_ci_images.py scripts/ci/ppu_native_fingerprint_compat.json scripts/ci/ppu_e2e_recipe_sanity.sh scripts/ci/ppu_recipe_810e_checkpoints.json scripts/ci/ppu_recipe.py scripts/ci/ppu_recipe_runner.py scripts/ci/ppu_k8s_pod_entrypoint.sh scripts/ci/ppu_runtime_container.sh scripts/ci/ppu_runtime_image.sh scripts/ci/ppu_image_stack.py scripts/ci/ppu_wheel_manifest.py scripts/ci/ppu_ci_deps.sh requirements/dev.txt requirements/ppu.txt setup.py tests/conftest.py tests/__init__.py pyproject.toml".split()
-).union(REUSE_LAUNCHERS)
+    f".github/workflows/{WORKFLOW} .github/workflows/ppu-build-and-test.yaml .github/workflows/ut.yaml .github/workflows/_ppu-build.yaml .github/workflows/_ppu-pin-ut.yaml .github/workflows/_ppu-model-tests.yaml .github/workflows/_ppu-recipe-fast-sanity.yaml .github/workflows/_ppu-upstream-reuse.yaml scripts/ci/ppu_ci_command.py scripts/ci/ppu_wheel_donors.py scripts/ci/ppu_ci_images.json scripts/ci/ppu_ci_images.py scripts/ci/ppu_native_fingerprint_compat.json scripts/ci/ppu_e2e_recipe_sanity.sh scripts/ci/ppu_recipe_810e_checkpoints.json scripts/ci/ppu_recipe.py scripts/ci/ppu_recipe_runner.py scripts/ci/ppu_k8s_pod_entrypoint.sh scripts/ci/ppu_image_stack.py scripts/ci/ppu_wheel_manifest.py scripts/ci/ppu_ci_deps.sh scripts/ci/ppu_ci_pyyaml.sh requirements/dev.txt requirements/ppu.txt setup.py tests/conftest.py tests/__init__.py pyproject.toml".split()
+).union(
+    REUSE_LAUNCHERS, {"scripts/ci/build_ppu_wheels.sh", "scripts/ci/ppu_k8s_dgcache.py"}
+)
 CI_REUSE_PREFIXES = ("tests/upstream_reuse/", "tests/support/")
 LOGIN = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?"
 TITLE = re.compile(
@@ -285,13 +288,9 @@ class Controller:
         wheel_ignored = set(
             "AGENTS.md CONTRIBUTING.md .gitignore .pre-commit-config.yaml".split()
         )
-        rebuild_prefixes = ("cmake/", "csrc/")
-        rebuild_files = set(
-            ".github/vllm-main-verified.commit .github/workflows/_ppu-build.yaml CMakeLists.txt pyproject.toml requirements/build.txt setup.py scripts/ci/build_ppu_wheels.sh scripts/ci/ppu_image_stack.py scripts/ci/ppu_wheel_manifest.py scripts/ci/ppu_native_fingerprint_compat.json vllm_sail/native/manifest.py vllm_sail/native/plugin_manifest.py vllm_sail/native/resources.py vllm_sail/native/toolchain.py".split()
-        )
 
         def native_input(path):
-            return path in rebuild_files or path.startswith(rebuild_prefixes)
+            return path in NATIVE_INPUTS or path.startswith(("cmake/", "csrc/"))
 
         def wheel_output_relevant(path):
             ignored = path in wheel_ignored or path.startswith(no_wheel)

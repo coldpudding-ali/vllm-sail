@@ -53,7 +53,38 @@ permissions:
 cache-mode: none
 
 jobs:
+  # The runner needs the image before the build container can start. Read
+  # the workflow revision here, never the separately supplied PR checkout.
+  sdk:
+    name: Resolve SDK build image
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      image: ${{ inputs.build_image || steps.sdk.outputs.build_image }}
+    steps:
+      - name: Require disabled cache access
+        uses: actions/github-script@v7
+        with:
+          script: |
+            if (process.env.ACTIONS_CACHE_MODE !== 'none') {
+              core.setFailed('PPU CI requires cache-mode: none');
+            }
+      - uses: actions/checkout@v4
+        if: inputs.build_image == ''
+        with:
+          ref: ${{ github.event_name == 'pull_request' && format('refs/heads/{0}', github.event.repository.default_branch) || github.sha }}
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+      - id: sdk
+        if: inputs.build_image == ''
+        run: python3 -I scripts/ci/ppu_ci_images.py --build-image --github-output "$GITHUB_OUTPUT"
+
   build:
+    needs: sdk
     name: PPU wheel build
     runs-on: sail-cluster
     timeout-minutes: 180
@@ -65,13 +96,9 @@ jobs:
       branch: ${{ steps.source.outputs.branch }}
       tag: ${{ steps.source.outputs.tag }}
     container:
-      image: >-
-        ${{ inputs.build_image ||
-        'download.t-head.cn/docker_release/pytorch@sha256:d339b143cdb53f9ae686d2c6fb501c295e41da2025e66c285552339bd305764b' }}
+      image: ${{ needs.sdk.outputs.image }}
     env:
-      VLLM_SAIL_BUILD_IMAGE: >-
-        ${{ inputs.build_image ||
-        'download.t-head.cn/docker_release/pytorch@sha256:d339b143cdb53f9ae686d2c6fb501c295e41da2025e66c285552339bd305764b' }}
+      VLLM_SAIL_BUILD_IMAGE: ${{ needs.sdk.outputs.image }}
       VLLM_REF: ${{ inputs.vllm_ref }}
       PYTORCH_SAIL_ARCH: ${{ inputs.pytorch_sail_arch || 'ppu_15;ppu_10' }}
       ARTIFACT_DIR: ${{ github.workspace }}/artifacts
@@ -129,29 +156,38 @@ jobs:
             if (process.env.ACTIONS_CACHE_MODE !== 'none') {
               core.setFailed('PPU CI requires cache-mode: none');
             }
-      - name: Check out donor selection code
-        if: inputs.resolve_native_donors
+      # A preview's github.sha names the PR merge tree. Use the default
+      # branch for the driver and validators, even when donors are disabled.
+      - name: Check out trusted build tools
         id: donor-checkout
-        continue-on-error: true
         uses: actions/checkout@v4
         with:
           github-server-url: https://github.com
-          ref: ${{ github.sha }}
+          ref: ${{ github.event_name == 'pull_request' && format('refs/heads/{0}', github.event.repository.default_branch) || github.sha }}
+          path: trusted
+          sparse-checkout: scripts/ci
           persist-credentials: false
 
+      - name: Verify trusted build tools
+        id: trusted
+        working-directory: trusted
+        env:
+          EXPECTED_SHA: ${{ github.event_name == 'pull_request' && steps.donor-checkout.outputs.commit || github.sha }}
+        run: |
+          test "$(git -c safe.directory="$PWD" rev-parse HEAD)" = "$EXPECTED_SHA"
+          printf 'sanitizer=%s\n' "$(sha256sum scripts/ci/ppu_upstream_post_merge.py | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
       - name: Resolve native wheel candidates
-        if: steps.donor-checkout.outcome == 'success'
+        if: inputs.resolve_native_donors
+        working-directory: trusted
         id: donors
         timeout-minutes: 3
         continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ github.token }}
           CANDIDATE_SHA: ${{ inputs.pr_head_sha || github.sha }}
-          WORKFLOW_SHA: ${{ github.sha }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        run: |
-          test "$(git -c safe.directory="$PWD" rev-parse HEAD)" = "$WORKFLOW_SHA"
-          python3 -m scripts.ci.ppu_wheel_donors
+        run: python3 -m scripts.ci.ppu_wheel_donors
 
       - name: Check out vLLM SAIL
         uses: actions/checkout@v4
@@ -159,14 +195,17 @@ jobs:
           github-server-url: https://github.com
           repository: ${{ github.repository }}
           ref: ${{ inputs.pr_head_sha || github.sha }}
+          path: candidate
           fetch-depth: 0
           persist-credentials: false
       - name: Verify checked-out revision
+        working-directory: candidate
         env:
           EXPECTED_SHA: ${{ inputs.pr_head_sha || github.sha }}
         run: test "$(git -c safe.directory="$PWD" rev-parse HEAD)" = "$EXPECTED_SHA"
 
       - name: Record actual build source
+        working-directory: candidate
         id: source
         shell: bash
         env:
@@ -237,7 +276,9 @@ jobs:
 
       - name: Build or repackage wheels
         shell: bash
+        working-directory: candidate
         env:
+          EXPECTED_SAIL_COMMIT: ${{ steps.source.outputs.commit }}
           # Reach the upstream Rust distribution directly.
           RUSTUP_DIST_SERVER: https://static.rust-lang.org
           RUSTUP_UPDATE_ROOT: https://static.rust-lang.org/rustup
@@ -267,11 +308,21 @@ jobs:
             mkdir -p "${VLLM_SAIL_NATIVE_REUSE_ROOT}"
             printf '%s\n' "$source" > "$VLLM_SAIL_NATIVE_REUSE_ROOT/upstream.source"
           fi
-          # Older checkouts still understand the single-donor input.
-          if [ -n "${VLLM_SAIL_NATIVE_REUSE_ROOT:-}" ] && [ -f "$VLLM_SAIL_NATIVE_REUSE_ROOT/1.source" ]; then
-            export VLLM_SAIL_NATIVE_REUSE_DIR="$VLLM_SAIL_NATIVE_REUSE_ROOT/1"
+          unset GITHUB_ENV GITHUB_PATH GITHUB_OUTPUT GITHUB_STEP_SUMMARY
+          manifest=../trusted/scripts/ci/ppu_wheel_manifest.py
+          digest="$(sha256sum "$manifest")"
+          verify_args=()
+          if [[ -e scripts/ci/ppu_recipe.py ]]; then
+            verify_args+=(--require-recipes)
           fi
-          bash scripts/ci/build_ppu_wheels.sh
+          bash ../trusted/scripts/ci/build_ppu_wheels.sh --source-dir "$PWD"
+          # Verify outside the driver, after every build hook has finished.
+          # Only upload wheels bound to the two pre-build revisions.
+          [[ "$(sha256sum "$manifest")" == "$digest" ]]
+          [[ ! -L "$ARTIFACT_DIR" && ! -L "$ARTIFACT_DIR/wheels" ]]
+          python3 -IS "$manifest" verify "$ARTIFACT_DIR/wheels" \
+            --sail-commit "$EXPECTED_SAIL_COMMIT" --vllm-commit "${VLLM_REF:-$verified}" \
+            "${verify_args[@]}" >/dev/null 2>&1 || { echo "::error::Wheel manifest verification failed"; exit 1; }
 
       - name: Upload wheels
         if: success()
@@ -290,10 +341,15 @@ jobs:
 
       - name: Sanitize public build diagnostics
         id: sanitize_diagnostics
-        if: always() && inputs.diagnostics_mode == 'public'
+        if: always() && inputs.diagnostics_mode == 'public' && steps.trusted.outcome == 'success'
         shell: bash
+        env:
+          SANITIZER_SHA: ${{ steps.trusted.outputs.sanitizer }}
         run: |
           set -euo pipefail
+          sanitizer=trusted/scripts/ci/ppu_upstream_post_merge.py
+          [[ "$(sha256sum "$sanitizer" | cut -d' ' -f1)" == "${SANITIZER_SHA:?}" ]]
+          [[ ! -L artifacts && ! -L artifacts/build-manifest.txt ]]
           rm -rf artifacts/logs
           raw_tmp="$(mktemp "${RUNNER_TEMP:-/tmp}/raw-build-manifest.XXXXXX")"
           if [ -f artifacts/build-manifest.txt ]; then
@@ -303,7 +359,7 @@ jobs:
           fi
           rm -f artifacts/build-manifest.txt
           python_bin="$(command -v python3 || command -v python)"
-          "${python_bin}" scripts/ci/ppu_upstream_post_merge.py sanitize-build-manifest \
+          "${python_bin}" -IS "$sanitizer" sanitize-build-manifest \
             --input "${raw_tmp}" \
             --output artifacts/build-manifest.txt
           rm -f "${raw_tmp}"

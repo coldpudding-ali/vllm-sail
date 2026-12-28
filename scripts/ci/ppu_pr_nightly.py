@@ -28,7 +28,8 @@ MAX_CASES = 16
 MAX_CASE_SPEC_LEN = 150
 USAGE = (
     f"Use `{COMMAND} <case>`, `{COMMAND} <case1>,<case2>`, or `{COMMAND} all` "
-    "with Recipe model_sanity policy slugs."
+    "with Recipe model_sanity policy slugs. `all` runs Zhenwu M890 only. "
+    f"For Zhenwu 810E, request explicit slugs such as `{COMMAND} qwen3.8-27b-810e`."
 )
 NIGHTLY_HELP = f"{HELP}, `{COMMAND} <case[,case...]|all>`"
 TITLE = re.compile(
@@ -37,18 +38,15 @@ TITLE = re.compile(
 )
 CASE_STATUSES = {"pass", "fail", "cancelled", "not_run"}
 REASONS = {
-    *ppu_recipe_diagnostics.PHASES.values(),
+    *ppu_recipe_diagnostics.MODEL_FAILURE_REASONS,
+    ppu_recipe_diagnostics.PHASES["light_perf_measurement"],
     "artifact_collection_failed",
     "completeness_failed",
     "eval_incomplete",
     "golden_config_mismatch",
     "golden_identity_mismatch",
-    "gsm8k_gate_failed",
-    "mla_metadata_shape_mismatch",
     "private_retention_failed",
-    "runtime_setup_failed",
     "server_not_ready",
-    "unknown",
 }
 
 
@@ -79,7 +77,7 @@ def parse_case_spec(raw):
     canonical = ",".join(tokens)
     if len(tokens) > MAX_CASES or len(canonical) > MAX_CASE_SPEC_LEN:
         raise Rejected(
-            f"Too many Nightly cases in one request; split requests or use `{COMMAND} all`."
+            "Too many Nightly cases in one request. Split the list into smaller requests."
         )
     return tuple(tokens)
 
@@ -111,14 +109,21 @@ def nightly_command(event):
         raise
 
 
-def _run_candidate_recipe_select(source, models_csv):
+def _run_trusted_recipe_select(source, models_csv):
+    # Only named policies may opt into 810E. Keep the blanket request on M890.
     process = subprocess.run(
         [
             sys.executable,
-            str(source / "scripts/ci/ppu_e2e_select.py"),
+            "-I",
+            "-B",
+            str(Path(__file__).resolve().with_name("ppu_e2e_select.py")),
             "--recipes",
             models_csv,
             "model_sanity",
+            "--repo-root",
+            str(source),
+            "--hardware",
+            "all" if models_csv else "zhenwu_m890",
         ],
         capture_output=True,
         text=True,
@@ -141,7 +146,7 @@ def resolve_cases(source, case_spec, recipe_enabled):
     if not recipe_enabled:
         raise Rejected("Recipe model sanity is disabled.")
     if cases == ("all",):
-        selected = _run_candidate_recipe_select(source, "")
+        selected = _run_trusted_recipe_select(source, "")
         recipe_cases = []
         seen_recipe = set()
         for row in selected:
@@ -151,6 +156,8 @@ def resolve_cases(source, case_spec, recipe_enabled):
             policy = source / f"tests/ppu/policy/models/{key}.yaml"
             if not valid_case(key) or key in seen_recipe or not policy.is_file():
                 raise Rejected(f"Invalid Recipe model sanity case: {key}.")
+            if row.get("hardware") != "zhenwu_m890":
+                raise Rejected("Nightly `all` requires Zhenwu M890 policies.")
             seen_recipe.add(key)
             recipe_cases.append(key)
         if not recipe_cases:
@@ -165,7 +172,7 @@ def resolve_cases(source, case_spec, recipe_enabled):
             )
 
     recipe_cases = list(cases)
-    selected = _run_candidate_recipe_select(source, ",".join(recipe_cases))
+    selected = _run_trusted_recipe_select(source, ",".join(recipe_cases))
     if (
         len(selected) != len(recipe_cases)
         or not all(isinstance(row, dict) for row in selected)
@@ -175,6 +182,26 @@ def resolve_cases(source, case_spec, recipe_enabled):
             f"Expected exact Recipe model sanity cases: {','.join(recipe_cases)}."
         )
     return recipe_cases, {"include": selected}
+
+
+def recipe_lanes(matrix):
+    by_hardware = {"zhenwu_m890": [], "zhenwu_810e": []}
+    for row in matrix["include"]:
+        hardware = row.get("hardware")
+        if hardware not in by_hardware:
+            raise Rejected(f"Unsupported Nightly hardware for {row['key']}.")
+        by_hardware[hardware].append(row)
+    return {
+        "include": [
+            {
+                "hardware": hardware,
+                "models": ",".join(row["key"] for row in rows),
+                "selected_matrix": json.dumps({"include": rows}, separators=(",", ":")),
+            }
+            for hardware, rows in by_hardware.items()
+            if rows
+        ]
+    }
 
 
 def public_result(path):
@@ -519,7 +546,8 @@ if __name__ == "__main__":
         recipe_cases, matrix = resolve_cases(
             Path(sys.argv[2]), sys.argv[3], sys.argv[4] == "true"
         )
+        lanes = recipe_lanes(matrix)
         print("recipe_models=" + ",".join(recipe_cases))
-        print("recipe_matrix=" + json.dumps(matrix, separators=(",", ":")))
+        print("recipe_lanes=" + json.dumps(lanes, separators=(",", ":")))
     else:
         raise SystemExit(ci_main(controller=NightlyController))

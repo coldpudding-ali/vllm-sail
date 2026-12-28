@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -10,7 +11,12 @@ from pathlib import Path
 
 import pytest
 
-from tests.ut.test_ppu_wheel_manifest import make_donor, make_native_source, manifest
+from tests.ut.test_ppu_wheel_manifest import (
+    make_donor,
+    make_native_source,
+    make_wheels,
+    manifest,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "ci" / "build_ppu_wheels.sh"
@@ -341,18 +347,159 @@ def test_image_build_captures_the_pinned_image_stack_before_building():
     assert verify < text.index("status=succeeded")
 
 
+def test_pr_nightly_uses_the_verified_donor_build_for_the_requested_head():
+    import yaml
+
+    nightly = yaml.safe_load((WORKFLOW.parent / "ppu-pr-nightly.yaml").read_text())
+    build = nightly["jobs"]["build"]
+    assert build["uses"] == "./.github/workflows/_ppu-build.yaml"
+    assert build["permissions"] == {"contents": "read", "actions": "read"}
+    assert build["with"] == {
+        "pr_head_sha": "${{ inputs.head_sha }}",
+        "resolve_native_donors": True,
+    }
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["build"]["steps"]
+    donors = next(step for step in steps if step.get("id") == "donors")
+    assert donors["env"]["CANDIDATE_SHA"] == "${{ inputs.pr_head_sha || github.sha }}"
+    assert 'ppu_wheel_manifest.py" reuse-native' in SCRIPT.read_text()
+
+
+@pytest.mark.parametrize("tamper", ["none", "checkout", "helper", "symlink"])
+def test_trusted_driver_creates_and_verifies_candidate_wheels(tmp_path, tamper):
+    import yaml
+
+    source = make_native_source(tmp_path / "candidate")
+    (source / "recipes/models").mkdir(parents=True)
+    (source / "recipes/models/test.yaml").write_text("candidate")
+    (source / "tests/ppu").mkdir(parents=True)
+    (source / "scripts/ci/ppu_recipe.py").write_text("# recipe")
+    (source / "scripts/ci/ppu_wheel_manifest.py").write_text("raise SystemExit(91)")
+    (source / "sitecustomize.py").write_text("raise SystemExit(92)")
+    (source / ".git/refs").mkdir(parents=True)
+    (source / ".git/objects").mkdir()
+    (source / ".git/HEAD").write_text("a" * 40 + "\n")
+    tools = tmp_path / "trusted/scripts/ci"
+    tools.mkdir(parents=True)
+    shutil.copy2(SCRIPT.parent / "ppu_wheel_manifest.py", tools)
+    artifacts = tmp_path / "artifacts"
+    (artifacts / "wheels").mkdir(parents=True)
+    make_wheels(artifacts / "wheels")
+    if tamper == "symlink":
+        (artifacts / "wheels" / manifest.MANIFEST).symlink_to(
+            tools / "ppu_wheel_manifest.py"
+        )
+    # Run the real argument handling and post-build checks around fixture wheels.
+    script = SCRIPT.read_text()
+    driver = tools / SCRIPT.name
+    driver.write_text(
+        script[: script.index("ARTIFACT_DIR=")]
+        + 'VLLM_REUSE=1\nVLLM_SRC=unused\nfingerprint_args=()\nvllm_fingerprint=""\n'
+        + 'fail() { echo "$1" >&2; exit 1; }\n'
+        + (
+            'echo "raise SystemExit(93)" > ppu_wheel_manifest.py\n'
+            if tamper == "helper"
+            else ""
+        )
+        + script[
+            script.index('VLLM_COMMIT="${VLLM_REF}"') : script.index(
+                "mapfile -t sail_wheels"
+            )
+        ]
+    )
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["build"]["steps"]
+    package = next(s for s in steps if s.get("name") == "Build or repackage wheels")
+    result = subprocess.run(
+        ["bash", "-c", package["run"]],
+        cwd=source,
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            "PATH": os.pathsep.join(
+                (str(Path(sys.executable).parent), os.environ["PATH"])
+            ),
+            "PYTHONPATH": str(source),
+            "ARTIFACT_DIR": str(artifacts),
+            "EXPECTED_SAIL_COMMIT": ("c" if tamper == "checkout" else "a") * 40,
+            "VLLM_REF": "b" * 40,
+        },
+    )
+    if tamper == "helper":
+        assert result.returncode == 1 and "manifest helper changed" in result.stderr
+    elif tamper == "symlink":
+        assert result.returncode and "destination cannot be a symlink" in result.stderr
+    elif tamper == "checkout":
+        assert (
+            result.returncode and "Wheel manifest verification failed" in result.stdout
+        )
+    else:
+        assert result.returncode == 0, result.stderr
+        data = manifest.verify(
+            artifacts / "wheels",
+            sail_commit="a" * 40,
+            vllm_commit="b" * 40,
+            require_recipes=True,
+        )
+        assert data["native_reuse"]["fingerprint"] == manifest.native_fingerprint(
+            source
+        )
+
+
+def test_public_diagnostics_ignore_candidate_and_reject_changed_sanitizer(tmp_path):
+    import yaml
+
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["build"]["steps"]
+    step = next(s for s in steps if s.get("id") == "sanitize_diagnostics")
+    assert "steps.trusted.outcome == 'success'" in step["if"]
+    assert step["env"]["SANITIZER_SHA"] == "${{ steps.trusted.outputs.sanitizer }}"
+    helper = Path("scripts/ci/ppu_upstream_post_merge.py")
+    trusted = tmp_path / "trusted" / helper
+    trusted.parent.mkdir(parents=True)
+    shutil.copy2(ROOT / helper, trusted)
+    candidate = tmp_path / "candidate" / helper
+    candidate.parent.mkdir(parents=True)
+    candidate.write_text("raise SystemExit(93)")
+    output = tmp_path / "artifacts/build-manifest.txt"
+    output.parent.mkdir()
+    output.write_text("status=succeeded\nsecret=never-publish\n")
+    env = {
+        **os.environ,
+        "SANITIZER_SHA": hashlib.sha256(trusted.read_bytes()).hexdigest(),
+    }
+    command = ["bash", "-c", step["run"]]
+    subprocess.run(command, env=env, cwd=tmp_path, check=True)
+    assert output.read_text() == "status=succeeded\nbuild_image_digest=not_recorded\n"
+    trusted.write_text("raise SystemExit(94)")
+    assert subprocess.run(command, env=env, cwd=tmp_path).returncode == 1
+
+
 def test_ci_uses_workflow_configured_build_and_runtime_image():
     import yaml
 
     from scripts.ci import ppu_ci_images
 
-    image = str(ppu_ci_images.load_ci_images()["runtime_image"])
+    image = ppu_ci_images.load_ci_images()["runtime_image"]
+    sdk_image = ppu_ci_images.load_build_image()
     for wf_path in sorted(WORKFLOW.parent.glob("*.y*ml")):
+        assert sdk_image not in wf_path.read_text()
         assert image not in wf_path.read_text(), (
             f"{wf_path.name} must read runtime_image from scripts/ci/ppu_ci_images.json"
         )
     workflow = yaml.safe_load(WORKFLOW.read_text())
     build = workflow["jobs"]["build"]
+    sdk = workflow["jobs"]["sdk"]
+    assert build["needs"] == "sdk"
+    assert (
+        sdk["outputs"]["image"]
+        == "${{ inputs.build_image || steps.sdk.outputs.build_image }}"
+    )
+    checkout = next(s for s in sdk["steps"] if s.get("uses") == "actions/checkout@v4")
+    assert checkout["with"]["ref"] == next(
+        s["with"]["ref"] for s in build["steps"] if s.get("id") == "donor-checkout"
+    )
+    assert checkout["with"]["persist-credentials"] is False
+    assert "ppu_ci_images.py --build-image" in sdk["steps"][-1]["run"]
+    assert build["container"]["image"] == "${{ needs.sdk.outputs.image }}"
     assert build["env"]["VLLM_SAIL_BUILD_IMAGE"] == build["container"]["image"]
     assert "secrets" not in workflow[True]["workflow_call"]
     wheel_callers = {
@@ -376,8 +523,11 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
         "_ppu-recipe-fast-sanity.yaml",
         "_ppu-upstream-reuse.yaml",
     }
+
     k8s_leaf_scripts = set()
-    for name in sorted(trusted_checkout_workflows | k8s_pr_leaf_workflows):
+    for name in sorted(
+        trusted_checkout_workflows | k8s_pr_leaf_workflows | {"upstream-canary.yaml"}
+    ):
         runtime_workflow = yaml.safe_load((WORKFLOW.parent / name).read_text())
         job_with_image, set_image = next(
             (job, step)
@@ -419,21 +569,37 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
         else:
             assert "if" not in set_image
             assert set_image["id"] == "runtime-image"
-            assert set_image["uses"] == "actions/github-script@v7"
-            assert set_image["env"]["PR_IMAGE_DIGEST"] == "${{ inputs.image_digest }}"
-            pin = runtime_workflow[True]["workflow_call"]["inputs"]["image_digest"]
-            assert pin["type"] == "string" and pin["default"] == ""
+            assert "uses" not in set_image
+            env = set_image["env"]
+            if name == "upstream-canary.yaml":
+                assert env["PR_IMAGE_DIGEST"] == ""
+                assert env["TRUSTED_DIR"] == "${{ steps.runtime.outputs.trusted }}"
+            else:
+                assert env["PR_IMAGE_DIGEST"] == "${{ inputs.image_digest }}"
+                pin = runtime_workflow[True]["workflow_call"]["inputs"]["image_digest"]
+                assert pin["type"] == "string" and pin["default"] == ""
+                assert env["TRUSTED_DIR"] == "${{ steps.runtime.outputs.trusted_host }}"
+                host = next(
+                    step
+                    for step in job_with_image["steps"]
+                    if step.get("with", {}).get("path")
+                    == "${{ steps.runtime.outputs.trusted_host_rel }}"
+                )
+                assert "github.event.repository.default_branch" in host["with"]["ref"]
+                assert host["with"]["persist-credentials"] is False
+                assert host["with"]["sparse-checkout"] == "scripts/ci"
+                assert job_with_image["steps"].index(host) < job_with_image[
+                    "steps"
+                ].index(set_image)
             assert (
-                set_image["env"]["DEFAULT_BRANCH"]
-                == "${{ github.event.repository.default_branch }}"
+                'python3 -I "$TRUSTED_DIR/scripts/ci/ppu_ci_images.py" --k8s-image'
+                in set_image["run"]
             )
-            script_body = set_image["with"]["script"]
-            assert "path: 'scripts/ci/ppu_ci_images.json'" in script_body
-            assert "process.env.DEFAULT_BRANCH" in script_body
-            assert "default_branch" in script_body
-            assert "core.exportVariable('PPU_CI_RUNTIME_IMAGE', image);" in script_body
-            assert "core.setOutput('image', image);" in script_body
-            k8s_leaf_scripts.add(script_body)
+            assert (
+                '--github-output "$GITHUB_OUTPUT" --github-env "$GITHUB_ENV"'
+                in set_image["run"]
+            )
+            k8s_leaf_scripts.add(set_image["run"])
     assert len(k8s_leaf_scripts) == 1
     pipeline = yaml.safe_load((WORKFLOW.parent / "ppu-build-and-test.yaml").read_text())
     assert "runtime_image" not in pipeline[True]["workflow_call"]["inputs"]
@@ -456,16 +622,11 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
             assert "image" not in trigger["inputs"]
 
 
-def test_ppu_ci_images_cli_and_js_parity(tmp_path):
-    import base64
-    import json
-    import shutil
-
-    import yaml
-
+def test_ppu_ci_images_cli_and_k8s_parity(tmp_path, monkeypatch, capsys):
     from scripts.ci import ppu_ci_images
 
     checked_in = ppu_ci_images.load_ci_images()
+    assert set(checked_in) == {"schema", "runtime_image"}
     assert checked_in["schema"] == 1
     checked_in_ref = str(checked_in["runtime_image"])
     matching_files = [
@@ -495,6 +656,12 @@ def test_ppu_ci_images_cli_and_js_parity(tmp_path):
     assert out_file.read_text() == f"runtime_image={checked_in_ref}\n"
     assert env_file.read_text() == f"PPU_CI_RUNTIME_IMAGE={checked_in_ref}\n"
 
+    sdk_out = tmp_path / "sdk"
+    assert ppu_ci_images.main(["--build-image", "--github-output", str(sdk_out)]) == 0
+    sdk = ppu_ci_images.load_build_image()
+    assert sdk_out.read_text() == f"build_image={sdk}\n"
+    assert sdk.startswith("download.t-head.cn/docker_release/pytorch@sha256:")
+
     valid_refs = [
         checked_in_ref,
         "registry.internal:5000/team/vllm-nightly:main_20261201",
@@ -508,6 +675,7 @@ def test_ppu_ci_images_cli_and_js_parity(tmp_path):
     long_repo = "download.t-head.cn/" + ("a" * 245)
     assert len(long_repo) > 255
     invalid_payloads = [
+        {**checked_in, "build_image": sdk},
         {"schema": 2, "runtime_image": valid_refs[0]},
         {"schema": True, "runtime_image": valid_refs[0]},
         {"schema": 1, "runtime_image": valid_refs[0], "extra": "nope"},
@@ -540,164 +708,37 @@ def test_ppu_ci_images_cli_and_js_parity(tmp_path):
         with pytest.raises(ValueError):
             ppu_ci_images.load_ci_images(cfg)
 
-    node = shutil.which("node")
-    if node is not None:
-        leaf_wf = yaml.safe_load((WORKFLOW.parent / "_ppu-pin-ut.yaml").read_text())
-        js_body = next(
-            step["with"]["script"]
-            for step in leaf_wf["jobs"]["pin-unit-tests"]["steps"]
-            if step.get("name") == "Set the CI runtime image"
-        )
-        harness = tmp_path / "run_step.mjs"
-        harness.write_text(
-            "const raw = Buffer.from(process.env.PAYLOAD_B64, 'base64');\n"
-            "const sha = process.env.CTX_SHA;\n"
-            "const eventName = process.env.CTX_EVENT || 'workflow_dispatch';\n"
-            "let exported = null;\n"
-            "let outputImage = null;\n"
-            "const context = {\n"
-            "  eventName,\n"
-            "  sha,\n"
-            "  payload: process.env.CTX_EMPTY_PAYLOAD === '1' ? {} : { repository: { default_branch: 'main' } },\n"
-            "  repo: { owner: 'vllm-project', repo: 'vllm-sail' },\n"
-            "};\n"
-            "const expectedRef = eventName === 'pull_request' ? 'main' : sha;\n"
-            "const github = { rest: { repos: { getContent: async (args) => {\n"
-            "  if (args.ref !== expectedRef || args.path !== 'scripts/ci/ppu_ci_images.json') throw new Error('bad args');\n"
-            "  return { data: { type: 'file', content: raw.toString('base64') } };\n"
-            "} } } };\n"
-            "const core = {\n"
-            "  exportVariable: (k, v) => { exported = `${k}=${v}`; },\n"
-            "  setOutput: (k, v) => { outputImage = `${k}=${v}`; },\n"
-            "};\n"
-            f"await (async () => {{\n{js_body}\n}})();\n"
-            "console.log(`${exported}|${outputImage}`);\n",
-            encoding="utf-8",
-        )
-        for ref in valid_refs:
-            payload = json.dumps({"schema": 1, "runtime_image": ref}).encode("utf-8")
-            proc = subprocess.run(
-                [node, str(harness)],
-                env={
-                    **os.environ,
-                    "PAYLOAD_B64": base64.b64encode(payload).decode("ascii"),
-                    "CTX_SHA": "f" * 40,
-                },
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            assert proc.returncode == 0, proc.stderr
-            assert proc.stdout.strip() == f"PPU_CI_RUNTIME_IMAGE={ref}|image={ref}"
-            pr_proc = subprocess.run(
-                [node, str(harness)],
-                env={
-                    **os.environ,
-                    "PAYLOAD_B64": base64.b64encode(payload).decode("ascii"),
-                    "CTX_SHA": "not-checked-for-pr",
-                    "CTX_EVENT": "pull_request",
-                },
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            assert pr_proc.returncode == 0, pr_proc.stderr
-            assert pr_proc.stdout.strip() == f"PPU_CI_RUNTIME_IMAGE={ref}|image={ref}"
+    cfg = tmp_path / "image.json"
+    out = tmp_path / "step-output"
+    env = tmp_path / "step-env"
+    args = [
+        "--k8s-image",
+        "--config",
+        str(cfg),
+        "--github-output",
+        str(out),
+        "--github-env",
+        str(env),
+    ]
+    digest = "sha256:" + "b" * 64
+    capsys.readouterr()
+    for ref in valid_refs:
+        cfg.write_text(json.dumps({"schema": 1, "runtime_image": ref}))
+        repo = ref.split("@")[0] if "@" in ref else ref.rsplit(":", 1)[0]
+        for override, expected in (("", ref), (digest, repo + "@" + digest)):
+            monkeypatch.setenv("PR_IMAGE_DIGEST", override)
+            assert ppu_ci_images.main(args) == 0
+            assert out.read_text() == f"image={expected}\n"
+            assert env.read_text() == f"PPU_CI_RUNTIME_IMAGE={expected}\n"
+            # add-mask would suppress the upstream reuse job output.
+            assert capsys.readouterr() == ("", "")
+            out.unlink()
+            env.unlink()
 
-        for bad in invalid_payloads:
-            payload = json.dumps(bad).encode("utf-8")
-            proc = subprocess.run(
-                [node, str(harness)],
-                env={
-                    **os.environ,
-                    "PAYLOAD_B64": base64.b64encode(payload).decode("ascii"),
-                    "CTX_SHA": "f" * 40,
-                },
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            assert proc.returncode != 0
-        digest = "sha256:" + "b" * 64
-        repo = "registry.example:5000/team/runtime"
-        for suffix in (":old", "@sha256:" + "a" * 64):
-            payload = json.dumps({"schema": 1, "runtime_image": repo + suffix}).encode()
-            env = {
-                **os.environ,
-                "PAYLOAD_B64": base64.b64encode(payload).decode(),
-                "CTX_SHA": "f" * 40,
-                "PR_IMAGE_DIGEST": digest,
-            }
-            result = subprocess.run(
-                [node, str(harness)],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            pinned = repo + "@" + digest
-            assert (
-                result.stdout.strip() == f"PPU_CI_RUNTIME_IMAGE={pinned}|image={pinned}"
-            )
-            env["PR_IMAGE_DIGEST"] = "other.example/repo@" + digest
-            assert subprocess.run(
-                [node, str(harness)], env=env, capture_output=True
-            ).returncode
-        bad_sha_proc = subprocess.run(
-            [node, str(harness)],
-            env={
-                **os.environ,
-                "PAYLOAD_B64": base64.b64encode(
-                    json.dumps({"schema": 1, "runtime_image": valid_refs[0]}).encode()
-                ).decode("ascii"),
-                "CTX_SHA": "refs/heads/main",
-            },
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert bad_sha_proc.returncode != 0
-
-        valid_payload_b64 = base64.b64encode(
-            json.dumps({"schema": 1, "runtime_image": valid_refs[0]}).encode("utf-8")
-        ).decode("ascii")
-        base_env = {k: v for k, v in os.environ.items() if k != "DEFAULT_BRANCH"}
-        empty_payload_ok = subprocess.run(
-            [node, str(harness)],
-            env={
-                **base_env,
-                "PAYLOAD_B64": valid_payload_b64,
-                "CTX_SHA": "not-checked-for-pr",
-                "CTX_EVENT": "pull_request",
-                "CTX_EMPTY_PAYLOAD": "1",
-                "DEFAULT_BRANCH": "main",
-            },
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert empty_payload_ok.returncode == 0, empty_payload_ok.stderr
-        assert (
-            empty_payload_ok.stdout.strip()
-            == f"PPU_CI_RUNTIME_IMAGE={valid_refs[0]}|image={valid_refs[0]}"
-        )
-
-        empty_payload_missing_branch = subprocess.run(
-            [node, str(harness)],
-            env={
-                **base_env,
-                "PAYLOAD_B64": valid_payload_b64,
-                "CTX_SHA": "not-checked-for-pr",
-                "CTX_EVENT": "pull_request",
-                "CTX_EMPTY_PAYLOAD": "1",
-                "DEFAULT_BRANCH": "",
-            },
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert empty_payload_missing_branch.returncode != 0
-        assert "default_branch" in empty_payload_missing_branch.stderr
+    for bad in invalid_payloads:
+        cfg.write_text(json.dumps(bad))
+        assert ppu_ci_images.main(args) != 0
+        assert not out.exists() and not env.exists()
 
 
 def test_ppu_ci_images_python36_host_compat():
@@ -1657,7 +1698,7 @@ def test_native_repack_selects_first_verified_donor(
 ) -> None:
     source = make_native_source(tmp_path / "source")
     helper_path = "scripts/ci/ppu_wheel_manifest.py"
-    shutil.copyfile(ROOT / helper_path, source / helper_path)
+    (source / helper_path).write_text("raise RuntimeError('candidate helper ran')\n")
     arch = "ppu_15;ppu_10"
     fingerprint = manifest.native_fingerprint(
         source, pytorch_sail_arch=arch, vllm_sail_hg_flags="-O3"
@@ -1768,6 +1809,8 @@ main()
     )
     headers = """
 python() {
+    [[ "$1" == -IS ]] || exit 77
+    shift
     if [[ "$3" == "$TEST_FIRST_DONOR" && "$TEST_FAILURE" =~ ^(extract|copy)$ ]]; then
         "$TEST_PYTHON" "$TEST_INJECTOR" "$@"
     else
@@ -1802,6 +1845,7 @@ git() {
         env={
             **os.environ,
             "ROOT_DIR": str(source),
+            "CI_DIR": str(SCRIPT.parent),
             "WORK_DIR": str(work),
             "VLLM_WHEEL_DIR": str(wheels),
             "VLLM_REF": pin,

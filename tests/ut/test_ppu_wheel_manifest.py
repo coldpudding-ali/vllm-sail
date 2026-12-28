@@ -69,7 +69,7 @@ def make_donor(
 
 
 def make_native_source(directory: Path) -> Path:
-    for relative in manifest.NATIVE_INPUTS:
+    for relative in set(manifest.NATIVE_INPUTS).union(manifest.UPSTREAM_BUILD_INPUTS):
         relative = {
             "cmake": "cmake/fixture.cmake",
             "csrc": "csrc/fixture.hg",
@@ -79,6 +79,45 @@ def make_native_source(directory: Path) -> Path:
         path.write_bytes(f"old {relative}\n".encode())
     (directory / manifest.FINGERPRINT_COMPAT).write_text("{}\n")
     return directory
+
+
+@pytest.mark.parametrize("layout", ["pre-recipe", "tests/ppu/recipes", "partial"])
+def test_trusted_create_handles_older_checkout_layouts(tmp_path, layout):
+    source = make_native_source(tmp_path / "source")
+    (source / "scripts/ci/ppu_build_image.json").unlink()
+    if layout == "pre-recipe":
+        (source / manifest.FINGERPRINT_COMPAT).unlink()
+    else:
+        (source / "scripts/ci/ppu_recipe.py").write_text("# legacy")
+        (source / "tests/ppu/recipes").mkdir(parents=True)
+        if layout != "partial":
+            (source / "tests/ppu/recipes/model.yaml").write_text("legacy")
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    make_wheels(wheels)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-IS",
+            SCRIPT,
+            "create",
+            wheels,
+            "--sail-source",
+            source,
+            "--sail-commit",
+            "a" * 40,
+            "--vllm-commit",
+            "b" * 40,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if layout == "partial":
+        assert result.returncode and "must contain tests/ppu/recipes" in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    data = manifest.verify(wheels, sail_commit="a" * 40, vllm_commit="b" * 40)
+    assert ("recipe_tree_sha256" in data) == (layout != "pre-recipe")
 
 
 def test_preserves_real_wheel_versions_and_verifies_hashes(tmp_path: Path) -> None:
@@ -150,6 +189,13 @@ def test_vllm_fingerprint_tracks_upstream_build_inputs(tmp_path: Path) -> None:
         )
         != original
     )
+    sdk = source / "scripts/ci/ppu_build_image.json"
+    original_sdk = sdk.read_bytes()
+    sdk.write_text("changed SDK config\n")
+    assert (
+        manifest.vllm_build_fingerprint(source, commit=commit, image=image) != original
+    )
+    sdk.write_bytes(original_sdk)
     (source / "requirements/build.txt").write_text("changed build requirements\n")
     assert (
         manifest.vllm_build_fingerprint(source, commit=commit, image=image) != original

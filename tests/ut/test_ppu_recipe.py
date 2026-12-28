@@ -1721,6 +1721,83 @@ def test_validate_rejects_unknown_keys_bad_env_json_and_leaks(tmp_path: Path) ->
     )
 
 
+@pytest.mark.parametrize(
+    "schedule",
+    [
+        None,
+        {"priority": True},
+        {"priority": -1},
+        {"recipe_timeout_minutes": 0},
+        {"recipe_timeout_minutes": 120},
+        {"execution_timeout_minutes": 121},
+        {"queue_timeout_minutes": "210"},
+        {"typo": 1},
+    ],
+)
+def test_invalid_model_sanity_schedule(schedule):
+    policy = yaml.safe_load((POLICY_DIR / "models" / "glm-5.3.yaml").read_text())
+    policy["tiers"]["model_sanity"]["scheduling"] = schedule
+    with pytest.raises(ppu_recipe.ValidationError, match="scheduling"):
+        ppu_recipe.validate_policy_structure(policy, context="fixture")
+
+
+def test_model_sanity_overrides_requires_model_policy_directory(tmp_path, monkeypatch):
+    monkeypatch.setattr(ppu_recipe, "DEFAULT_POLICY_ROOT", tmp_path)
+    with pytest.raises(FileNotFoundError) as exc:
+        ppu_recipe.model_sanity_overrides()
+    assert str(exc.value) == f"Expected model policy directory at {tmp_path / 'models'}"
+
+
+def test_model_sanity_schedules_preserve_explicit_order_and_budgets():
+    keys = ["qwen3.8-27b-810e", "minimax-m3-810e", "minimax-m3.1-flash-810e"]
+    rows = ppu_e2e_select.build_recipe_matrix(
+        ",".join(keys), "model_sanity", hardware="zhenwu_810e"
+    )["include"]
+    assert [row["key"] for row in rows] == keys
+    assert [
+        (
+            row["priority"],
+            row["queue_timeout_minutes"],
+            row["execution_timeout_minutes"],
+            row["recipe_timeout_minutes"],
+        )
+        for row in rows
+    ] == [(0, 210, 120, 110), (1, 120, 210, 195), (1, 120, 210, 195)]
+
+
+@pytest.mark.parametrize("slug", ["minimax-m3-810e", "minimax-m3.1-flash-810e"])
+def test_legacy_candidate_inherits_trusted_schedule_until_it_sets_one(tmp_path, slug):
+    policy = Path(f"tests/ppu/policy/models/{slug}.yaml")
+    doc = yaml.safe_load((ROOT / policy).read_text())
+    tier = doc["tiers"]["model_sanity"]
+    trusted_schedule = tier.pop("scheduling")
+    for path in (doc["recipe"], "tests/ppu/policy/datasets/gsm8k.yaml"):
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / path, tmp_path / path)
+    (tmp_path / policy).parent.mkdir(parents=True)
+
+    def selected():
+        (tmp_path / policy).write_text(yaml.safe_dump(doc))
+        return ppu_e2e_select.build_recipe_matrix(
+            slug, "model_sanity", hardware=None, repo_root=tmp_path
+        )["include"][0]
+
+    legacy = selected()
+    assert {key: legacy[key] for key in trusted_schedule} == trusted_schedule
+    tier["scheduling"] = {"priority": 2}
+    candidate = selected()
+    assert candidate["priority"] == 2
+    assert candidate["recipe_timeout_minutes"] == 110
+    tier["scheduling"] = {
+        "priority": 3,
+        "queue_timeout_minutes": 130,
+        "execution_timeout_minutes": 200,
+        "recipe_timeout_minutes": 180,
+    }
+    candidate = selected()
+    assert {key: candidate[key] for key in tier["scheduling"]} == tier["scheduling"]
+
+
 def test_validate_policy_guardrails_and_redaction_gate(tmp_path: Path) -> None:
     base_pol = yaml.safe_load((POLICY_DIR / "models" / "glm-5.3.yaml").read_text())
 
@@ -2704,6 +2781,9 @@ def test_recipe_workflows_follow_security_and_shell_contracts() -> None:
         == "./.github/workflows/_ppu-recipe-model-sanity.yaml"
     )
     script = CI_DIR / "ppu_e2e_recipe_sanity.sh"
+    entrypoint = script.read_text()
+    assert '--max-devices "${PPU_CI_DEVICE_COUNT}"' in entrypoint
+    assert '--variant "${VARIANT}"' in entrypoint
     res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
 

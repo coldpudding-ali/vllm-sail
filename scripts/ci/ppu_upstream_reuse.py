@@ -165,13 +165,14 @@ def selection(modules, scope, changes, requested=()):
             )
         ) or path in {
             "scripts/ci/ppu_k8s_pod_entrypoint.sh",
-            "scripts/ci/ppu_runtime_container.sh",
+            "scripts/ci/ppu_k8s_recipe_collect.py",
             "scripts/ci/ppu_ci_command.py",
             "scripts/ci/ppu_ci_plan.py",
             "scripts/ci/ppu_ci_deps.sh",
             "scripts/ci/ppu_image_stack.py",
             "scripts/ci/ppu_wheel_manifest.py",
             "scripts/ci/ppu_ci_images.py",
+            "scripts/ci/ppu_build_image.json",
             "scripts/ci/ppu_ci_images.json",
             "scripts/ci/ppu_recipe_default_image.lock.json",
             "scripts/ci/ppu_pr_image.py",

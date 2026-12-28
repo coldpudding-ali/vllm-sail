@@ -13,6 +13,8 @@ from pathlib import Path
 
 import pytest
 
+from scripts.ci import ppu_k8s_dgcache as dgcache
+
 ROOT = Path(__file__).resolve().parents[2]
 ENTRYPOINT = ROOT / "scripts" / "ci" / "ppu_k8s_pod_entrypoint.sh"
 VLLM_SHA = "1" * 40
@@ -288,6 +290,89 @@ def test_k8s_bisect_enforces_m890_capability_and_isolated_workdir(tmp_path, bad_
         assert "outside artifacts_dir" in proc.stderr
 
 
+def _make_kernel(source, name, mtime):
+    kernel = source / name
+    (kernel / "nested").mkdir(parents=True)
+    (kernel / "kernel.bin").write_bytes(b"a" * 4096)
+    (kernel / "nested" / "metadata").write_bytes(b"b" * 4096)
+    os.utime(kernel, (mtime, mtime))
+    return kernel
+
+
+def test_dgcache_publishes_whole_kernels_newest_first_within_budget(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "source"
+    cache = tmp_path / "cache"
+    warm = cache / "warm"
+    warm.mkdir(parents=True)
+    older = _make_kernel(source, "z-old", 100)
+    newer = _make_kernel(source, "a-new", 200)
+    large = _make_kernel(source, "oversize", 300)
+    (large / "kernel.bin").write_bytes(b"x" * 8192)
+    _make_kernel(source, ".scratch", 400)
+    _make_kernel(source, "tmp-kernel", 500)
+    (source / "alias").symlink_to(newer)
+    inventory = dgcache._inventory
+
+    def check_budget(path):
+        assert path != older, "walk continued after budget exhaustion"
+        return inventory(path)
+
+    monkeypatch.setattr(dgcache, "_inventory", check_budget)
+    dgcache.seed(source, cache, budget=8192)
+    assert list(warm.iterdir()) == [warm / newer.name]
+    assert (warm / newer.name / "kernel.bin").read_bytes() == b"a" * 4096
+    assert (warm / newer.name / "nested" / "metadata").read_bytes() == b"b" * 4096
+    assert not (cache / "pending_dir").exists()
+
+
+@pytest.mark.parametrize("failure", ["scandir", "lstat", "copyfile", "mutation"])
+def test_dgcache_discards_changed_kernel_and_continues(tmp_path, monkeypatch, failure):
+    source = tmp_path / "source"
+    cache = tmp_path / "cache"
+    warm = cache / "warm"
+    warm.mkdir(parents=True)
+    good = _make_kernel(source, "stable", 100)
+    bad = _make_kernel(source, "changing", 200)
+    pending = cache / "pending_dir"
+    if failure == "scandir":
+        scandir = os.scandir
+
+        def scan(path):
+            if path == bad:
+                raise PermissionError
+            return scandir(path)
+
+        monkeypatch.setattr(os, "scandir", scan)
+    elif failure == "lstat":
+        lstat = Path.lstat
+
+        def inspect(path):
+            if path == bad / "kernel.bin":
+                raise FileNotFoundError
+            return lstat(path)
+
+        monkeypatch.setattr(Path, "lstat", inspect)
+    else:
+        copyfile = dgcache.shutil.copyfile
+
+        def copy(path, target, **kwargs):
+            copyfile(path, target, **kwargs)
+            if bad in path.parents:
+                assert pending in target.parents
+                assert not (warm / bad.name).exists()
+                if failure == "copyfile":
+                    raise OSError("writer evicted kernel")
+                os.utime(path, (1, 1))
+
+        monkeypatch.setattr(dgcache.shutil, "copyfile", copy)
+
+    dgcache.seed(source, cache, budget=8192)
+    assert list(warm.iterdir()) == [warm / good.name]
+    assert not pending.exists()
+
+
 @pytest.mark.parametrize(
     "mode,inner_script,extra_env",
     [
@@ -307,16 +392,20 @@ def test_k8s_bisect_enforces_m890_capability_and_isolated_workdir(tmp_path, bad_
                 "SAIL_K8S_UPSTREAM_REL": ".ppu-test-upstream-100-1",
             },
         ),
-        (
-            "recipe-sanity",
-            "ppu_e2e_recipe_sanity.sh",
-            {
-                "MODEL_ID": "zai-org/GLM-5",
-                "RECIPE_PATH": "tests/ppu/recipes/glm-5.3.yaml",
-                "POLICY_PATH": "tests/ppu/policy/models/glm-5.3.yaml",
-                "TIER": "fast_sanity",
-                "PPU_CI_QUEUE_S": "12",
-            },
+        *(
+            (
+                "recipe-sanity",
+                "ppu_e2e_recipe_sanity.sh",
+                {
+                    "MODEL_ID": "zai-org/GLM-5",
+                    "RECIPE_PATH": "tests/ppu/recipes/glm-5.3.yaml",
+                    "POLICY_PATH": "tests/ppu/policy/models/glm-5.3.yaml",
+                    "TIER": "fast_sanity",
+                    "PPU_CI_QUEUE_S": "12",
+                    "TEST_CACHE": cache,
+                },
+            )
+            for cache in ("warm", "cold", "timeout")
         ),
         (
             "model-test",
@@ -341,6 +430,8 @@ def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
     ckpt_root.mkdir()
     dg_cache = tmp_path / "dg_cache"
     dg_cache.mkdir()
+    (dg_cache / "warm").write_text("shared")
+    (dg_cache / "alias").symlink_to(dg_cache / "warm")
 
     _write_exec(
         src / "scripts" / "ci" / inner_script,
@@ -351,6 +442,19 @@ def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
         'test "${PPU_CI_SKIP_WHEEL_INSTALL:-}" = "false"\n'
         'test "${VLLM_USE_RUST_FRONTEND:-}" = "0"\n'
         'test "${VLLM_USE_RUST_BENCH:-}" = "0"\n'
+        'if [[ "${TIER:-}" == fast_sanity ]]; then\n'
+        '  test "$DG_CACHE_DIR" = "$DG_JIT_CACHE_DIR"\n'
+        '  test "$DG_CACHE_DIR" != "$PPU_CI_DG_CACHE_DIR"\n'
+        '  test ! -e "$(dirname "$DG_CACHE_DIR")/pending_dir"\n'
+        '  if [[ "$TEST_CACHE" == warm ]]; then\n'
+        '    test "$(cat "$DG_CACHE_DIR/warm")" = shared\n'
+        "  else\n"
+        '    test ! -e "$DG_CACHE_DIR/warm"\n'
+        "  fi\n"
+        '  test ! -L "$DG_CACHE_DIR/alias"\n'
+        '  echo new > "$DG_CACHE_DIR/warm"\n'
+        '  touch "$DG_CACHE_DIR/miss"\n'
+        "fi\n"
         'out_dir="${UT_RESULTS_DIR:-${REUSE_RESULTS_DIR:-${RESULTS_DIR:-$(dirname "${SERVE_LOG}")}}}"\n'
         'mkdir -p "${out_dir}"\n'
         f'printf "mode={mode} cvd=%s vllm=%s sail=%s\\n" '
@@ -375,12 +479,27 @@ def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
         "PPU_CI_HF_HOME": str(hf_home),
         "PPU_CI_REUSE_CHECKPOINT_ROOT": str(ckpt_root),
         "PPU_CI_DG_CACHE_DIR": str(dg_cache),
+        "TMPDIR": str(tmp_path),
         **extra_env,
     }
+    if extra_env.get("TEST_CACHE") == "cold":
+        env["PPU_CI_HF_HOME"] = str(tmp_path / "empty-hf")
+        env["PPU_CI_DG_CACHE_DIR"] = str(tmp_path / "missing")
+    elif extra_env.get("TEST_CACHE") == "timeout":
+        _write_exec(
+            bin_dir / "timeout",
+            '#!/usr/bin/env bash\nmkdir -p "${!#}/pending_dir/kernel"\n'
+            'touch "${!#}/pending_dir/kernel/partial" "$TMPDIR/timed-out"\nexit 124\n',
+        )
     res = subprocess.run(
         ["bash", str(ENTRYPOINT), mode], env=env, capture_output=True, text=True
     )
     assert res.returncode == 0, res.stderr
+    if extra_env.get("TEST_CACHE") == "timeout":
+        assert (tmp_path / "timed-out").exists()
+    assert (dg_cache / "warm").read_text() == "shared"
+    assert not (dg_cache / "miss").exists()
+    assert (Path(env["PPU_CI_HF_HOME"]) / "hub").is_dir()
 
     members = _extract_stdout_bundle(res.stdout)
     expected_key = "reuse/probe.txt" if mode == "upstream-reuse" else "probe.txt"
@@ -509,8 +628,12 @@ fi
 
 
 @pytest.mark.parametrize("external", [False, True])
-@pytest.mark.parametrize("revision", ["a" * 40, "local-ci-20261029"])
-def test_pr_nightly_mounts_are_scoped_or_refused(tmp_path, external, revision):
+@pytest.mark.parametrize(
+    "revision",
+    ["a" * 40, "local-ci-20261029", "local", "local-20260731", "main", "A.B_" * 32],
+)
+@pytest.mark.parametrize("fast", [False, True])
+def test_pr_mounts_are_scoped_or_refused(tmp_path, external, revision, fast):
     script = tmp_path / "entrypoint.sh"
     # Relocate the fixed infrastructure roots for the offline fixture, without
     # offering a workflow input or runtime env override for physical host paths.
@@ -527,6 +650,7 @@ def test_pr_nightly_mounts_are_scoped_or_refused(tmp_path, external, revision):
     env = {
         **os.environ,
         "MODEL_ID": "example/model",
+        "TIER": "fast_sanity" if fast else "model_sanity",
         "ART_NONCE": ART_NONCE,
         "GITHUB_OUTPUT": str(out),
     }
@@ -551,14 +675,15 @@ def test_pr_nightly_mounts_are_scoped_or_refused(tmp_path, external, revision):
         snapshot.symlink_to(checkpoint)
     else:
         snapshot.mkdir()
-    (dataset / "datasets/vision/EvalScope/data/gsm8k/v2/gsm8k").mkdir(parents=True)
+    if not fast:
+        (dataset / "datasets/vision/EvalScope/data/gsm8k/v2/gsm8k").mkdir(parents=True)
     # This would reach the same directory if a revision could contain a path.
     (model / "refs/main").write_text(f"{revision}/.")
     invalid = subprocess.run(
         ["bash", str(script), "recipe-mount-probe"], env=env, capture_output=True
     )
     assert invalid.returncode == 2 and not invalid.stdout
-    (model / "refs/main").write_text(revision)
+    (model / "refs/main").write_bytes(f" \t{revision} \r\n".encode())
     if external:
         snapshot.unlink()
         snapshot.symlink_to(tmp_path)
@@ -591,7 +716,7 @@ def test_pr_nightly_mounts_are_scoped_or_refused(tmp_path, external, revision):
     # The CPU orchestration container has the receipt, but no model NAS.
     dataset.rename(tmp_path / "worker-datasets")
     subprocess.run(
-        ["bash", str(script), "recipe-mounts"],
+        ["bash", str(script), "recipe-fast-mounts" if fast else "recipe-mounts"],
         env={
             **env,
             "PR_CANDIDATE": "true",
@@ -604,9 +729,156 @@ def test_pr_nightly_mounts_are_scoped_or_refused(tmp_path, external, revision):
     mounts = out.read_text().strip().removeprefix("volumes=").split(",")
     hf = dataset / "hf_cache"
     gsm = dataset / "datasets/vision/EvalScope/data/gsm8k/v2/gsm8k"
-    assert mounts[:2] == [f"{hf}:{hf}:ro", f"{gsm}:{gsm}:ro"]
-    assert mounts[2].endswith(":rw")
-    assert mounts[3:] == ([f"{checkpoint}:{checkpoint}:ro"] if external else [])
+    dg = "/nas_aisw/vllmci_dgcache"
+    expected = (
+        [f"{dg}:{dg}:ro", f"{model}:{model}:ro"]
+        if fast
+        else [f"{hf}:{hf}:ro", f"{gsm}:{gsm}:ro", f"{dg}:{dg}:rw"]
+    )
+    if external:
+        expected.append(f"{checkpoint}:{checkpoint}:ro")
+    assert mounts == expected
+
+
+@pytest.mark.parametrize("hardware", ["zhenwu_m890", "zhenwu_810e"])
+def test_pr_fast_sanity_policy_mounts(tmp_path, hardware):
+    from scripts.ci.ppu_e2e_select import build_recipe_matrix
+    from scripts.ci.ppu_recipe import resolve_recipe
+
+    models = build_recipe_matrix("", hardware=hardware, include_all=True)["include"]
+    defaults = build_recipe_matrix("", hardware=hardware, pr_default=True)["include"]
+    assert defaults and all(model in models for model in defaults)
+    dataset = tmp_path.resolve() / "datasets"
+    hub = dataset / "hf_cache/hub"
+    hub.mkdir(parents=True)
+    script = tmp_path / "entrypoint.sh"
+    script.write_text(
+        ENTRYPOINT.read_text().replace("/nas_aisw/datasets", str(dataset))
+    )
+    catalog = ENTRYPOINT.with_name("ppu_recipe_810e_checkpoints.json")
+    script.with_name(catalog.name).write_bytes(catalog.read_bytes())
+    entries = json.loads(catalog.read_text())
+    job = tmp_path / "probe"
+    job.mkdir()
+    dg = "/nas_aisw/vllmci_dgcache"
+    for model in models:
+        model_id = model["model_id"]
+        resolved = resolve_recipe(
+            ROOT / model["recipe_path"],
+            policy_path=ROOT / model["policy_path"],
+            tier="fast_sanity",
+            variant=model["variant"],
+            preset=model.get("preset"),
+        )
+        assert resolved["dummy_weights"] and resolved["resolved_model"] == model_id
+        argv = resolved["argv"]
+        if "--tokenizer" in argv:
+            assert argv[argv.index("--tokenizer") + 1] == model_id
+        if hardware == "zhenwu_810e" and model_id in entries:
+            entry = entries[model_id]
+            relative = (
+                entry.get("path")
+                or f"LLM/{model_id.split('/')[0]}/v1/{entry['checkpoint_name']}"
+            )
+            mount = dataset / "checkpoints" / relative
+            mount.mkdir(parents=True, exist_ok=True)
+            (mount / "config.json").write_text("{}")
+        else:
+            mount = hub / ("models--" + model_id.replace("/", "--"))
+            (mount / "refs").mkdir(parents=True, exist_ok=True)
+            (mount / "refs/main").write_text("a" * 40)
+            (mount / "snapshots" / ("a" * 40)).mkdir(parents=True, exist_ok=True)
+        output = tmp_path / model["key"]
+        env = {
+            **os.environ,
+            "MODEL_ID": model_id,
+            "ART_NONCE": ART_NONCE,
+            "TIER": "fast_sanity",
+            "PR_CANDIDATE": "true",
+            "PPU_CI_RECIPE_HARDWARE": hardware,
+            "MOUNT_JOB_NAME": job.name,
+            "MOUNT_LOG_DIR": str(tmp_path),
+            "GITHUB_OUTPUT": str(output),
+        }
+        receipt = subprocess.check_output(
+            ["bash", script, "recipe-mount-probe"], env=env, text=True
+        )
+        (job / "monitor.log").write_text(f"[worker-0] {receipt}")
+        subprocess.run(["bash", script, "recipe-fast-mounts"], env=env, check=True)
+        assert output.read_text() == f"volumes={dg}:{dg}:ro,{mount}:{mount}:ro\n"
+
+
+def test_fast_sanity_810e_int8_snapshot_diagnostics(tmp_path):
+    dataset = tmp_path.resolve() / "datasets"
+    script = tmp_path / "entrypoint.sh"
+    script.write_text(
+        ENTRYPOINT.read_text().replace("/nas_aisw/datasets", str(dataset))
+    )
+    model = "T-HEAD/DeepSeek-V4-Flash-0731-W8A8-INT8"
+    env = {
+        **os.environ,
+        "MODEL_ID": model,
+        "ART_NONCE": ART_NONCE,
+        "TIER": "fast_sanity",
+        "PPU_CI_RECIPE_HARDWARE": "zhenwu_810e",
+    }
+    cache = dataset / "hf_cache/hub" / ("models--" + model.replace("/", "--"))
+    (cache / "refs").mkdir(parents=True)
+    (cache / "snapshots").mkdir()
+    ref = cache / "refs/main"
+    revision = "local-ci-20261029"
+    checkpoint = dataset / "checkpoints/LLM/T-HEAD/v4" / model.split("/")[1]
+    (cache / "snapshots" / revision).symlink_to(checkpoint)
+    command = ["bash", script, "recipe-mount-probe"]
+
+    def rejected(reason, **overrides):
+        result = subprocess.run(
+            command, env={**env, **overrides}, capture_output=True, text=True
+        )
+        assert result.returncode == 2 and not result.stdout
+        assert reason in result.stderr and str(tmp_path) not in result.stderr
+
+    rejected("Invalid mount probe input", MODEL_ID="../bad")
+    rejected("Invalid mount probe input", ART_NONCE="")
+    rejected("missing or empty")
+    for value in ("", " \t\r\n"):
+        ref.write_text(value)
+        rejected("missing or empty")
+    for value in ("..", "bad..ref", "invalid/ref", "x" * 129, ".hidden", "two words"):
+        ref.write_text(value)
+        rejected("unsupported revision")
+    ref.write_text(revision)
+    rejected("unavailable snapshot")
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "config.json").write_text("{}")
+    receipt = subprocess.check_output(command, env=env, text=True)
+    assert receipt == f"PPU_RECIPE_MOUNT {ART_NONCE} {checkpoint}\n"
+    sibling = cache.with_name("models--other--model")
+    sibling.mkdir()
+    (cache / "snapshots/main").symlink_to(sibling)
+    ref.write_text("main")
+    rejected("Snapshot points outside the selected model cache")
+    ref.write_text(revision)
+    alias = cache.rename(cache.with_name("alias"))
+    cache.symlink_to(alias)
+    rejected("aliased model cache")
+
+
+def test_fast_sanity_trusted_mounts_and_pr_rejection(tmp_path):
+    out = tmp_path / "outputs"
+    env = {**os.environ, "MODEL_ID": "org/model", "GITHUB_OUTPUT": str(out)}
+    command = ["bash", ENTRYPOINT, "recipe-fast-mounts"]
+    subprocess.run(command, env={**env, "PR_CANDIDATE": "false"}, check=True)
+    assert out.read_text() == (
+        "volumes=/nas_aisw/datasets:/nas_aisw/datasets:ro,"
+        "/nas_aisw/vllmci_dgcache:/nas_aisw/vllmci_dgcache:rw\n"
+    )
+    out.unlink()
+    for model in ("org/model", "org/..", "org/name:/host:rw", "org/name\nvolumes=bad"):
+        result = subprocess.run(
+            command, env={**env, "PR_CANDIDATE": "true", "MODEL_ID": model}
+        )
+        assert result.returncode != 0 and not out.exists()
 
 
 @pytest.mark.parametrize(

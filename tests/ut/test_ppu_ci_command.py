@@ -1568,6 +1568,11 @@ def test_stdlib_only_python310_syntax_and_physical_line_budget(filename):
         elif isinstance(node, ast.ImportFrom):
             if filename == "ppu_ci_command.py" and node.module == "scripts.ci":
                 assert [alias.name for alias in node.names] == ["ppu_ci_plan"]
+            elif (
+                filename == "ppu_ci_command.py"
+                and node.module == "scripts.ci.ppu_wheel_manifest"
+            ):
+                assert [alias.name for alias in node.names] == ["NATIVE_INPUTS"]
             else:
                 assert node.module.split(".")[0] in sys.stdlib_module_names
 
@@ -2468,6 +2473,8 @@ def test_preview_rejects_stale_incomplete_or_untrusted_evidence(case):
         (".github/workflows/ppu-build-and-test.yaml", ""),
         (".github/workflows/_ppu-build.yaml", ""),
         ("scripts/ci/ppu_k8s_pod_entrypoint.sh", ""),
+        ("scripts/ci/ppu_k8s_recipe_collect.py", ""),
+        ("scripts/ci/ppu_ci_images.py", ""),
         ("scripts/ci/ppu_ci_command.py", ""),
     ],
 )
@@ -2529,8 +2536,10 @@ def test_ci_reuse_files_cover_controller_and_reachable_reusable_workflows():
     "path",
     [
         ".github/workflows/_ppu-upstream-reuse.yaml",
+        "scripts/ci/build_ppu_wheels.sh",
+        "scripts/ci/ppu_k8s_dgcache.py",
         "scripts/ci/ppu_upstream_reuse.sh",
-        "scripts/ci/ppu_runtime_container.sh",
+        "scripts/ci/ppu_k8s_pod_entrypoint.sh",
         "scripts/ci/ppu_image_stack.py",
         "scripts/ci/ppu_ci_deps.sh",
         "scripts/ci/ppu_upstream_reuse.py",
@@ -2982,6 +2991,7 @@ def donor_artifact(
         "upstream_only_with_history",
         "upstream_only_nightly_reused",
         "upstream_pin_mismatch",
+        "upstream_sdk_mismatch",
     ],
 )
 def test_shared_selector_prioritizes_nightly_then_cold_history(
@@ -3057,13 +3067,17 @@ def test_shared_selector_prioritizes_nightly_then_cold_history(
             "scripts/ci/ppu_ci_images.py",
             *UPSTREAM_BUILD_INPUTS,
         )
+        changed_input = {
+            "upstream_pin_mismatch": pin,
+            "upstream_sdk_mismatch": "scripts/ci/ppu_build_image.json",
+        }.get(nightly_result)
         base.extend(tree_entry(path) for path in (pin, *extra_inputs))
         candidate_files = [
             tree_entry("csrc/kernel.cu", oid=CHANGED),
-            tree_entry(
-                pin, oid=CHANGED if nightly_result.endswith("mismatch") else BLOB
+            *(
+                tree_entry(path, oid=CHANGED if path == changed_input else BLOB)
+                for path in (pin, *extra_inputs)
             ),
-            *(tree_entry(path) for path in extra_inputs),
         ]
     add_tree(
         gh, newer_source, tree_payload([tree_entry("csrc/kernel.cu", oid=CHANGED)])
@@ -3111,7 +3125,11 @@ def test_shared_selector_prioritizes_nightly_then_cold_history(
         expected = {"upstream": (555, SHA)}
     elif historical_upstream_only:
         expected = {1: (553, OLD), "upstream": (555, SHA)}
-    elif nightly_result in {"upstream_pin_mismatch", "upstream_only_nightly_reused"}:
+    elif nightly_result in {
+        "upstream_pin_mismatch",
+        "upstream_sdk_mismatch",
+        "upstream_only_nightly_reused",
+    }:
         expected = {}
     else:
         expected = {1: (553, OLD)}
@@ -3369,6 +3387,11 @@ def nightly_setup(body, permission_value="write"):
     "body, expected_case_id",
     [
         ("/ci run nightly deepseek-v4-mxfp4-dp-ep", "deepseek-v4-mxfp4-dp-ep"),
+        ("/ci run nightly qwen3.8-27b-810e", "qwen3.8-27b-810e"),
+        (
+            "/ci run nightly deepseek-v4-flash-810e glm-5.3",
+            "deepseek-v4-flash-810e,glm-5.3",
+        ),
         ("/ci run nightly all", "all"),
         (
             "/ci run nightly glm-5.3,deepseek-v4-flash",
@@ -3404,6 +3427,9 @@ def test_nightly_command_dispatches_exact_cases_and_head_without_formal_status(
     [
         ("/ci nightly", "read", "/ci run nightly <case[,case...]|all>"),
         ("/ci run nightly", "read", "List of available Nightly cases"),
+        ("/ci run nightly", "read", "M890 only"),
+        ("/ci run nightly", "read", "/ci run nightly qwen3.8-27b-810e"),
+        ("/ci run nightly all,qwen3.8-27b-810e", "write", "Cannot combine"),
         ("/ci run nightly all,glm-5.3", "write", "Cannot combine"),
         ("/ci run nightly glm-5.3,glm-5.3", "write", "Duplicate"),
         ("/ci run nightly glm-5.3,", "write", "Use `/ci run nightly"),
@@ -3697,6 +3723,7 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
 
     for case, attempt, status, reason, score, micro in (
         ("minimax-m3", 1, "pass", "not_applicable", 0.91, "pass"),
+        ("qwen3.8-27b-810e", 1, "pass", "not_applicable", 0.92, "pass"),
         ("glm-5.3", 1, "fail", "server_startup_failed", None, None),
         ("glm-5.3", 2, "pass", "not_applicable", 0.93, "pass"),
         ("deepseek-v4-flash", 1, "fail", "gsm8k_gate_failed", 0.50, None),
@@ -3718,9 +3745,9 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
             )
         )
 
-    def job(case, attempt, conclusion):
+    def job(case, attempt, conclusion, hardware="zhenwu_m890"):
         return {
-            "name": f"PR Nightly Recipe / Model sanity & micro-E2E {case}",
+            "name": f"PR Nightly Recipe ({hardware}) / Model sanity & micro-E2E {case}",
             "started_at": f"2026-01-01T0{attempt}:00:00Z",
             "completed_at": f"2026-01-01T0{attempt}:10:00Z",
             "conclusion": conclusion,
@@ -3783,6 +3810,17 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
     deepseek_failed = job("deepseek-v4-flash", 1, "failure")
     setup_failed = job("deepseek-v4-flash", 2, "failure")
     flash = job("glm-5.3-flash", 1, "success")
+
+    qwen = job("qwen3.8-27b-810e", 1, "success", "zhenwu_810e")
+    body = report(
+        "qwen3.8-27b-810e,glm-5.3",
+        "success",
+        [glm_failed, qwen],
+        [glm_passed, qwen],
+    )
+    assert "(2/2 passed)" in body
+    assert "| `qwen3.8-27b-810e` | recipe | pass | 92.00% (1319) | pass | — |" in body
+    assert body.index("| `qwen3.8-27b-810e`") < body.index("| `glm-5.3`")
 
     # Attempt 1 reads its summary without querying the jobs API.
     assert "- GSM8K: 91.00% (1319 samples)" in report(
@@ -4168,8 +4206,21 @@ def test_skip_ppu_constants_synced_with_selector_neutral_companion_set():
     from scripts.ci import ppu_e2e_select
 
     mod = module()
-    assert mod.SKIP_PPU_FILES <= ppu_e2e_select.NEUTRAL_COMPANION_FILES
-    assert set(mod.SKIP_PPU_PREFIXES) <= set(ppu_e2e_select.NEUTRAL_COMPANION_PREFIXES)
+    neutral = ppu_e2e_select._is_neutral_companion
+    assert all(neutral(path) for path in mod.SKIP_PPU_FILES)
+    assert all(neutral(prefix + "x") for prefix in mod.SKIP_PPU_PREFIXES)
+    assert neutral("tests/ut/test_unlisted.py")
+    assert not mod.plan.skip_ppu(["tests/ut/test_unlisted.py"])
+    assert not neutral("vllm_sail/platform.py")
+    assert "scripts/ci/ppu_ci_pyyaml.sh" in mod.CI_REUSE_FILES
+    assert "scripts/ci/ppu_build_image.json" in mod.REUSE_LAUNCHERS
+    assert "scripts/ci/ppu_build_image.json" in mod.CI_REUSE_FILES
+    for helper in (
+        "scripts/ci/ppu_k8s_recipe_collect.py",
+        "scripts/ci/ppu_ci_images.py",
+    ):
+        assert helper in mod.REUSE_LAUNCHERS
+        assert helper in mod.CI_REUSE_FILES
 
 
 @pytest.mark.parametrize("mode", ["validate", "report"])

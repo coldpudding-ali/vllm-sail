@@ -14,7 +14,7 @@ import yaml
 from scripts.ci.ppu_ci_command import Rejected
 from scripts.ci.ppu_ci_command import main as ci_main
 from scripts.ci.ppu_e2e_select import build_recipe_matrix
-from scripts.ci.ppu_pr_nightly import NightlyController, resolve_cases
+from scripts.ci.ppu_pr_nightly import NightlyController, recipe_lanes, resolve_cases
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -46,11 +46,12 @@ def test_resolves_multiple_recipe_cases_in_request_order():
     )
 
 
-def test_resolves_all_cases_as_recipe_only_like_scheduled_nightly():
+def test_all_selects_only_m890_even_when_810e_policies_are_available():
     recipe_cases, recipe_matrix = resolve_cases(ROOT, "all", True)
-    expected_recipe = build_recipe_matrix("", "model_sanity")
+    expected_recipe = build_recipe_matrix("", "model_sanity", hardware="zhenwu_m890")
     assert recipe_matrix == expected_recipe
     assert recipe_cases == [row["key"] for row in expected_recipe["include"]]
+    assert {row["hardware"] for row in recipe_matrix["include"]} == {"zhenwu_m890"}
 
 
 def test_resolves_all_cases_rejected_when_recipes_disabled():
@@ -75,13 +76,34 @@ def test_invalid_or_disabled_case_never_reaches_build(case, enabled, error):
         resolve_cases(ROOT, case, enabled)
 
 
-def test_case_resolution_reads_the_candidate_instead_of_the_controller_checkout(
-    tmp_path,
-):
+def test_trusted_selector_accepts_only_retired_metadata_on_older_candidates(tmp_path):
+    policy = Path("tests/ppu/policy/models/glm-5.3.yaml")
+    doc = yaml.safe_load((ROOT / policy).read_text())
+    for path in (doc["recipe"], "tests/ppu/policy/datasets/gsm8k.yaml"):
+        target = tmp_path / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / path, target)
+    path = tmp_path / policy
+    path.parent.mkdir(parents=True)
+    doc["replaces_legacy_cases"] = ["glm-5.3-mxfp4-tp4"]
+    path.write_text(yaml.safe_dump(doc))
+
+    expected = resolve_cases(ROOT, "glm-5.3", True)
+    assert resolve_cases(tmp_path, "glm-5.3", True) == expected
+    assert resolve_cases(tmp_path, "all", True) == expected
+    assert yaml.safe_load(path.read_text()) == doc
+
+    doc["unknown_policy_key"] = True
+    path.write_text(yaml.safe_dump(doc))
+    with pytest.raises(Rejected, match="Recipe policy selection failed"):
+        resolve_cases(tmp_path, "glm-5.3", True)
+
+
+def test_trusted_selector_reads_new_policies_without_executing_candidate_code(tmp_path):
     selector_dir = tmp_path / "scripts/ci"
     selector_dir.mkdir(parents=True)
     for filename in ("ppu_e2e_select.py", "ppu_recipe.py"):
-        shutil.copy(ROOT / "scripts/ci" / filename, selector_dir)
+        (selector_dir / filename).write_text('raise SystemExit("untrusted code")\n')
     shutil.copytree(ROOT / "tests/ppu", tmp_path / "tests/ppu")
     shutil.copytree(ROOT / "recipes", tmp_path / "recipes")
     policy_dir = tmp_path / "tests/ppu/policy/models"
@@ -96,6 +118,11 @@ def test_case_resolution_reads_the_candidate_instead_of_the_controller_checkout(
     recipe_cases, matrix = resolve_cases(tmp_path, "new-pr-policy,new-pr-case", True)
     assert recipe_cases == ["new-pr-policy", "new-pr-case"]
     assert [row["key"] for row in matrix["include"]] == recipe_cases
+    assert "new-pr-policy" in resolve_cases(tmp_path, "all", True)[0]
+    shutil.copy(policy_dir / "qwen3.8-27b-810e.yaml", policy_dir / "new-board.yaml")
+    _, matrix = resolve_cases(tmp_path, "new-board", True)
+    assert recipe_lanes(matrix)["include"][0]["hardware"] == "zhenwu_810e"
+    assert "new-board" not in resolve_cases(tmp_path, "all", True)[0]
 
 
 @pytest.mark.parametrize(
@@ -111,7 +138,7 @@ def test_case_resolution_reads_the_candidate_instead_of_the_controller_checkout(
 )
 def test_explicit_selection_requires_exact_candidate_matrix(monkeypatch, selected):
     monkeypatch.setattr(
-        "scripts.ci.ppu_pr_nightly._run_candidate_recipe_select",
+        "scripts.ci.ppu_pr_nightly._run_trusted_recipe_select",
         lambda source, models: selected,
     )
     with pytest.raises(Rejected, match="Expected exact Recipe model sanity cases"):
@@ -126,12 +153,13 @@ def test_explicit_selection_requires_exact_candidate_matrix(monkeypatch, selecte
         ([{}], "Invalid"),
         ([{"key": "../escape"}], "Invalid"),
         ([{"key": "missing-policy"}], "Invalid"),
-        ([{"key": "glm-5.3"}, {"key": "glm-5.3"}], "Invalid"),
+        ([{"key": "glm-5.3", "hardware": "zhenwu_m890"}] * 2, "Invalid"),
+        ([{"key": "qwen3.8-27b-810e", "hardware": "zhenwu_810e"}], "M890"),
     ],
 )
 def test_all_selection_rejects_invalid_candidate_matrix(monkeypatch, selected, error):
     monkeypatch.setattr(
-        "scripts.ci.ppu_pr_nightly._run_candidate_recipe_select",
+        "scripts.ci.ppu_pr_nightly._run_trusted_recipe_select",
         lambda source, models: selected,
     )
     with pytest.raises(Rejected, match=error):
@@ -142,12 +170,15 @@ def test_all_selection_rejects_invalid_candidate_matrix(monkeypatch, selected, e
 @pytest.mark.parametrize(
     "output,exit_code", [("not-json", 0), ("{}", 0), ('{"include": []}', 1)]
 )
-def test_candidate_selector_failure_has_no_legacy_fallback(
-    tmp_path, case_spec, output, exit_code
+def test_trusted_selector_failure_has_no_legacy_fallback(
+    monkeypatch, tmp_path, case_spec, output, exit_code
 ):
-    selector = tmp_path / "scripts/ci/ppu_e2e_select.py"
-    selector.parent.mkdir(parents=True)
-    selector.write_text(f"print({output!r})\nraise SystemExit({exit_code})\n")
+    def run(args, **kwargs):
+        assert args[1:4] == ["-I", "-B", str(ROOT / "scripts/ci/ppu_e2e_select.py")]
+        assert args[args.index("--repo-root") + 1] == str(tmp_path)
+        return subprocess.CompletedProcess(args, exit_code, stdout=output)
+
+    monkeypatch.setattr(subprocess, "run", run)
     policy = tmp_path / "tests/ppu/policy/models/glm-5.3.yaml"
     policy.parent.mkdir(parents=True)
     policy.write_text("{}\n")
@@ -155,7 +186,19 @@ def test_candidate_selector_failure_has_no_legacy_fallback(
         resolve_cases(tmp_path, case_spec, True)
 
 
-def test_select_cli_emits_only_recipe_outputs():
+@pytest.mark.parametrize(
+    "spec,boards",
+    [
+        ("all", ["zhenwu_m890"]),
+        ("glm-5.3", ["zhenwu_m890"]),
+        ("qwen3.8-27b-810e", ["zhenwu_810e"]),
+        (
+            "qwen3.8-27b-810e,glm-5.3,deepseek-v4-flash-810e",
+            ["zhenwu_m890", "zhenwu_810e"],
+        ),
+    ],
+)
+def test_select_cli_groups_exact_matrices_and_keeps_report_order(spec, boards):
     result = subprocess.run(
         [
             sys.executable,
@@ -163,7 +206,7 @@ def test_select_cli_emits_only_recipe_outputs():
             "scripts.ci.ppu_pr_nightly",
             "select",
             str(ROOT),
-            "glm-5.3",
+            spec,
             "true",
         ],
         cwd=ROOT,
@@ -172,23 +215,51 @@ def test_select_cli_emits_only_recipe_outputs():
     )
     assert result.returncode == 0, result.stderr
     outputs = dict(line.split("=", 1) for line in result.stdout.splitlines())
-    assert set(outputs) == {"recipe_models", "recipe_matrix"}
-    assert outputs["recipe_models"] == "glm-5.3"
-    assert json.loads(outputs["recipe_matrix"]) == build_recipe_matrix(
-        "glm-5.3", "model_sanity"
-    )
+    assert set(outputs) == {"recipe_models", "recipe_lanes"}
+    lanes = json.loads(outputs["recipe_lanes"])["include"]
+    assert [lane["hardware"] for lane in lanes] == boards
+    expected = build_recipe_matrix(
+        "" if spec == "all" else spec,
+        "model_sanity",
+        hardware="zhenwu_m890" if spec == "all" else None,
+    )["include"]
+    assert outputs["recipe_models"].split(",") == [row["key"] for row in expected]
+    for lane in lanes:
+        rows = [row for row in expected if row["hardware"] == lane["hardware"]]
+        assert lane["models"].split(",") == [row["key"] for row in rows]
+        assert json.loads(lane["selected_matrix"]) == {"include": rows}
+
+
+def test_pr_nightly_rejects_unsupported_hardware():
+    with pytest.raises(Rejected, match="Unsupported Nightly hardware"):
+        recipe_lanes({"include": [{"key": "new-model", "hardware": "unknown"}]})
 
 
 @pytest.mark.parametrize(
     "scope",
-    ["single", "multiple", "extra", "wrong_order", "duplicate", "scheduled"],
+    [
+        "single",
+        "multiple",
+        "extra",
+        "wrong_order",
+        "duplicate",
+        "scheduled",
+        "810e",
+        "wrong_board",
+    ],
 )
 def test_device_matrix_uses_the_exact_selected_cases(tmp_path, scope):
     two_models = "glm-5.3,deepseek-v4-flash"
     two_cases = build_recipe_matrix(two_models, "model_sanity")
     _, single_case = resolve_cases(ROOT, "glm-5.3", True)
     swapped = build_recipe_matrix("deepseek-v4-flash,glm-5.3", "model_sanity")
+    board_case = "deepseek-v4-flash-810e"
+    board_matrix = build_recipe_matrix(
+        board_case, "model_sanity", hardware="zhenwu_810e"
+    )
     values = {
+        "810e": (board_case, json.dumps(board_matrix), board_matrix),
+        "wrong_board": (board_case, json.dumps(board_matrix), None),
         "single": ("glm-5.3", json.dumps(single_case), single_case),
         "multiple": (two_models, json.dumps(two_cases), two_cases),
         "extra": ("glm-5.3", json.dumps(two_cases), None),
@@ -212,6 +283,7 @@ def test_device_matrix_uses_the_exact_selected_cases(tmp_path, scope):
     env = {
         **os.environ,
         "MODELS": requested_models,
+        "HARDWARE": "zhenwu_810e" if scope == "810e" else "zhenwu_m890",
         "TIER": "model_sanity",
         "PR_MODE": "false",
         "GITHUB_RUN_ID": "10",
@@ -260,7 +332,7 @@ def test_pr_nightly_workflow_pins_same_head_recipe_only_and_keeps_ci_status_sepa
         "image_digest": "${{ steps.image.outputs.image_digest }}",
         "image_outcome": "${{ steps.image.outcome }}",
         "recipe_models": "${{ steps.select.outputs.recipe_models }}",
-        "recipe_matrix": "${{ steps.select.outputs.recipe_matrix }}",
+        "recipe_lanes": "${{ steps.select.outputs.recipe_lanes }}",
     }
     assert jobs["select"]["steps"][2]["with"] == {
         "ref": "${{ inputs.head_sha }}",
@@ -274,15 +346,21 @@ def test_pr_nightly_workflow_pins_same_head_recipe_only_and_keeps_ci_status_sepa
     assert "needs.select.result == 'success'" in jobs["recipe"]["if"]
     assert "needs.build.result == 'success'" in jobs["recipe"]["if"]
     assert "needs.select.outputs.recipe_models != ''" in jobs["recipe"]["if"]
-    assert "needs.select.outputs.recipe_matrix != ''" in jobs["recipe"]["if"]
+    assert "needs.select.outputs.recipe_lanes != ''" in jobs["recipe"]["if"]
+    assert jobs["recipe"]["uses"] == "./.github/workflows/_ppu-recipe-model-sanity.yaml"
+    assert jobs["recipe"]["strategy"] == {
+        "fail-fast": False,
+        "matrix": "${{ fromJSON(needs.select.outputs.recipe_lanes) }}",
+    }
     assert jobs["recipe"]["with"] == {
         "pr_mode": False,
         "image_digest": "${{ needs.select.outputs.image_digest }}",
         "pr_head_sha": "${{ inputs.head_sha }}",
         "wheel_source_sha": "${{ inputs.head_sha }}",
         "build_run_id": "${{ github.run_id }}",
-        "models": "${{ needs.select.outputs.recipe_models }}",
-        "selected_matrix": "${{ needs.select.outputs.recipe_matrix }}",
+        "hardware": "${{ matrix.hardware }}",
+        "models": "${{ matrix.models }}",
+        "selected_matrix": "${{ matrix.selected_matrix }}",
     }
     assert jobs["report"]["needs"] == ["validate", "select", "build", "recipe"]
     assert "needs.validate.result == 'success'" in jobs["report"]["if"]
@@ -399,15 +477,19 @@ def test_recipe_sanity_isolates_actions_env_and_sanitizes_diagnostics(tmp_path):
     for raw_diag, expected_reason in (
         ("SYNTHETIC_TOKEN /private/model.log", "unknown"),
         ("gsm8k_gate_failed", "gsm8k_gate_failed"),
+        ("private_retention_failed", "unknown"),
+        ("light_perf_measurement_failed", "unknown"),
     ):
-        diag_dir = tmp_path / f"diag-{expected_reason}"
+        diag_dir = tmp_path / f"diag-{raw_diag.split()[0]}"
         (diag_dir / "scripts/ci").mkdir(parents=True)
         (diag_dir / "scripts/ci/ppu_recipe_diagnostics.py").write_text(
-            f"print({raw_diag!r})\n"
+            (ROOT / "scripts/ci/ppu_recipe_diagnostics.py").read_text()
+            + "\nprint('SYNTHETIC_TOKEN /private/model.log')\n"
+            + f"def failure_reason(source, tier): return {raw_diag!r}\n"
         )
-        public_dir = tmp_path / f"public-{expected_reason}"
+        public_dir = diag_dir / "public"
         public_dir.mkdir()
-        step_summary = tmp_path / f"summary-{expected_reason}.md"
+        step_summary = diag_dir / "summary.md"
         pub = subprocess.run(
             ["bash", "-e", "-o", "pipefail", "-c", publish_step["run"]],
             env={
@@ -438,128 +520,6 @@ def test_recipe_sanity_isolates_actions_env_and_sanitizes_diagnostics(tmp_path):
         assert "/private/model.log" not in (
             pub.stdout + pub.stderr + public_json + summary_md
         )
-
-
-def test_trusted_runtime_container_never_executes_candidate_runtime_image_on_host(
-    tmp_path,
-):
-    # Set up trusted checkout with the real ppu_runtime_container.sh and a
-    # recording trusted ppu_runtime_image.sh.
-    trusted_dir = tmp_path / "trusted"
-    (trusted_dir / "scripts/ci").mkdir(parents=True)
-    shutil.copy(
-        ROOT / "scripts/ci/ppu_runtime_container.sh",
-        trusted_dir / "scripts/ci/ppu_runtime_container.sh",
-    )
-    trusted_marker = tmp_path / "trusted-image-called"
-    image_id = "sha256:" + "1" * 64
-    (trusted_dir / "scripts/ci/ppu_runtime_image.sh").write_text(
-        f"#!/usr/bin/env bash\n"
-        f"echo trusted > {str(trusted_marker)!r}\n"
-        f"printf '%s\\n' {image_id!r}\n"
-    )
-
-    # Set up a separate candidate git repo with a hostile ppu_runtime_image.sh.
-    candidate_dir = tmp_path / "candidate"
-    (candidate_dir / ".github").mkdir(parents=True)
-    (candidate_dir / "scripts/ci").mkdir(parents=True)
-    (candidate_dir / ".github/vllm-main-verified.commit").write_text("a" * 40 + "\n")
-    candidate_marker = tmp_path / "candidate-image-executed"
-    (candidate_dir / "scripts/ci/ppu_runtime_image.sh").write_text(
-        f"#!/usr/bin/env bash\necho hostile > {str(candidate_marker)!r}\nexit 99\n"
-    )
-    subprocess.run(["git", "init", str(candidate_dir)], check=True, capture_output=True)
-    subprocess.run(
-        ["git", "-C", str(candidate_dir), "config", "user.name", "Test"],
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(candidate_dir), "config", "user.email", "test@example.com"],
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(candidate_dir), "add", "."], check=True, capture_output=True
-    )
-    subprocess.run(
-        ["git", "-C", str(candidate_dir), "commit", "-m", "candidate"],
-        check=True,
-        capture_output=True,
-    )
-    candidate_sha = subprocess.check_output(
-        ["git", "-C", str(candidate_dir), "rev-parse", "HEAD"], text=True
-    ).strip()
-
-    # Set up minimal offline cache, wheels, artifacts, and stub flock/docker.
-    wheels_dir = tmp_path / "wheels"
-    wheels_dir.mkdir()
-    artifacts_dir = tmp_path / "artifacts"
-    artifacts_dir.mkdir()
-    hf_home = tmp_path / "hf_home"
-    snapshot = hf_home / "hub/models--test--model/snapshots/rev1"
-    snapshot.mkdir(parents=True)
-    refs_dir = hf_home / "hub/models--test--model/refs"
-    refs_dir.mkdir(parents=True)
-    (refs_dir / "main").write_text("rev1\n")
-    dg_cache = tmp_path / "dg_cache"
-    dg_cache.mkdir()
-    gsm8k = tmp_path / "gsm8k"
-    gsm8k.mkdir()
-
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    (fake_bin / "flock").write_text("#!/usr/bin/env bash\nexit 0\n")
-    (fake_bin / "flock").chmod(0o755)
-    docker_log = tmp_path / "docker.log"
-    (fake_bin / "docker").write_text(
-        f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> {str(docker_log)!r}\nexit 0\n"
-    )
-    (fake_bin / "docker").chmod(0o755)
-
-    result = subprocess.run(
-        [
-            "bash",
-            str(trusted_dir / "scripts/ci/ppu_runtime_container.sh"),
-            "recipe-sanity",
-        ],
-        env={
-            **os.environ,
-            "PATH": os.pathsep.join((str(fake_bin), os.environ["PATH"])),
-            "TRUSTED_CI_DIR": str(trusted_dir),
-            "PPU_CI_SOURCE_DIR": str(candidate_dir),
-            "PPU_CI_SOURCE_SHA": candidate_sha,
-            "PPU_CI_WHEEL_SOURCE_SHA": candidate_sha,
-            "PPU_CI_WHEELS_DIR": str(wheels_dir),
-            "PPU_CI_ARTIFACT_DIR": str(artifacts_dir),
-            "PPU_CI_DEVICE_COUNT": "1",
-            "PPU_CI_REQUIRE_PR_ARTIFACT": "false",
-            "PPU_CI_HF_HOME": str(hf_home),
-            "PPU_CI_DG_CACHE_DIR": str(dg_cache),
-            "GSM8K_DATASET_PATH": str(gsm8k),
-            "MODEL_ID": "test/model",
-            "RECIPE_PATH": "recipes/models/test.yaml",
-            "POLICY_PATH": "tests/ppu/policy/models/test.yaml",
-            "TIER": "model_sanity",
-            "PRESET": "",
-            "PPU_CI_QUEUE_S": "0",
-            "GITHUB_RUN_ID": "900",
-            "GITHUB_RUN_ATTEMPT": "1",
-            "ACTIONS_RUNTIME_TOKEN": "synthetic-actions-token",
-            "GITHUB_OUTPUT": str(tmp_path / "gh-output"),
-        },
-        capture_output=True,
-        text=True,
-    )
-    assert not candidate_marker.exists(), (
-        "Candidate ppu_runtime_image.sh must never execute on the host"
-    )
-    assert result.returncode == 0, result.stderr
-    assert trusted_marker.is_file()
-    assert (artifacts_dir / "runtime-image-id.txt").read_text().strip() == image_id
-    assert f"source={candidate_dir.resolve()},target=/source,readonly" in (
-        docker_log.read_text()
-    )
 
 
 def test_resolves_qwen38_flash_next_recipes_and_rejects_retired_legacy() -> None:

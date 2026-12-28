@@ -11,6 +11,7 @@ on:
       - "recipes/**"
       - "tests/ppu/**"
       - "tests/e2e/models/**"
+      - "scripts/ci/ppu_ci_pyyaml.sh"
       - "scripts/ci/ppu_recipe.py"
       - "scripts/ci/ppu_e2e_select.py"
       - "scripts/ci/public_docs.py"
@@ -45,34 +46,7 @@ jobs:
           persist-credentials: false
 
       - name: Install PyYAML
-        run: |
-          set -euo pipefail
-          if ! python3 -I -c 'import yaml' >/dev/null 2>&1; then
-            if python3 -m pip --version >/dev/null 2>&1; then
-              elevate=()
-              if (( EUID != 0 )); then elevate=(/usr/bin/sudo -n -H); fi
-              (cd / && "${elevate[@]}" python3 -m pip install --quiet --no-cache-dir --break-system-packages PyYAML==6.0.3)
-            else
-              apt_prefix=()
-              if (( EUID != 0 )); then apt_prefix=(/usr/bin/sudo -n); fi
-              (
-                cd / &&
-                (
-                  "${apt_prefix[@]}" env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update -qq ||
-                  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                    "${apt_prefix[@]}" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update -qq
-                ) &&
-                (
-                  "${apt_prefix[@]}" env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends python3-yaml ||
-                  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                    "${apt_prefix[@]}" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends python3-yaml
-                )
-              )
-            fi
-          fi
-          python3 -I -c 'import yaml'
+        run: bash scripts/ci/ppu_ci_pyyaml.sh
 
       - name: Validate PPU recipes and render Resolved Command Diff
         env:

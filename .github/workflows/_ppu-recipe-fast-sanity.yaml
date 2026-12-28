@@ -76,6 +76,19 @@ jobs:
               core.setFailed('PPU CI requires cache-mode: none');
             }
 
+      # The selected revision can predate the bootstrap helper.
+      - name: Check out selector bootstrap
+        id: bootstrap-checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/ci/ppu_ci_pyyaml.sh
+          sparse-checkout-cone-mode: false
+          path: .ppu-bootstrap
+          persist-credentials: false
+      - name: Install Recipe selector dependency
+        run: bash .ppu-bootstrap/scripts/ci/ppu_ci_pyyaml.sh
+
       - name: Check out vLLM SAIL
         uses: actions/checkout@v4
         with:
@@ -111,32 +124,6 @@ jobs:
             extra_args+=(--pr-default)
           fi
           set -euo pipefail
-          if ! python3 -I -c 'import yaml' >/dev/null 2>&1; then
-            if python3 -m pip --version >/dev/null 2>&1; then
-              elevate=()
-              if (( EUID != 0 )); then elevate=(/usr/bin/sudo -n -H); fi
-              (cd / && "${elevate[@]}" python3 -m pip install --quiet --no-cache-dir --break-system-packages PyYAML==6.0.3)
-            else
-              apt_prefix=()
-              if (( EUID != 0 )); then apt_prefix=(/usr/bin/sudo -n); fi
-              (
-                cd / &&
-                (
-                  "${apt_prefix[@]}" env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update -qq ||
-                  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                    "${apt_prefix[@]}" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update -qq
-                ) &&
-                (
-                  "${apt_prefix[@]}" env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends python3-yaml ||
-                  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                    "${apt_prefix[@]}" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends python3-yaml
-                )
-              )
-            fi
-          fi
-          python3 -I -c 'import yaml'
           python3 scripts/ci/ppu_e2e_select.py --recipes "${MODELS}" "${TIER}" --hardware "${HARDWARE:-zhenwu_m890}" ${extra_args[@]+"${extra_args[@]}"} >> "$GITHUB_OUTPUT"
           printf 'ready_epoch=%s\n' "$(date +%s)" >> "$GITHUB_OUTPUT"
 
@@ -192,13 +179,18 @@ jobs:
           [[ "${art_nonce}" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::Failed to generate artifact nonce"; exit 1; }
           echo "::add-mask::${log_dir}"
           echo "::add-mask::${art_nonce}"
+          if [[ "$PR_MODE" == true ]]; then
+            mount_log_dir="$(mktemp -d "${log_dir%/*}/ppu-k8s-mount-log-XXXXXX")"
+            printf '::add-mask::%s\n' /nas_aisw/datasets
+            echo "::add-mask::${mount_log_dir}"
+            chmod 0700 "$mount_log_dir"
+            printf 'mount_log_dir=%s\n' "$mount_log_dir" >> "$GITHUB_OUTPUT"
+          fi
 
           artifacts="$(mktemp -d "${RUNNER_TEMP}/ppu-recipe-artifacts.XXXXXX")"
           public="$(mktemp -d "${RUNNER_TEMP}/ppu-recipe-public.XXXXXX")"
           source_rel=".ppu-recipe-source-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           source="${GITHUB_WORKSPACE}/${source_rel}"
-          trusted_rel=".ppu-recipe-trusted-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          trusted="${GITHUB_WORKSPACE}/${trusted_rel}"
           trusted_host_rel=".ppu-recipe-trusted-host-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           trusted_host="${GITHUB_WORKSPACE}/${trusted_host_rel}"
           wheels_rel=".ppu-recipe-wheels-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -211,8 +203,6 @@ jobs:
             printf 'public=%s\n' "$public"
             printf 'source_rel=%s\n' "$source_rel"
             printf 'source=%s\n' "$source"
-            printf 'trusted_rel=%s\n' "$trusted_rel"
-            printf 'trusted=%s\n' "$trusted"
             printf 'trusted_host_rel=%s\n' "$trusted_host_rel"
             printf 'trusted_host=%s\n' "$trusted_host"
             printf 'wheels_rel=%s\n' "$wheels_rel"
@@ -228,6 +218,69 @@ jobs:
               core.setFailed('PPU CI requires cache-mode: none');
             }
 
+      - name: Check out trusted host CI scripts
+        id: host-checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          github-server-url: https://github.com
+          ref: ${{ github.event_name == 'pull_request' && format('refs/heads/{0}', github.event.repository.default_branch) || github.sha }}
+          sparse-checkout: scripts/ci
+          path: ${{ steps.runtime.outputs.trusted_host_rel }}
+          persist-credentials: false
+
+      - name: Verify trusted host CI scripts revision
+        id: verify-trusted
+        env:
+          EXPECTED_SHA: ${{ github.event_name == 'pull_request' && steps.host-checkout.outputs.commit || github.sha }}
+          TRUSTED_HOST_DIR: ${{ steps.runtime.outputs.trusted_host }}
+        run: test "$(git -c safe.directory="$TRUSTED_HOST_DIR" -C "$TRUSTED_HOST_DIR" rev-parse HEAD)" = "$EXPECTED_SHA"
+
+      - name: Set the CI runtime image
+        id: runtime-image
+        env:
+          TRUSTED_DIR: ${{ steps.runtime.outputs.trusted_host }}
+          PR_IMAGE_DIGEST: ${{ inputs.image_digest }}
+        run: |
+          python3 -I "$TRUSTED_DIR/scripts/ci/ppu_ci_images.py" --k8s-image --github-output "$GITHUB_OUTPUT" --github-env "$GITHUB_ENV"
+
+      # cluster-run stages the entire workspace. Even the preview merge SHA
+      # must stay out of the pod that can see the full dataset tree.
+      - name: Resolve PR Fast Sanity checkpoint
+        id: mount-probe
+        if: inputs.pr_mode
+        uses: t-head/ci-infra/cluster-run@3661b2f715e378431ea06f2124fb0e78b4c1c20b
+        env:
+          SAIL_K8S_TRUSTED_REL: ${{ steps.runtime.outputs.trusted_host_rel }}
+          ART_NONCE: ${{ steps.runtime.outputs.art_nonce }}
+          MODEL_ID: ${{ matrix.model.model_id }}
+          PPU_CI_RECIPE_HARDWARE: ${{ inputs.hardware }}
+          TIER: fast_sanity
+        with:
+          namespace: ppu-sched
+          nnodes: 0
+          nproc_per_node: 1
+          node_selector: board-type=${{ inputs.hardware == 'zhenwu_810e' && 'OAM-810E' || 'ZW-M890P' }}
+          image: ${{ steps.runtime-image.outputs.image }}
+          timeout_minutes: 15
+          source_dir: /workspace/staged
+          log_dir: ${{ steps.runtime.outputs.mount_log_dir }}
+          job_suffix: recipe-mount-probe
+          default_nas_mounts: none
+          host_volumes: /nas_aisw/datasets:/nas_aisw/datasets:ro
+          command: |
+            bash "${SOURCE_DIR}/${SAIL_K8S_TRUSTED_REL}/scripts/ci/ppu_k8s_pod_entrypoint.sh" recipe-mount-probe
+
+      - name: Set Fast Sanity worker mounts
+        id: mounts
+        env:
+          TRUSTED_DIR: ${{ steps.runtime.outputs.trusted_host }}
+          PR_CANDIDATE: ${{ inputs.pr_mode }}
+          MODEL_ID: ${{ matrix.model.model_id }}
+          ART_NONCE: ${{ steps.runtime.outputs.art_nonce }}
+          MOUNT_LOG_DIR: ${{ steps.runtime.outputs.mount_log_dir }}
+          MOUNT_JOB_NAME: ${{ steps.mount-probe.outputs.job_name }}
+        run: bash "$TRUSTED_DIR/scripts/ci/ppu_k8s_pod_entrypoint.sh" recipe-fast-mounts
+
       - name: Check out vLLM SAIL
         uses: actions/checkout@v4
         with:
@@ -241,40 +294,6 @@ jobs:
           EXPECTED_SHA: ${{ inputs.pr_head_sha || github.sha }}
           SOURCE_DIR: ${{ steps.runtime.outputs.source }}
         run: test "$(git -c safe.directory="$SOURCE_DIR" -C "$SOURCE_DIR" rev-parse HEAD)" = "$EXPECTED_SHA"
-
-      - name: Check out trusted K8s entrypoint
-        uses: actions/checkout@v4
-        with:
-          github-server-url: https://github.com
-          ref: ${{ github.sha }}
-          sparse-checkout: scripts/ci/ppu_k8s_pod_entrypoint.sh
-          sparse-checkout-cone-mode: false
-          path: ${{ steps.runtime.outputs.trusted_rel }}
-          persist-credentials: false
-
-      - name: Verify trusted K8s entrypoint revision
-        env:
-          EXPECTED_SHA: ${{ github.sha }}
-          TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
-        run: test "$(git -c safe.directory="$TRUSTED_DIR" -C "$TRUSTED_DIR" rev-parse HEAD)" = "$EXPECTED_SHA"
-
-      - name: Check out trusted host CI scripts
-        uses: actions/checkout@v4
-        with:
-          github-server-url: https://github.com
-          ref: ${{ github.event_name == 'pull_request' && github.event.repository.default_branch || github.sha }}
-          sparse-checkout: |
-            scripts/ci/ppu_recipe_retention.py
-            scripts/ci/ppu_recipe_diagnostics.py
-          path: ${{ steps.runtime.outputs.trusted_host_rel }}
-          persist-credentials: false
-
-      - name: Verify trusted host CI scripts revision
-        if: github.event_name != 'pull_request'
-        env:
-          EXPECTED_SHA: ${{ github.sha }}
-          TRUSTED_HOST_DIR: ${{ steps.runtime.outputs.trusted_host }}
-        run: test "$(git -c safe.directory="$TRUSTED_HOST_DIR" -C "$TRUSTED_HOST_DIR" rev-parse HEAD)" = "$EXPECTED_SHA"
 
       - name: Resolve expected upstream commit
         id: upstream
@@ -302,90 +321,12 @@ jobs:
           repository: ${{ github.repository }}
           github-token: ${{ github.token }}
 
-      - name: Set the CI runtime image
-        id: runtime-image
-        uses: actions/github-script@v7
-        env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          PR_IMAGE_DIGEST: ${{ inputs.image_digest }}
-        with:
-          retries: 3
-          script: |
-            if (context.eventName !== 'pull_request' && !/^[0-9a-f]{40}$/.test(context.sha)) {
-              throw new Error('Expected 40-character workflow commit SHA');
-            }
-            const defaultBranch = (process.env.DEFAULT_BRANCH || context.payload?.repository?.default_branch || '').trim();
-            if (context.eventName === 'pull_request' && !defaultBranch) {
-              throw new Error('Expected repository default_branch for pull_request event');
-            }
-            const ref = context.eventName === 'pull_request'
-              ? defaultBranch
-              : context.sha;
-            const { data } = await github.rest.repos.getContent({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              path: 'scripts/ci/ppu_ci_images.json',
-              ref,
-            });
-            if (Array.isArray(data) || data.type !== 'file' || typeof data.content !== 'string') {
-              throw new Error('scripts/ci/ppu_ci_images.json must be a regular file');
-            }
-            const parsed = JSON.parse(Buffer.from(data.content, 'base64').toString('utf8'));
-            const keys = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? Object.keys(parsed).sort().join(',') : '';
-            if (keys !== 'runtime_image,schema' || parsed.schema !== 1 || typeof parsed.runtime_image !== 'string') {
-              throw new Error('Invalid schema in scripts/ci/ppu_ci_images.json');
-            }
-            let image = parsed.runtime_image;
-            const validHost = (hostPort) => {
-              let host = hostPort;
-              let hasPort = false;
-              if (hostPort.includes(':')) {
-                const idx = hostPort.lastIndexOf(':');
-                host = hostPort.slice(0, idx);
-                const portStr = hostPort.slice(idx + 1);
-                if (!/^[1-9][0-9]{0,4}$/.test(portStr) || Number(portStr) > 65535) return false;
-                hasPort = true;
-              }
-              if (!host || host.length > 253) return false;
-              if (host === 'localhost') return true;
-              const label = '[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
-              if (new RegExp(`^${label}(?:\\.${label})+$`).test(host)) return true;
-              return hasPort && new RegExp(`^${label}$`).test(host);
-            };
-            const validRepo = (repo) => {
-              if (!repo || repo.length > 255 || repo.includes('..') || repo.includes('//') || repo.includes('@')) return false;
-              const parts = repo.split('/');
-              return parts.length >= 2
-                && validHost(parts[0])
-                && parts.slice(1).every((seg) => /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/.test(seg));
-            };
-            let ok = Boolean(image) && !/[\s\x00-\x1f]/.test(image);
-            if (ok && image.includes('@')) {
-              const at = image.indexOf('@');
-              ok = validRepo(image.slice(0, at)) && /^sha256:[0-9a-f]{64}$/.test(image.slice(at + 1));
-            } else if (ok) {
-              const lastSlash = image.lastIndexOf('/');
-              const colon = image.lastIndexOf(':');
-              ok = colon > lastSlash && validRepo(image.slice(0, colon)) && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(image.slice(colon + 1));
-            }
-            if (!ok) {
-              throw new Error('Invalid runtime_image in scripts/ci/ppu_ci_images.json');
-            }
-            const digest = process.env.PR_IMAGE_DIGEST;
-            if (digest) {
-              if (!/^sha256:[0-9a-f]{64}$/.test(digest)) throw new Error('Invalid PR image digest');
-              const end = image.includes('@') ? image.indexOf('@') : image.lastIndexOf(':');
-              image = image.slice(0, end) + '@' + digest;
-            }
-            core.exportVariable('PPU_CI_RUNTIME_IMAGE', image);
-            core.setOutput('image', image);
-
       - name: Run recipe fast sanity on K8s PPU cluster
         id: recipe
         uses: t-head/ci-infra/cluster-run@3661b2f715e378431ea06f2124fb0e78b4c1c20b
         env:
           SAIL_K8S_SOURCE_REL: ${{ steps.runtime.outputs.source_rel }}
-          SAIL_K8S_TRUSTED_REL: ${{ steps.runtime.outputs.trusted_rel }}
+          SAIL_K8S_TRUSTED_REL: ${{ steps.runtime.outputs.trusted_host_rel }}
           SAIL_K8S_WHEELS_REL: ${{ steps.runtime.outputs.wheels_rel }}
           SAIL_K8S_ART_NONCE: ${{ steps.runtime.outputs.art_nonce }}
           PPU_CI_SOURCE_SHA: ${{ inputs.pr_head_sha || github.sha }}
@@ -411,7 +352,7 @@ jobs:
           source_dir: /workspace/staged
           log_dir: ${{ steps.runtime.outputs.log_dir }}
           default_nas_mounts: none
-          host_volumes: /nas_aisw/datasets:/nas_aisw/datasets:ro,/nas_aisw/vllmci_dgcache:/nas_aisw/vllmci_dgcache:rw
+          host_volumes: ${{ steps.mounts.outputs.volumes }}
           container_options: |
             shm_size: 32Gi
           command: |
@@ -419,366 +360,25 @@ jobs:
 
       - name: Collect and validate K8s pod artifacts
         id: collect
-        if: always() && steps.runtime.outcome == 'success'
+        if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success'
         env:
+          TRUSTED_DIR: ${{ steps.runtime.outputs.trusted_host }}
           LOG_DIR: ${{ steps.runtime.outputs.log_dir }}
           JOB_NAME: ${{ steps.recipe.outputs.job_name }}
           ART_NONCE: ${{ steps.runtime.outputs.art_nonce }}
           PPU_CI_ARTIFACT_DIR: ${{ steps.runtime.outputs.artifacts }}
           WORKER_OUTCOME: ${{ steps.recipe.outcome }}
           ARTIFACT_MODE: recipe-sanity
+          TIER: fast_sanity
         run: |
-          python3 -I - <<'PY'
-          import base64
-          import hashlib
-          import io
-          import json
-          import os
-          import posixpath
-          import re
-          import shutil
-          import tarfile
-          import tempfile
-          from pathlib import Path
-
-          MODE = os.environ["ARTIFACT_MODE"]
-          NONCE = os.environ["ART_NONCE"]
-          LOG_DIR = os.environ.get("LOG_DIR", "")
-          JOB_NAME = os.environ.get("JOB_NAME", "")
-          ARTIFACT_DIR = os.environ["PPU_CI_ARTIFACT_DIR"]
-          WORKER_OUTCOME = os.environ.get("WORKER_OUTCOME", "")
-
-          if not re.fullmatch(r"[0-9a-f]{32}", NONCE):
-              raise SystemExit("Invalid artifact nonce")
-
-          os.umask(0o077)
-          art_path = Path(ARTIFACT_DIR)
-          if art_path.is_symlink():
-              raise SystemExit("Artifact directory must not be a symlink")
-          art_path.mkdir(parents=True, exist_ok=True)
-          art_path.chmod(0o700)
-
-          ALLOW_RE = re.compile(
-              r"^(results/summary\.json|provenance\.json|recipe-phase\.txt|"
-              r"runtime-image-id\.txt|runtime-image-digest\.txt|runtime-fingerprint\.json|"
-              r"results/gsm8k_per_question\.jsonl|results/vllm_serve_fast_2l\.log|"
-              r"results/vllm_serve_fast_full\.log|results/vllm_serve_model_sanity\.log)$"
-          )
-          REQUIRED = {"results/summary.json", "provenance.json"}
-
-          if not LOG_DIR or not os.path.isdir(LOG_DIR) or os.path.islink(LOG_DIR):
-              if WORKER_OUTCOME == "success":
-                  raise SystemExit("Missing K8s log_dir for successful worker")
-              raise SystemExit(0)
-
-          if JOB_NAME:
-              job_log_dir = Path(LOG_DIR) / JOB_NAME
-          else:
-              matches = sorted(
-                  p for p in Path(LOG_DIR).iterdir()
-                  if p.name != "_setup" and p.is_dir() and not p.is_symlink()
-              )
-              job_log_dir = matches[0] if len(matches) == 1 else None
-
-          monitor_log = job_log_dir / "monitor.log" if job_log_dir is not None else None
-          if monitor_log is None or not monitor_log.exists():
-              if WORKER_OUTCOME == "success":
-                  raise SystemExit("Missing worker monitor.log for successful worker")
-              raise SystemExit(0)
-          if monitor_log.is_symlink() or not monitor_log.is_file():
-              raise SystemExit("monitor.log must be a regular non-symlink file")
-
-          begin_re = re.compile(
-              r"^SAIL_K8S_ARTIFACT_BUNDLE_BEGIN ([0-9a-f]{32}) sha256=([0-9a-f]{64}) bytes=([0-9]+)$"
-          )
-          chunk_re = re.compile(
-              r"^SAIL_K8S_ARTIFACT_BUNDLE_CHUNK ([0-9a-f]{32}) ([0-9]+) ([A-Za-z0-9+/=]+)$"
-          )
-          end_re = re.compile(
-              r"^SAIL_K8S_ARTIFACT_BUNDLE_END ([0-9a-f]{32}) chunks=([0-9]+)$"
-          )
-          err_re = re.compile(r"^SAIL_K8S_ARTIFACT_BUNDLE_ERROR ([0-9a-f]{32}) (.+)$")
-          ts_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ")
-
-          raw_lines = [
-              ln.rstrip("\r")
-              for ln in monitor_log.read_text(encoding="utf-8", errors="replace").split("\n")
-          ]
-          if raw_lines and raw_lines[-1] == "":
-              raw_lines.pop()
-
-          worker_stream = [
-              ln[len("[worker-0] "):] for ln in raw_lines if ln.startswith("[worker-0] ")
-          ]
-          failed_stream = []
-          in_w0_group = False
-          target_pod = f"{JOB_NAME}-worker-0" if JOB_NAME else None
-          for ln in raw_lines:
-              if ln.startswith("::group::Failed worker log: "):
-                  pod_name = ln[len("::group::Failed worker log: "):].strip()
-                  in_w0_group = (pod_name == target_pod) if target_pod else pod_name.endswith("-worker-0")
-                  continue
-              if ln == "::endgroup::":
-                  in_w0_group = False
-                  continue
-              if in_w0_group and ts_re.match(ln):
-                  failed_stream.append(ts_re.sub("", ln, count=1))
-
-          marker_inline_re = re.compile(
-              rf"SAIL_K8S_ARTIFACT_BUNDLE_(?:BEGIN|CHUNK|END|ERROR) {NONCE}\b"
-          )
-
-          def _split_embedded_markers(lines):
-              out = []
-              for ln in lines:
-                  while ln:
-                      m = marker_inline_re.search(ln, 1)
-                      if not m:
-                          out.append(ln)
-                          break
-                      out.append(ln[:m.start()])
-                      ln = ln[m.start():]
-              return out
-
-          def _scan_stream(stream_lines):
-              valid = []
-              invalid = []
-              plain = []
-              in_bundle = False
-              cur_meta = None
-              cur_b64 = []
-              expected_seq = 0
-
-              def _reset():
-                  return False, None, [], 0
-
-              for line in _split_embedded_markers(stream_lines):
-                  m_err = err_re.match(line)
-                  if m_err and m_err.group(1) == NONCE:
-                      raise SystemExit(f"K8s artifact packer error: {m_err.group(2)}")
-                  m_begin = begin_re.match(line)
-                  if m_begin and m_begin.group(1) == NONCE:
-                      if in_bundle:
-                          invalid.append("Interrupted K8s artifact bundle before replay")
-                      in_bundle = True
-                      cur_meta = (m_begin.group(2), int(m_begin.group(3)))
-                      cur_b64 = []
-                      expected_seq = 0
-                      continue
-                  if in_bundle:
-                      m_chunk = chunk_re.match(line)
-                      if m_chunk and m_chunk.group(1) == NONCE:
-                          seq = int(m_chunk.group(2))
-                          if seq != expected_seq:
-                              invalid.append("Out-of-order or missing K8s artifact chunk")
-                              in_bundle, cur_meta, cur_b64, expected_seq = _reset()
-                              continue
-                          cur_b64.append(m_chunk.group(3))
-                          expected_seq += 1
-                          continue
-                      m_end = end_re.match(line)
-                      if m_end and m_end.group(1) == NONCE:
-                          declared_sha, declared_bytes = cur_meta
-                          declared_chunks = int(m_end.group(2))
-                          b64_payload = "".join(cur_b64)
-                          got_seq = expected_seq
-                          in_bundle, cur_meta, cur_b64, expected_seq = _reset()
-                          if got_seq != declared_chunks:
-                              invalid.append("K8s artifact bundle chunk count mismatch")
-                              continue
-                          if declared_bytes > 32 * 1024 * 1024:
-                              invalid.append("Artifact bundle exceeds 32 MiB size limit")
-                              continue
-                          try:
-                              candidate_tar = base64.b64decode(b64_payload, validate=True)
-                          except Exception:
-                              invalid.append("Corrupt base64 in K8s artifact bundle")
-                              continue
-                          if len(candidate_tar) != declared_bytes:
-                              invalid.append("Artifact bundle byte length mismatch")
-                              continue
-                          if hashlib.sha256(candidate_tar).hexdigest() != declared_sha:
-                              invalid.append("Artifact bundle SHA-256 mismatch")
-                              continue
-                          valid.append((declared_sha, candidate_tar))
-                          continue
-                      plain.append(line)
-                      continue
-                  plain.append(line)
-              if in_bundle:
-                  invalid.append("Truncated K8s artifact bundle in monitor.log")
-              return valid, invalid, plain
-
-          w_valid, w_invalid, w_plain = _scan_stream(worker_stream)
-          f_valid, f_invalid, f_plain = (
-              _scan_stream(failed_stream) if failed_stream else ([], [], [])
-          )
-          all_valid = w_valid + f_valid
-          plain_lines = w_plain if (w_valid or (worker_stream and not f_valid)) else f_plain
-
-          raw_tar = None
-          if all_valid:
-              if len({sha for sha, _ in all_valid}) > 1:
-                  raise SystemExit("Conflicting K8s artifact bundles for nonce")
-              raw_tar = (w_valid[-1] if w_valid else f_valid[-1])[1]
-          elif w_invalid or f_invalid:
-              raise SystemExit((w_invalid + f_invalid)[-1])
-          elif WORKER_OUTCOME == "success":
-              raise SystemExit("Missing K8s artifact bundle for successful worker")
-
-          for child in list(art_path.iterdir()):
-              if child.is_symlink() or not child.is_dir():
-                  child.unlink()
-              else:
-                  shutil.rmtree(child)
-
-          stage_path = Path(tempfile.mkdtemp(prefix=".stage-", dir=art_path.parent))
-          try:
-              def _safe_write_bytes(dest: Path, data: bytes) -> None:
-                  dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                  cur = dest.parent
-                  while cur != cur.parent:
-                      if cur.is_symlink():
-                          raise SystemExit(f"Refusing symlink directory in artifact path: {cur}")
-                      if cur == stage_path:
-                          cur.chmod(0o700)
-                          break
-                      cur.chmod(0o700)
-                      cur = cur.parent
-                  fd = os.open(
-                      dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
-                  )
-                  with os.fdopen(fd, "wb") as handle:
-                      handle.write(data)
-
-              extracted = {}
-              if raw_tar is not None:
-
-                  total_extracted = 0
-                  try:
-                      with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:gz") as tf:
-                          for member in tf.getmembers():
-                              if (
-                                  member.issym()
-                                  or member.islnk()
-                                  or member.isdev()
-                                  or member.isfifo()
-                                  or not (member.isdir() or member.isreg())
-                              ):
-                                  raise SystemExit(f"Disallowed tar entry type: {member.name}")
-                              if member.isdir():
-                                  continue
-                              if "\x00" in member.name or member.name.startswith("/"):
-                                  raise SystemExit(f"Unsafe tar entry path: {member.name}")
-                              norm = posixpath.normpath(member.name)
-                              if norm in ("", ".") or norm.startswith("../") or norm == ".." or norm.startswith("/"):
-                                  raise SystemExit(f"Path traversal in tar archive: {member.name}")
-                              if not ALLOW_RE.match(norm):
-                                  raise SystemExit(f"Disallowed file in K8s artifact bundle: {norm}")
-                              if norm in extracted:
-                                  raise SystemExit(f"Duplicate file in K8s artifact bundle: {norm}")
-                              if member.size > 24 * 1024 * 1024 or total_extracted + member.size > 32 * 1024 * 1024:
-                                  raise SystemExit(f"Artifact file exceeds extraction budget: {norm}")
-                              fobj = tf.extractfile(member)
-                              if fobj is None:
-                                  raise SystemExit(f"Unreadable tar member: {norm}")
-                              data = fobj.read()
-                              if len(data) != member.size:
-                                  raise SystemExit(f"Short read in tar archive: {norm}")
-                              total_extracted += len(data)
-                              extracted[norm] = data
-                  except tarfile.TarError as exc:
-                      raise SystemExit("Corrupt gzip tar stream in K8s artifact bundle") from exc
-              elif WORKER_OUTCOME == "success":
-                  raise SystemExit("Missing K8s artifact bundle for successful worker")
-
-              if WORKER_OUTCOME == "success":
-                  missing = sorted(REQUIRED - set(extracted))
-                  if missing:
-                      raise SystemExit(f"Missing required K8s artifacts: {', '.join(missing)}")
-
-              for rel_path, data in extracted.items():
-                  _safe_write_bytes(stage_path / rel_path, data)
-
-              runtime_text = "\n".join(plain_lines) + ("\n" if plain_lines else "")
-              _safe_write_bytes(stage_path / "runtime.log", runtime_text.encode("utf-8"))
-
-              launcher_chunks = []
-              candidates = sorted(Path(LOG_DIR).glob("_setup/setup-*.log")) + [
-                  job_log_dir / name
-                  for name in ("stage.log", "submit.log", "cleanup.log", "summary.log")
-              ]
-              for path in candidates:
-                  if path.exists():
-                      if path.is_symlink() or not path.is_file():
-                          raise SystemExit(f"Refusing non-regular phase log: {path.name}")
-                      launcher_chunks.append(path.read_bytes())
-              _safe_write_bytes(stage_path / "launcher.log", b"".join(launcher_chunks))
-
-              pod_status_path = job_log_dir / "pod-status.json"
-              if pod_status_path.exists() and not pod_status_path.is_symlink() and pod_status_path.is_file():
-                  try:
-                      pod_doc = json.loads(pod_status_path.read_text(encoding="utf-8"))
-                  except Exception:
-                      pod_doc = None
-                  if isinstance(pod_doc, dict):
-                      statuses = pod_doc.get("status", {}).get("containerStatuses", [])
-                      image_id_raw = next(
-                          (
-                              c.get("imageID", "")
-                              for c in statuses
-                              if isinstance(c, dict) and c.get("name") == "worker" and c.get("imageID")
-                          ),
-                          "",
-                      )
-                      image_id_clean = image_id_raw.strip()
-                      m_dig = re.search(r"@(sha256:[0-9a-f]{64})$", image_id_clean)
-                      m_id = (
-                          None
-                          if m_dig
-                          else re.fullmatch(
-                              r"(?:docker://|containerd://)?(sha256:[0-9a-f]{64})",
-                              image_id_clean,
-                          )
-                      )
-                      if m_dig:
-                          dig_val = f"@{m_dig.group(1)}"
-                          if "runtime-image-digest.txt" not in extracted:
-                              _safe_write_bytes(stage_path / "runtime-image-digest.txt", (dig_val + "\n").encode("utf-8"))
-                          for jname in ("runtime-fingerprint.json", "provenance.json"):
-                              jpath = stage_path / jname
-                              if jpath.is_file():
-                                  try:
-                                      jobj = json.loads(jpath.read_text(encoding="utf-8"))
-                                      if isinstance(jobj, dict) and not jobj.get("runtime_image_digest"):
-                                          jobj["runtime_image_digest"] = dig_val
-                                          jpath.write_text(json.dumps(jobj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-                                  except Exception:
-                                      pass
-                      elif m_id:
-                          id_val = m_id.group(1)
-                          if "runtime-image-id.txt" not in extracted:
-                              _safe_write_bytes(stage_path / "runtime-image-id.txt", (id_val + "\n").encode("utf-8"))
-                          for jname in ("runtime-fingerprint.json", "provenance.json"):
-                              jpath = stage_path / jname
-                              if jpath.is_file():
-                                  try:
-                                      jobj = json.loads(jpath.read_text(encoding="utf-8"))
-                                      if isinstance(jobj, dict) and not jobj.get("runtime_image_id"):
-                                          jobj["runtime_image_id"] = id_val
-                                          jpath.write_text(json.dumps(jobj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-                                  except Exception:
-                                      pass
-
-              for item in stage_path.iterdir():
-                  shutil.move(str(item), str(art_path / item.name))
-          finally:
-              shutil.rmtree(stage_path, ignore_errors=True)
-          PY
+          python3 -I "$TRUSTED_DIR/scripts/ci/ppu_k8s_recipe_collect.py"
 
       - name: Retain private recipe results on the runner
         id: retain
-        if: always() && steps.runtime.outcome == 'success'
+        if: >-
+          always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success' &&
+          (steps.recipe.outcome != 'skipped' || steps.mount-probe.outcome == 'failure' ||
+          steps.mount-probe.outcome == 'cancelled' || steps.mounts.outcome == 'failure')
         env:
           PPU_CI_TRUSTED_HOST_DIR: ${{ steps.runtime.outputs.trusted_host }}
           PPU_CI_SOURCE_SHA: ${{ inputs.pr_head_sha || github.sha }}
@@ -788,8 +388,14 @@ jobs:
           LOG_DIR: ${{ steps.runtime.outputs.log_dir }}
           JOB_NAME: ${{ steps.recipe.outputs.job_name }}
           RECIPE_OUTCOME: ${{ steps.recipe.outcome }}
+          RETAIN_PROBE: ${{ steps.mount-probe.outcome == 'failure' || steps.mount-probe.outcome == 'cancelled' || steps.mounts.outcome == 'failure' }}
+          MOUNT_LOG_DIR: ${{ steps.runtime.outputs.mount_log_dir }}
+          MOUNT_JOB_NAME: ${{ steps.mount-probe.outputs.job_name }}
         run: |
           umask 077
+          if [[ "${RETAIN_PROBE:-}" == true ]]; then
+            export LOG_DIR="$MOUNT_LOG_DIR" JOB_NAME="$MOUNT_JOB_NAME" RECIPE_OUTCOME=failure
+          fi
           python3 -I "${PPU_CI_TRUSTED_HOST_DIR}/scripts/ci/ppu_recipe_retention.py"
 
       - name: Publish recipe sanity status
@@ -800,7 +406,11 @@ jobs:
           COLLECT_OUTCOME: ${{ steps.collect.outcome }}
           RETENTION_OUTCOME: ${{ steps.retain.outcome }}
           RETENTION: ${{ steps.retain.outputs.retention }}
-          PPU_CI_TRUSTED_HOST_DIR: ${{ steps.runtime.outputs.trusted_host }}
+          TRUSTED_HOST_DIR: ${{ steps.verify-trusted.outcome == 'success' && steps.runtime.outputs.trusted_host || '' }}
+          MOUNT_PROBE_OUTCOME: ${{ steps.mount-probe.outcome }}
+          MOUNTS_OUTCOME: ${{ steps.mounts.outcome }}
+          MOUNT_LOG_DIR: ${{ steps.runtime.outputs.mount_log_dir }}
+          MOUNT_JOB_NAME: ${{ steps.mount-probe.outputs.job_name }}
           PRIVATE_DIR: ${{ steps.runtime.outputs.artifacts }}
           PUBLIC_DIR: ${{ steps.runtime.outputs.public }}
           TIER: fast_sanity
@@ -819,26 +429,56 @@ jobs:
             cancelled) status=cancelled ;;
             *) status=not_run ;;
           esac
+          if [[ "${MOUNT_PROBE_OUTCOME:-}" == failure || "${MOUNTS_OUTCOME:-}" == failure ]]; then
+            status=fail
+          elif [[ "${MOUNT_PROBE_OUTCOME:-}" == cancelled ]]; then
+            status=cancelled
+          fi
           case "$RETENTION" in
             retained|not_configured|failed) retention="$RETENTION" ;;
-            *) retention=failed ;;
+            *) if [[ "$status" == not_run && "$RETENTION_OUTCOME" == skipped ]]; then retention=not_configured; else retention=failed; fi ;;
           esac
-          reason=not_applicable
-          if [[ "$RECIPE_OUTCOME" == failure && "$collect_outcome" == success ]]; then
-            reason=$(python3 -I "${PPU_CI_TRUSTED_HOST_DIR}/scripts/ci/ppu_recipe_diagnostics.py")
-          elif [[ "$status" == fail && "$collect_outcome" != success ]]; then
-            reason=artifact_collection_failed
-          elif [[ "$status" == fail && "$RETENTION_OUTCOME" != success ]]; then
-            reason=private_retention_failed
-          fi
-          printf 'Recipe sanity: %s\nretention: %s\nfailure_reason: %s\n' "$status" "$retention" "$reason" | tee -a "$GITHUB_STEP_SUMMARY"
-          python3 -I - "$status" "$retention" "$reason" <<'PYTHON'
+          python3 -I - "$status" "$retention" "$collect_outcome" <<'PYTHON'
+          import contextlib
           import json
           import os
           import stat
           import sys
           from pathlib import Path
 
+          def public_reason():
+              if sys.argv[1] != "fail":
+                  return "not_applicable"
+              probe = os.environ.get("MOUNT_PROBE_OUTCOME") == "failure"
+              if not probe:
+                  if os.environ.get("MOUNTS_OUTCOME") == "failure":
+                      return "mount_receipt_invalid"
+                  if sys.argv[3] != "success":
+                      return "artifact_collection_failed"
+                  if os.environ["RECIPE_OUTCOME"] != "failure":
+                      return "private_retention_failed"
+              fallback = "mount_probe_failed" if probe else "unknown"
+              trusted = os.environ.get("TRUSTED_HOST_DIR")
+              if not trusted:
+                  return fallback
+              try:
+                  sys.path.insert(0, str(Path(trusted) / "scripts/ci"))
+                  import ppu_recipe_diagnostics as diagnostics
+
+                  if probe:
+                      allowed = diagnostics.MOUNT_PROBE_FAILURE_REASONS
+                      reason = diagnostics.mount_probe_failure_reason(
+                          Path(os.environ["MOUNT_LOG_DIR"]), os.environ.get("MOUNT_JOB_NAME", "")
+                      )
+                  else:
+                      allowed = diagnostics.MODEL_FAILURE_REASONS
+                      reason = diagnostics.failure_reason(Path(os.environ["PRIVATE_DIR"]), os.environ["TIER"])
+                  return reason if reason in allowed else fallback
+              except Exception:
+                  return fallback
+
+          with contextlib.redirect_stdout(None), contextlib.redirect_stderr(None):
+              reason = public_reason()
           source = Path(os.environ["PRIVATE_DIR"]) / "results" / "summary.json"
           timings = {}
           try:
@@ -872,13 +512,16 @@ jobs:
           public = {
               "status": sys.argv[1],
               "retention": sys.argv[2],
-              "failure_reason": sys.argv[3],
+              "failure_reason": reason,
               "timings": public_timings,
           }
           (Path(os.environ["PUBLIC_DIR"]) / "summary.json").write_text(
               json.dumps(public, allow_nan=False) + "\n", encoding="utf-8"
           )
           with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as output:
+              summary = f"Recipe sanity: {sys.argv[1]}\nretention: {sys.argv[2]}\nfailure_reason: {reason}"
+              print(summary)
+              print(summary, file=output)
               for key, value in public_timings.items():
                   if value is not None:
                       output.write(f"{key}: {value}\n")
@@ -899,12 +542,11 @@ jobs:
         shell: bash
         env:
           SOURCE_REL: ${{ steps.runtime.outputs.source_rel }}
-          TRUSTED_REL: ${{ steps.runtime.outputs.trusted_rel }}
           TRUSTED_HOST_REL: ${{ steps.runtime.outputs.trusted_host_rel }}
           WHEELS_REL: ${{ steps.runtime.outputs.wheels_rel }}
         run: |
           : "${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is required}"
-          for rel in "${SOURCE_REL:-}" "${TRUSTED_REL:-}" "${TRUSTED_HOST_REL:-}" "${WHEELS_REL:-}"; do
+          for rel in "${SOURCE_REL:-}" "${TRUSTED_HOST_REL:-}" "${WHEELS_REL:-}"; do
             [[ -n "$rel" ]] || continue
             if [[ ! "$rel" =~ ^\.ppu-[a-z0-9-]+-[0-9]+-[0-9]+$ ]]; then
               echo "::warning::Skipping unexpected checkout path: $rel" >&2

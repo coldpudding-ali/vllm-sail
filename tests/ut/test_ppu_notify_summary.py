@@ -147,7 +147,7 @@ class NotifySummaryTest(unittest.TestCase):
         self.assertNotIn("直达 Job", payload["markdown"]["text"])
         self.assertNotIn("PRIVATE", str(payload))
 
-    def test_workflow_limits_manual_notifications_to_selected_full_runs(self):
+    def test_workflow_limits_dispatch_notifications_to_full_bot_runs(self):
         workflow = (
             Path(__file__).resolve().parents[2]
             / ".github/workflows/ppu-accuracy-nightly.yaml"
@@ -156,24 +156,23 @@ class NotifySummaryTest(unittest.TestCase):
         notify_input = workflow_doc[True]["workflow_dispatch"]["inputs"]["notify"]
         self.assertEqual("boolean", notify_input["type"])
         self.assertIs(False, notify_input["default"])
+        self.assertIn("Ignored", notify_input["description"])
         jobs = workflow_doc["jobs"]
         self.assertEqual(
             "${{ steps.select.outputs.full_run }}",
             jobs["select"]["outputs"]["full_run"],
         )
-        self.assertIn("-f notify=true", jobs["dispatch-release"]["steps"][0]["run"])
+        self.assertNotIn("-f notify=", jobs["dispatch-release"]["steps"][0]["run"])
         job = jobs["notify-summary"]
         condition = " ".join(job["if"].split())
         self.assertTrue(condition.startswith("always() && !cancelled() &&"))
-        self.assertIn(
-            "(github.event_name == 'workflow_dispatch' && inputs.notify == true && "
-            "needs.select.result == 'success' && needs.select.outputs.full_run == 'true')",
-            condition,
-        )
-        self.assertIn(
-            "(github.event_name == 'schedule' && vars.PPU_NIGHTLY_SCHEDULE_DISABLED != 'true') ||",
-            condition,
-        )
+        self.assertNotIn("inputs.notify", condition)
+        self.assertIn("github.actor_id == '339566145'", condition)
+        self.assertIn("github.triggering_actor == github.actor", condition)
+        self.assertIn("github.event_name == 'workflow_dispatch' &&", condition)
+        self.assertNotIn("schedule", condition)
+        self.assertIn("needs.select.result == 'success' &&", condition)
+        self.assertIn("needs.select.outputs.full_run == 'true'", condition)
 
     def test_hmac_signature_encodes_query_and_replaces_stale_signature(self):
         url = "https://example.test/hooks?key=alpha%2Bbeta&timestamp=old&sign=old"

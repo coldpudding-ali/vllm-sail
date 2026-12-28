@@ -27,11 +27,13 @@ import io
 import json
 import logging
 import os
+import shlex
 import shutil
 import subprocess
 import sys
 import types
-import zipfile
+import urllib.error
+import urllib.parse
 from functools import partial
 from pathlib import Path
 
@@ -390,6 +392,7 @@ def test_gate2_candidate_sha_passthrough_and_sail_native_so_reuse_without_mutati
         "#!/usr/bin/env bash\n"
         "set -Eeuo pipefail\n"
         f'ROOT_DIR="{REPO_ROOT}"\n'
+        f'CI_DIR="{REPO_ROOT}/scripts/ci"\n'
         f'WORK_DIR="{work_dir}"\n'
         f'MANIFEST="{manifest_file}"\n'
         f'VLLM_WHEEL_DIR="{vllm_wheel_out}"\n'
@@ -1236,7 +1239,19 @@ def test_gate6_upstream_canary_workflow_three_gears_contract():
     for job in jobs.values():
         assert "statuses" not in job.get("permissions", {})
 
-    assert "pytorch@sha256:" in jobs["cpu-fast-check"]["container"]["image"]
+    assert (
+        jobs["cpu-fast-check"]["container"]["image"]
+        == jobs["build"]["with"]["build_image"]
+    )
+    assert (
+        jobs["build"]["with"]["build_image"] == "${{ needs.route.outputs.build_image }}"
+    )
+    assert (
+        jobs["route"]["outputs"]["build_image"]
+        == "${{ steps.sdk.outputs.build_image }}"
+    )
+    sdk = next(s for s in jobs["route"]["steps"] if s.get("id") == "sdk")
+    assert "ppu_ci_images.py --build-image" in sdk["run"]
     job = jobs["ppu-probe-smoke"]
     assert job["runs-on"] == "sail-cluster"
     assert job["container"] == {"image": "ghcr.io/actions/actions-runner:latest"}
@@ -1335,10 +1350,8 @@ def test_review_r1_container_build_candidate_export_works_under_posix_sh_and_bas
         if "export VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT" in s.get("run", "")
     )
     assert step.get("shell") == "bash"
-    snippet = step["run"].replace(
-        "bash scripts/ci/build_ppu_wheels.sh",
-        'printf "%s" "${VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT:-unset}"',
-    )
+    snippet = step["run"].split("slot=0", 1)[0]
+    snippet += 'printf "%s" "${VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT:-unset}"'
     for sh in shells:
         proc = subprocess.run(
             [sh, "-e", "-c", snippet],
@@ -5620,6 +5633,12 @@ def test_route_failure_cannot_publish_reset_cursor(release, canary_jobs):
         for s in wf["publish-and-triage"]["steps"]
         if s.get("name") == "Upload persistent post-merge cursor artifact"
     )
+    latest = next(
+        s for s in wf["publish-and-triage"]["steps"] if s.get("id") == "latest_cursor"
+    )
+    assert "steps.publisher-checkout.outcome == 'success'" in latest["if"]
+    assert "steps.latest_cursor.outcome == 'success'" in cursor_upload["if"]
+    assert "steps.latest_cursor.outcome == 'skipped'" not in cursor_upload["if"]
     assert "needs.route.result == 'success'" in cursor_upload["if"]
     assert "needs.route.outputs.target_sha != ''" in cursor_upload["if"]
 
@@ -5649,14 +5668,78 @@ def node_bin():
     return node
 
 
+_DRIFT_ISSUE_DRIVER = """
+const {script, payload, issues} = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+const calls = [];
+const api = {
+  listForRepo: () => { throw Error("Expected pagination"); },
+  update: args => calls.push(["update", args]),
+  create: args => calls.push(["create", args]),
+};
+const github = {
+  rest: {issues: api},
+  paginate(method, args) {
+    if (method !== api.listForRepo) throw Error("Unexpected endpoint");
+    calls.push(["paginate", args]);
+    return issues;
+  },
+};
+function loadModule(name) {
+  if (name !== "fs") throw Error("Unexpected module");
+  return {
+    existsSync: path => path.endsWith("/issue-payload.json"),
+    readFileSync: () => JSON.stringify(payload),
+  };
+}
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+new AsyncFunction("github", "context", "require", script)(
+  github, {repo: {owner: "fixture", repo: "fixture"}}, loadModule
+).then(() => console.log(JSON.stringify(calls)));
+"""
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_drift_issue_search_includes_later_pages_and_ignores_prs(
+    canary_jobs, node_bin, tmp_path, existing
+):
+    script = next(
+        step["with"]["script"]
+        for step in canary_jobs["publish-and-triage"]["steps"]
+        if step.get("name", "").startswith("Open or update bucketed")
+    )
+    payload = {"should_file_sail_issue": True, "title": "drift", "body": "details"}
+    issues = [
+        {"number": n, "title": "drift", "pull_request": {}} for n in range(1, 101)
+    ]
+    if existing:
+        issues.append({"number": 101, "title": "drift"})
+    result = subprocess.run(
+        [node_bin, "-e", _DRIFT_ISSUE_DRIVER],
+        input=json.dumps({"script": script, "payload": payload, "issues": issues}),
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    repo = {"owner": "fixture", "repo": "fixture"}
+    expected = (
+        ["update", {**repo, "issue_number": 101, "body": "details"}]
+        if existing
+        else ["create", {**repo, "title": "drift", "body": "details"}]
+    )
+    assert json.loads(result.stdout) == [
+        ["paginate", {**repo, "state": "open", "per_page": 100}],
+        expected,
+    ]
+
+
 @pytest.fixture(scope="module")
 def discovery_scripts(canary_jobs):
     def script(job, step):
-        return next(
-            s["with"]["script"]
-            for s in canary_jobs[job]["steps"]
-            if s.get("id") == step
-        )
+        entry = next(s for s in canary_jobs[job]["steps"] if s.get("id") == step)
+        assert entry["env"]["GH_TOKEN"] == "${{ github.token }}"
+        assert "ppu_upstream_post_merge.py discover-cursor" in entry["run"]
+        return entry["run"]
 
     return script("route", "prior"), script("publish-and-triage", "latest_cursor")
 
@@ -5671,70 +5754,73 @@ def _cursor_artifact(run_id, attempt, art_id, created_at=None):
     }
 
 
-_DISCOVERY_DRIVER = """
-const { script, runs, error, transient_count, recover, run_id, run_attempt, attempt_jobs } =
-  JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
-const outputs = {}, calls = [];
-let transientLeft = transient_count || 0;
-function failIf(key, operation) {
-  if (key !== error) return;
-  if (transientLeft-- > 0) throw new Error(`503 transient while listing ${operation}`);
-  if (!recover) throw new Error(`503 while listing ${operation}`);
-}
-function page(items, key, { page = 1, per_page = 100 }) {
-  return { data: { total_count: items.length, [key]: items.slice((page - 1) * per_page, page * per_page) } };
-}
-const actions = {
-  async listWorkflowRuns(input) {
-    if (input.workflow_id !== 'upstream-canary.yaml') {
-      process.exitCode = 1;
-      throw new Error(`Unexpected workflow query: ${input.workflow_id}`);
-    }
-    calls.push(['listRuns', input.page || 1, input.per_page]);
-    failIf('runs', 'workflow runs');
-    const rows = runs.filter(r => !r.status || r.status === input.status).map(({ artifacts, ...run }) => run);
-    return page(rows, 'workflow_runs', input);
-  },
-  async listWorkflowRunArtifacts(input) {
-    calls.push(['listArtifacts', input.run_id, input.page || 1]);
-    failIf(input.run_id, 'run artifacts');
-    return page(runs.find(r => r.id === input.run_id).artifacts, 'artifacts', input);
-  },
-};
-if (attempt_jobs !== undefined) actions.listJobsForWorkflowRunAttempt = async () => ({ data: { jobs: attempt_jobs } });
-const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-new AsyncFunction('github', 'context', 'core', 'require', script)(
-  { rest: { actions } }, { repo: { owner: 'fixture', repo: 'fixture' }, runId: run_id, runAttempt: run_attempt },
-  { setOutput: (k, v) => { outputs[k] = v; } }, require
-).then(() => console.log(JSON.stringify({ ok: true, outputs, calls }))).catch(e => {
-  console.error(e.message);
-  console.log(JSON.stringify({ ok: false, message: e.message, outputs, calls }));
-  process.exitCode = 1;
-});
-"""
-
-
 @pytest.fixture
-def run_discovery_js(tmp_path, node_bin):
-    def run(script, runs, *, run_id=9999, extra_env=None, **scenario):
-        return subprocess.run(
-            [node_bin, "-e", _DISCOVERY_DRIVER],
-            input=json.dumps(dict(script=script, runs=runs, run_id=run_id, **scenario)),
-            cwd=tmp_path,
-            env={
-                **{k: v for k, v in os.environ.items() if k != "GITHUB_RUN_ATTEMPT"},
-                "CURSOR_DISCOVERY_RETRY_MS": "2",
-                **(extra_env or {}),
-            },
-            text=True,
-            capture_output=True,
-        )
+def run_discovery(tmp_path, monkeypatch):
+    # Freeze the retention clock just after the fixture runs.
+    monkeypatch.setattr(post_merge.time, "time", lambda: 1_795_800_000)
+    monkeypatch.setenv("GH_TOKEN", "fixture")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "fixture/fixture")
+    monkeypatch.setenv("CURSOR_DISCOVERY_RETRY_MS", "0")
+
+    def run(
+        script,
+        runs,
+        *,
+        run_id=9999,
+        run_attempt=1,
+        extra_env=None,
+        error=None,
+        transient_count=None,
+        attempt_jobs=None,
+    ):
+        output = tmp_path / "outputs"
+        output.write_text("")
+        monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+        monkeypatch.setenv("GITHUB_RUN_ID", str(run_id))
+        monkeypatch.setenv("GITHUB_RUN_ATTEMPT", str(run_attempt))
+        for key, value in (extra_env or {}).items():
+            monkeypatch.setenv(key, value)
+
+        def urlopen(request, timeout):
+            nonlocal transient_count
+            url = urllib.parse.urlsplit(request.full_url)
+            query = dict(urllib.parse.parse_qsl(url.query))
+            assert query["per_page"] == "100"
+            start = (int(query["page"]) - 1) * 100
+            if url.path.endswith("/workflows/upstream-canary.yaml/runs"):
+                assert query["branch"] == "main"
+                key, field = "runs", "workflow_runs"
+                rows = [
+                    r for r in runs if r.get("status", "completed") == query["status"]
+                ]
+            elif url.path.endswith("/artifacts"):
+                key, field = int(url.path.split("/")[-2]), "artifacts"
+                rows = next(r["artifacts"] for r in runs if r["id"] == key)
+            else:
+                assert url.path.endswith(f"/runs/{run_id}/attempts/{run_attempt}/jobs")
+                key, field, rows = "jobs", "jobs", attempt_jobs
+            if key == error and transient_count != 0:
+                if transient_count is not None:
+                    transient_count -= 1
+                raise urllib.error.HTTPError(
+                    request.full_url, 503, "Unavailable", {}, None
+                )
+            # A null jobs total must still advance past a full first page.
+            total = None if field == "jobs" else len(rows)
+            page = {"total_count": total, field: rows[start : start + 100]}
+            return io.BytesIO(json.dumps(page).encode())
+
+        monkeypatch.setattr(post_merge.urllib.request, "urlopen", urlopen)
+        args = shlex.split(os.path.expandvars(script.replace("\\\n", "")))
+        assert args[:2] == ["python3", "scripts/ci/ppu_upstream_post_merge.py"]
+        assert post_merge.main(args[2:]) == 0
+        return dict(line.split("=", 1) for line in output.read_text().splitlines())
 
     return run
 
 
 def test_cursor_discovery_pagination_retries_and_late_reruns(
-    discovery_scripts, run_discovery_js, release
+    discovery_scripts, run_discovery, release
 ):
     prior_script, latest_script = discovery_scripts
     main_cursor = release.publish("main-cursor", None, "probe", release.main_green)
@@ -5754,32 +5840,20 @@ def test_cursor_discovery_pagination_retries_and_late_reruns(
     ]
 
     # [P1 r4702066251] Persistent 503 on artifact listing or run listing MUST fail closed:
-    p_art_503 = run_discovery_js(prior_script, base_runs, error=12)
-    assert p_art_503.returncode != 0
-    assert "503 while listing run artifacts" in p_art_503.stderr
+    for error in (12, "runs"):
+        with pytest.raises(RuntimeError, match="failed after 3 attempts: HTTP 503"):
+            run_discovery(prior_script, base_runs, error=error)
 
-    p_runs_503 = run_discovery_js(prior_script, base_runs, error="runs")
-    assert p_runs_503.returncode != 0
-    assert "503 while listing workflow runs" in p_runs_503.stderr
-
-    # Transient single/double 503 recovers cleanly via retry:
-    p_rec_art = run_discovery_js(
-        prior_script, base_runs, error=12, transient_count=2, recover=True
-    )
-    assert p_rec_art.returncode == 0, p_rec_art.stderr
-    assert (
-        json.loads(p_rec_art.stdout)["outputs"]["prior_cursor_artifact"]
-        == "upstream-post-merge-cursor-12-1"
-    )
+    recovered = run_discovery(prior_script, base_runs, error=12, transient_count=2)
+    assert recovered["prior_cursor_artifact"] == "upstream-post-merge-cursor-12-1"
 
     # 20 and 125 cursorless runs (spanning 2 pages of per_page=100) still recover run 12:
     for cursorless_n in (20, 125):
         padded = [
             {"id": 2000 - idx, "artifacts": []} for idx in range(cursorless_n)
         ] + base_runs
-        p_pad = run_discovery_js(prior_script, padded)
-        assert p_pad.returncode == 0, p_pad.stderr
-        out_pad = json.loads(p_pad.stdout)["outputs"]
+        p_pad = run_discovery(prior_script, padded)
+        out_pad = p_pad
         assert out_pad["prior_canary_run_id"] == "12"
         assert out_pad["prior_cursor_artifact"] == "upstream-post-merge-cursor-12-1"
         dec_pad = release.route(
@@ -5797,17 +5871,12 @@ def test_cursor_discovery_pagination_retries_and_late_reruns(
         }
         for idx in range(110)
     ] + [_cursor_artifact(12, 1, 12)]
-    p_art_pages = run_discovery_js(prior_script, [{"id": 12, "artifacts": noise_arts}])
-    assert p_art_pages.returncode == 0, p_art_pages.stderr
-    assert (
-        json.loads(p_art_pages.stdout)["outputs"]["prior_cursor_artifact"]
-        == "upstream-post-merge-cursor-12-1"
-    )
+    p_art_pages = run_discovery(prior_script, [{"id": 12, "artifacts": noise_arts}])
+    assert p_art_pages["prior_cursor_artifact"] == "upstream-post-merge-cursor-12-1"
 
     # Genuine first run (0 cursors across successful listings) outputs empty strings:
-    p_empty = run_discovery_js(prior_script, [{"id": 50, "artifacts": []}])
-    assert p_empty.returncode == 0
-    assert json.loads(p_empty.stdout)["outputs"] == {
+    p_empty = run_discovery(prior_script, [{"id": 50, "artifacts": []}])
+    assert p_empty == {
         "prior_canary_run_id": "",
         "prior_cursor_artifact": "",
     }
@@ -5829,9 +5898,8 @@ def test_cursor_discovery_pagination_retries_and_late_reruns(
             "artifacts": [_cursor_artifact(12, 2, 14), _cursor_artifact(12, 1, 12)],
         },
     ]
-    p_late = run_discovery_js(prior_script, runs_late)
-    assert p_late.returncode == 0, p_late.stderr
-    assert json.loads(p_late.stdout)["outputs"] == {
+    p_late = run_discovery(prior_script, runs_late)
+    assert p_late == {
         "prior_canary_run_id": "12",
         "prior_cursor_artifact": "upstream-post-merge-cursor-12-2",
     }
@@ -5848,7 +5916,7 @@ def test_cursor_discovery_pagination_retries_and_late_reruns(
     assert after_c["last_ppu_green_sha"] == release.a
 
     # Partial failed-job rerun on run 12 (`route` did not re-run; saw `11-1` while run 13 published `13-1`):
-    p_superseded = run_discovery_js(
+    p_superseded = run_discovery(
         latest_script,
         [
             {"id": 13, "artifacts": [_cursor_artifact(13, 1, 13)]},
@@ -5858,26 +5926,23 @@ def test_cursor_discovery_pagination_retries_and_late_reruns(
         run_id=12,
         extra_env={"ROUTE_PRIOR_CURSOR_ARTIFACT": "upstream-post-merge-cursor-11-1"},
     )
-    assert p_superseded.returncode == 0, p_superseded.stderr
-    assert json.loads(p_superseded.stdout)["outputs"] == {
+    assert p_superseded == {
         "has_newer_external_cursor": "true",
         "latest_canary_run_id": "13",
         "latest_cursor_artifact": "upstream-post-merge-cursor-13-1",
     }
     # A rerun whose route already loaded the latest cursor needs no replacement.
-    p_same_ext = run_discovery_js(
+    p_same_ext = run_discovery(
         latest_script,
         [
             {"id": 12, "artifacts": [_cursor_artifact(12, 1, 12)]},
             {"id": 11, "artifacts": [_cursor_artifact(11, 1, 11)]},
         ],
         run_id=12,
+        run_attempt=2,
         extra_env={"ROUTE_PRIOR_CURSOR_ARTIFACT": "upstream-post-merge-cursor-12-1"},
     )
-    assert p_same_ext.returncode == 0
-    assert (
-        json.loads(p_same_ext.stdout)["outputs"]["has_newer_external_cursor"] == "false"
-    )
+    assert p_same_ext["has_newer_external_cursor"] == "false"
 
 
 def test_untagged_branch_revocation_survives_history_limit(tmp_path, release):
@@ -6150,16 +6215,15 @@ def test_daily_pin_does_not_target_stale_route_or_context(canary_jobs):
 
 
 def test_cursor_discovery_run_attempt_isolation(
-    tmp_path, canary_jobs, discovery_scripts, run_discovery_js
+    canary_jobs, discovery_scripts, run_discovery
 ):
-    discover_js, latest_js = discovery_scripts
-    (tmp_path / "state").mkdir()
+    prior_script, latest_script = discovery_scripts
 
     def run_attempt(
         script, records, *, current, run_attempt, prior="", attempt_jobs=None
     ):
         scenario = {} if attempt_jobs is None else {"attempt_jobs": attempt_jobs}
-        proc = run_discovery_js(
+        return run_discovery(
             script,
             records,
             run_id=current,
@@ -6174,7 +6238,6 @@ def test_cursor_discovery_run_attempt_isolation(
                 "RUN_PPU": "true",
             },
         )
-        return json.loads(proc.stdout)
 
     # 1. Full rerun of active run 12 (`status="in_progress"`, `attempt=2`) restores `12-1`:
     in_prog_records = [
@@ -6195,11 +6258,8 @@ def test_cursor_discovery_run_attempt_isolation(
             "artifacts": [_cursor_artifact(11, 1, 11, "2026-11-26T00:11:00Z")],
         },
     ]
-    own_res = run_attempt(discover_js, in_prog_records, current=12, run_attempt=2)
-    assert own_res["ok"] is True
-    assert (
-        own_res["outputs"]["prior_cursor_artifact"] == "upstream-post-merge-cursor-12-1"
-    )
+    own_res = run_attempt(prior_script, in_prog_records, current=12, run_attempt=2)
+    assert own_res["prior_cursor_artifact"] == "upstream-post-merge-cursor-12-1"
 
     # 2. Publisher-only partial retry (`retested_lanes == 0`) after external `13-1` fails closed:
     partial_records = [
@@ -6213,22 +6273,21 @@ def test_cursor_discovery_run_attempt_isolation(
         },
         *in_prog_records,
     ]
-    pub_only_res = run_attempt(
-        latest_js,
-        partial_records,
-        current=12,
-        prior="upstream-post-merge-cursor-11-1",
-        run_attempt=2,
-        attempt_jobs=[
-            {
-                "name": "Publish allowlisted summary & dual-track triage",
-                "status": "in_progress",
-                "conclusion": None,
-            }
-        ],
-    )
-    assert pub_only_res["ok"] is False
-    assert "retested_lanes=0" in pub_only_res["message"]
+    with pytest.raises(RuntimeError, match="retested_lanes=0"):
+        run_attempt(
+            latest_script,
+            partial_records,
+            current=12,
+            prior="upstream-post-merge-cursor-11-1",
+            run_attempt=2,
+            attempt_jobs=[
+                {
+                    "name": "Publish allowlisted summary & dual-track triage",
+                    "status": "in_progress",
+                    "conclusion": None,
+                }
+            ],
+        )
 
     def completed_job(job_key: str, leaf: str = "") -> dict[str, str]:
         return {
@@ -6244,32 +6303,34 @@ def test_cursor_discovery_run_attempt_isolation(
         completed_job("rc-fast-sanity", " / Fast sanity glm-5.3"),
         completed_job("rc-model-sanity", " / Model sanity & micro-E2E glm-5.3"),
     ]
-    for attempt_jobs in (rc_gates[-1:], rc_gates[:2], rc_gates[:2] + rc_gates[3:]):
-        partial_res = run_attempt(
-            latest_js,
-            partial_records,
-            current=12,
-            prior="upstream-post-merge-cursor-11-1",
-            run_attempt=2,
-            attempt_jobs=attempt_jobs,
-        )
-        assert partial_res["ok"] is False
+    for attempt_jobs in (
+        rc_gates[-1:],
+        rc_gates[:2],
+        rc_gates[:2] + rc_gates[3:],
+        [completed_job("build", " / Resolve SDK build image"), *rc_gates[1:]],
+        [dict(rc_gates[0], run_attempt=1), *rc_gates[1:]],
+    ):
+        with pytest.raises(RuntimeError, match="partial retry"):
+            run_attempt(
+                latest_script,
+                partial_records,
+                current=12,
+                prior="upstream-post-merge-cursor-11-1",
+                run_attempt=2,
+                attempt_jobs=attempt_jobs,
+            )
 
     # In the same run and attempt all required gates allow adopting the external parent.
     retested_res = run_attempt(
-        latest_js,
+        latest_script,
         partial_records,
         current=12,
         prior="upstream-post-merge-cursor-11-1",
         run_attempt=2,
-        attempt_jobs=rc_gates,
+        attempt_jobs=[{}] * 100 + rc_gates,
     )
-    assert retested_res["ok"] is True
-    assert retested_res["outputs"]["has_newer_external_cursor"] == "true"
-    assert (
-        retested_res["outputs"]["latest_cursor_artifact"]
-        == "upstream-post-merge-cursor-13-1"
-    )
+    assert retested_res["has_newer_external_cursor"] == "true"
+    assert retested_res["latest_cursor_artifact"] == "upstream-post-merge-cursor-13-1"
 
     # Attempt 2 already adopted run 13. Retrying just the publisher must
     # retain that parent even if route's old output still points at run 11.
@@ -6282,18 +6343,17 @@ def test_cursor_discovery_run_attempt_isolation(
         ],
     }
     same_run_retry = run_attempt(
-        latest_js,
+        latest_script,
         [partial_records[0], self_at_three, in_prog_records[1]],
         current=12,
         prior="upstream-post-merge-cursor-11-1",
         run_attempt=3,
         attempt_jobs=[],
     )
-    assert same_run_retry["ok"] is True
-    assert same_run_retry["outputs"]["latest_cursor_artifact"] == (
+    assert same_run_retry["latest_cursor_artifact"] == (
         "upstream-post-merge-cursor-12-2"
     )
-    assert same_run_retry["outputs"]["has_newer_external_cursor"] == "true"
+    assert same_run_retry["has_newer_external_cursor"] == "true"
 
 
 @pytest.fixture(scope="module")
@@ -7160,67 +7220,6 @@ new AsyncFunction("github", "context", "require", p.script)(
     assert json.loads(success.stdout) == {"ok": True, "wroteBranch": True}
 
 
-def _make_sail_build_root(tmp_path, pin):
-    sail_stub = tmp_path / "sail-stub"
-    (sail_stub / "scripts" / "ci").mkdir(parents=True)
-    (sail_stub / ".github").mkdir(parents=True)
-    (sail_stub / "requirements").mkdir(parents=True)
-    (sail_stub / "requirements" / "build.txt").write_text("wheel\n", encoding="utf-8")
-    (sail_stub / ".github" / "vllm-main-verified.commit").write_text(
-        pin + "\n", encoding="utf-8"
-    )
-    shutil.copy2(
-        REPO_ROOT / "scripts/ci/ppu_wheel_manifest.py",
-        sail_stub / "scripts/ci/ppu_wheel_manifest.py",
-    )
-    # Minimal native inputs required by ppu_wheel_manifest.py create
-    for rel in (
-        ".github/workflows/_ppu-build.yaml",
-        "CMakeLists.txt",
-        "pyproject.toml",
-        "scripts/ci/build_ppu_wheels.sh",
-        "scripts/ci/ppu_image_stack.py",
-        "scripts/ci/ppu_native_fingerprint_compat.json",
-        "setup.py",
-        "vllm_sail/native/manifest.py",
-        "vllm_sail/native/plugin_manifest.py",
-        "vllm_sail/native/resources.py",
-        "vllm_sail/native/toolchain.py",
-        "cmake/stub.cmake",
-        "csrc/stub.cpp",
-    ):
-        p = sail_stub / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text("stub\n", encoding="utf-8")
-    (sail_stub / "tests/ppu/policy").mkdir(parents=True)
-    (sail_stub / "recipes/models/Qwen").mkdir(parents=True)
-    (sail_stub / "recipes/models/Qwen/Qwen3.8-27B.yaml").write_text(
-        "schema_version: ppu-serving/v1\n", encoding="utf-8"
-    )
-    shutil.copy2(
-        REPO_ROOT / "scripts/ci/ppu_recipe.py",
-        sail_stub / "scripts/ci/ppu_recipe.py",
-    )
-    return sail_stub
-
-
-def _make_native_wheel_dir(tmp_path):
-    sail_wheels_dir = tmp_path / "sail-wheels"
-    sail_wheels_dir.mkdir()
-
-    with zipfile.ZipFile(
-        sail_wheels_dir / "vllm_sail-0.1.0-cp312-cp312-linux_x86_64.whl", "w"
-    ) as zf:
-        zf.writestr(
-            "vllm_sail-0.1.0.dist-info/METADATA",
-            "Metadata-Version: 2.1\nName: vllm-sail\nVersion: 0.1.0\n",
-        )
-        for mod in wheel_manifest.NATIVE_MODULES:
-            zf.writestr(f"vllm_sail/{mod}.cpython-312-x86_64-linux-gnu.so", b"\x7fELF")
-
-    return sail_wheels_dir
-
-
 def test_daily_cursor_discovery_bounds(canary_jobs):
     wf_jobs = canary_jobs
 
@@ -7580,209 +7579,11 @@ exec {sys.executable} -S "$@"
     assert len(stub_cpu_calls) == stub_calls_before
 
 
-def test_ppu_bisect_build_smoke_timeout_and_cleanup(
-    tmp_path, monkeypatch, cpu_bisect_history, canary_jobs
-):
-    cpu_repo, cpu_pin, cpu_g, cpu_b1, cpu_r = cpu_bisect_history
-    commits_cpu = post_merge.resolve_complete_first_parent_range(
-        cpu_repo, last_green_sha=cpu_g, red_sha=cpu_r
-    )
-    wf_jobs = canary_jobs
-    # 3. [P1 #2b] `ppu-probe-smoke` strips Torch before `cuda.txt`, builds Rust artifacts,
-    #    passes real `ppu_wheel_manifest.py create`, cleans up containers on SIGTERM/SIGKILL timeouts,
-    #    cleans up temp dirs, and catches missing vllm-rs.
-    monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
-    monkeypatch.delenv("GITHUB_RUN_ATTEMPT", raising=False)
+def test_ppu_bisect_uses_pod_probe(canary_jobs):
     assert post_merge.DEFAULT_PPU_SMOKE_TIMEOUT_SEC >= 3900
-
-    ppu_steps = {s.get("id"): s for s in wf_jobs["ppu-probe-smoke"]["steps"]}
-    assert "--tags" in ppu_steps["prepare-bisect"]["run"]
-    assert "ppu-probe-bisect" in ppu_steps["bisect"]["with"]["command"]
-
-    sail_stub = _make_sail_build_root(tmp_path, cpu_pin)
-    _init_git_repo(sail_stub)
-    _commit(sail_stub, "sail")
-
-    sail_wheels_dir = _make_native_wheel_dir(tmp_path)
-    runtime_calls = tmp_path / "runtime-calls.log"
-    trap_ran = tmp_path / "trap-ran.marker"
-    live_containers_dir = tmp_path / "live-containers"
-    live_containers_dir.mkdir()
-    _write_executable(
-        sail_stub / "scripts/ci/ppu_runtime_container.sh",
-        f"""#!/usr/bin/env bash
-set -euo pipefail
-container="vllm-sail-${{GITHUB_RUN_ID:-local}}-${{GITHUB_RUN_ATTEMPT:-1}}-$1"
-cleanup() {{
-  code=$?
-  trap - EXIT
-  set +e
-  touch "{trap_ran}"
-  docker stop --time=2 "$container" >/dev/null 2>&1 || true
-  docker rm --force "$container" >/dev/null 2>&1 || true
-  exit "$code"
-}}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-printf '%s %s\\n' "$1" "${{PPU_CI_EXPECTED_VLLM_COMMIT}}" >> "{runtime_calls}"
-docker create --name "$container" dummy >"${{PPU_CI_ARTIFACT_DIR}}/container-id.txt"
-docker start --attach "$container"
-if [[ "${{PPU_CI_EXPECTED_VLLM_COMMIT}}" == "{cpu_g}" ]]; then
-  exit 0
-fi
-exit 1
-""",
-    )
-
-    docker_calls = tmp_path / "docker-calls.log"
-    fake_docker = tmp_path / "bin" / "docker"
-    fake_docker.parent.mkdir(parents=True)
-    _write_executable(
-        fake_docker,
-        f"""#!/usr/bin/env python3
-import os, signal, sys, time, zipfile
-from pathlib import Path
-args = sys.argv[1:]
-sub = args[0]
-live_dir = Path("{live_containers_dir}")
-with open("{docker_calls}", "a", encoding="utf-8") as f:
-    f.write(" ".join(args) + "\\n")
-
-if sub in ("stop", "rm"):
-    target = args[-1]
-    for marker in list(live_dir.iterdir()):
-        if marker.name == target or marker.read_text(encoding="utf-8").strip() == target:
-            marker.unlink(missing_ok=True)
-    raise SystemExit(0)
-
-if sub == "create":
-    idx = args.index("--name")
-    name = args[idx + 1]
-    cid = f"cid-{{name}}"
-    (live_dir / name).write_text(cid + "\\n", encoding="utf-8")
-    print(cid)
-    raise SystemExit(0)
-
-if sub == "start":
-    target = args[-1]
-    hang_mode = os.environ.get("TEST_RUNTIME_HANG_MODE", "none")
-    if hang_mode == "sigterm":
-        time.sleep(30)
-    elif hang_mode == "sigkill_only":
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        deadline = time.monotonic() + 30.0
-        while time.monotonic() < deadline:
-            if not (live_dir / target).exists():
-                raise SystemExit(0)
-            time.sleep(0.05)
-    raise SystemExit(0)
-
-assert sub == "run", args
-assert "--runtime=runc" in args, args
-assert "NVIDIA_VISIBLE_DEVICES=void" in args, args
-script = args[-1]
-assert "tools/build_rust.py --release" in script, script
-assert "requirements/build/cuda.txt" in script, script
-assert script.index("tools/use_existing_torch.py") < script.index("requirements/build/cuda.txt"), script
-assert "use_existing_torch.py >/dev/null 2>&1 || true" not in script, script
-out_mount = next(a for a in args if a.endswith(":/out"))
-out_dir = Path(out_mount[:-5])
-out_dir.mkdir(parents=True, exist_ok=True)
-omit_rs = os.environ.get("TEST_OMIT_VLLM_RS") == "1"
-with zipfile.ZipFile(out_dir / "vllm-0.1.0-cp312-cp312-linux_x86_64.whl", "w") as zf:
-    zf.writestr("vllm-0.1.0.dist-info/METADATA", "Metadata-Version: 2.1\\nName: vllm\\nVersion: 0.1.0\\n")
-    if not omit_rs:
-        zf.writestr("vllm/vllm-rs", b"rustbin")
-""",
-    )
-    monkeypatch.setenv("PATH", f"{fake_docker.parent}:{os.environ['PATH']}")
-
-    bisect_work = tmp_path / "bisect-work"
-    bisect_work.mkdir()
-
-    run_probe = partial(
-        post_merge.run_ppu_bisect_probe,
-        vllm_repo=cpu_repo,
-        sail_root=sail_stub,
-        sail_wheels_dir=sail_wheels_dir,
-        bisect_dir=bisect_work,
-        build_image="download.t-head.cn/docker_release/pytorch@sha256:" + "a" * 64,
-        verified_pin=cpu_pin,
-        python_exe=sys.executable,
-    )
-
-    def _ppu_probe(sha: str) -> post_merge.ProbeOutcome:
-        pjson = tmp_path / f"ppu-probe-{sha[:8]}.json"
-        run_probe(candidate_sha=sha, output_json=pjson)
-        data = _read_json(pjson)
-        return _probe_outcome(data)
-
-    res_ppu = post_merge.bisect_first_failing_sha(
-        last_green_sha=cpu_g,
-        red_sha=cpu_r,
-        commits=commits_cpu,
-        probe_fn=_ppu_probe,
-        verify_baseline_first=True,
-    )
-    assert res_ppu["bisect_status"] == "converged"
-    assert res_ppu["first_failing_sha"] == cpu_b1
-    assert res_ppu["last_good_sha"] == cpu_g
-    assert list(live_containers_dir.iterdir()) == []
-    # Temp wheels.*/art.* dirs must be cleaned up on both pass and fail.
-    assert not list(bisect_work.glob("wheels.*"))
-    assert not list(bisect_work.glob("art.*"))
-
-    # Timeout counterexample 1: SIGTERM runs bash cleanup trap and cleans container.
-    trap_ran.unlink(missing_ok=True)
-    monkeypatch.setenv("TEST_RUNTIME_HANG_MODE", "sigterm")
-    to_sigterm_json = tmp_path / "ppu-probe-timeout-sigterm.json"
-    to_sigterm_rc = run_probe(
-        candidate_sha=cpu_g,
-        output_json=to_sigterm_json,
-        smoke_timeout_sec=0.3,
-        terminate_grace_sec=2.0,
-    )
-    assert to_sigterm_rc == 2
-    assert _read_json(to_sigterm_json) == {
-        "is_public_plugin_interface": False,
-        "stage": "ppu_probe_smoke",
-        "status": "infra_error",
-        "target_signature": "Qwen/Qwen3.8-27B",
-    }
-    assert trap_ran.is_file()
-    assert list(live_containers_dir.iterdir()) == []
-    assert not list(bisect_work.glob("wheels.*"))
-    assert not list(bisect_work.glob("art.*"))
-
-    # Timeout counterexample 2: child ignoring SIGTERM falls back to explicit docker stop/rm.
-    monkeypatch.setenv("TEST_RUNTIME_HANG_MODE", "sigkill_only")
-    to_force_json = tmp_path / "ppu-probe-timeout-force.json"
-    to_force_rc = run_probe(
-        candidate_sha=cpu_g,
-        output_json=to_force_json,
-        smoke_timeout_sec=0.2,
-        terminate_grace_sec=0.2,
-    )
-    assert to_force_rc == 2
-    assert list(live_containers_dir.iterdir()) == []
-    assert "rm --force vllm-sail-local-1-recipe-sanity" in docker_calls.read_text(
-        encoding="utf-8"
-    )
-    assert not list(bisect_work.glob("wheels.*"))
-    assert not list(bisect_work.glob("art.*"))
-    monkeypatch.delenv("TEST_RUNTIME_HANG_MODE", raising=False)
-
-    # Negative control: missing vllm/vllm-rs fails cleanly as wheel_build without crashing.
-    monkeypatch.setenv("TEST_OMIT_VLLM_RS", "1")
-    neg_json = tmp_path / "ppu-probe-neg.json"
-    neg_rc = run_probe(candidate_sha=cpu_g, output_json=neg_json)
-    assert neg_rc == 1
-    neg_data = _read_json(neg_json)
-    assert neg_data["status"] == "fail"
-    assert neg_data["stage"] == "wheel_build"
-    assert not list(bisect_work.glob("wheels.*"))
-    assert not list(bisect_work.glob("art.*"))
+    steps = {s.get("id"): s for s in canary_jobs["ppu-probe-smoke"]["steps"]}
+    assert "--tags" in steps["prepare-bisect"]["run"]
+    assert "ppu-probe-bisect" in steps["bisect"]["with"]["command"]
 
 
 @pytest.fixture(scope="module")
@@ -7806,6 +7607,7 @@ def fetched_bisect_repo(tmp_path_factory, mock_upstream_template):
         ("pass", 0, "pass", "ppu_probe_smoke"),
         ("smoke-fail", 1, "fail", "ppu_probe_smoke"),
         ("build-fail", 1, "fail", "wheel_build"),
+        ("missing-rust", 1, "fail", "wheel_build"),
         ("build-timeout", 2, "infra_error", "wheel_build"),
         ("smoke-timeout", 2, "infra_error", "ppu_probe_smoke"),
         ("smoke-sigterm", 143, "infra_error", "ppu_probe_smoke"),
@@ -7830,7 +7632,7 @@ def test_ppu_bisect_probe_in_container(
     shutil.copy2(REPO_ROOT / "scripts/ci/ppu_wheel_manifest.py", ci)
     donor = tmp_path / "donor"
     donor.mkdir()
-    built = make_wheels(donor)
+    built = make_wheels(donor, rust=case != "missing-rust")
     work = tmp_path / "bisect"
     work.mkdir()
     output = tmp_path / "probe-result.json"
@@ -7918,6 +7720,10 @@ case "$CASE" in smoke-sigterm|smoke-timeout) wait-for-signal ;; smoke-fail) exit
         build = args[0] == "bash" and args[1] == "-ceu"
         if build:
             assert "/usr/local/PPU_SDK/envsetup.sh" in args[2]
+            assert "tools/build_rust.py --release" in args[2]
+            assert args[2].index("tools/use_existing_torch.py") < args[2].index(
+                "requirements/build/cuda.txt"
+            )
             args = [
                 *args[:2],
                 args[2].replace("/usr/local/PPU_SDK", str(sdk)),
@@ -7966,7 +7772,7 @@ case "$CASE" in smoke-sigterm|smoke-timeout) wait-for-signal ;; smoke-fail) exit
         verified_pin=VERIFIED_PIN,
         output_json=output,
     )
-    with pytest.raises(ValueError, match="--build-image"):
+    with pytest.raises(ValueError, match="--in-container"):
         post_merge.run_ppu_bisect_probe(**args)
     assert (
         post_merge.run_ppu_bisect_probe(
@@ -8117,260 +7923,6 @@ def test_canary_probe_resolves_immutable_targets(
         "control_sha": last_green or _sha(8),
         "can_bisect": can_bisect,
     }
-
-
-def test_host_ppu_probe_signal_exit_verifies_container_ownership(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Legacy host callers still reclaim only their own containers after a signal."""
-
-    cpu_repo = _init_git_repo(tmp_path / "cpu-vllm")
-    (cpu_repo / "requirements" / "build").mkdir(parents=True, exist_ok=True)
-    (cpu_repo / "tools").mkdir(parents=True, exist_ok=True)
-    (cpu_repo / "requirements" / "common.txt").write_text("wheel\n", encoding="utf-8")
-    (cpu_repo / "requirements" / "build" / "cuda.txt").write_text(
-        "ninja\n", encoding="utf-8"
-    )
-    (cpu_repo / "tools" / "use_existing_torch.py").write_text(
-        "pass\n", encoding="utf-8"
-    )
-    pin_sha = _commit(cpu_repo, "pin")
-
-    sail_stub = _make_sail_build_root(tmp_path, pin_sha)
-    # Stub launcher records genuine container & CID to host ledger, optionally tampers
-    # writable PPU_CI_ARTIFACT_DIR/container-id.txt, then exits 137 via docker start.
-    _write_executable(
-        sail_stub / "scripts/ci/ppu_runtime_container.sh",
-        """#!/usr/bin/env bash
-set -euo pipefail
-run_id_tag="${GITHUB_RUN_ID:-local}"
-run_attempt_tag="${GITHUB_RUN_ATTEMPT:-1}"
-container="vllm-sail-${run_id_tag}-${run_attempt_tag}-$1"
-if [[ -n "${PPU_CI_OWNED_CONTAINERS_FILE:-}" && ! -L "${PPU_CI_OWNED_CONTAINERS_FILE}" ]]; then
-  (umask 077; printf '%s\\n' "${container}" >>"${PPU_CI_OWNED_CONTAINERS_FILE}") || true
-fi
-docker create --name "${container}" \\
-  --label "io.vllm-sail.managed=true" \\
-  --label "io.vllm-sail.run-id=${run_id_tag}" \\
-  --label "io.vllm-sail.run-attempt=${run_attempt_tag}" \\
-  --label "io.vllm-sail.mode=$1" \\
-  dummy >"${PPU_CI_ARTIFACT_DIR}/container-id.txt"
-if [[ -n "${PPU_CI_OWNED_CONTAINERS_FILE:-}" && ! -L "${PPU_CI_OWNED_CONTAINERS_FILE}" ]]; then
-  cid="$(tr -d '[:space:]' < "${PPU_CI_ARTIFACT_DIR}/container-id.txt" 2>/dev/null || true)"
-  [[ -n "${cid}" ]] && (umask 077; printf '%s\\n' "${cid}" >>"${PPU_CI_OWNED_CONTAINERS_FILE}") || true
-fi
-if [[ -n "${TEST_TAMPER_CID:-}" ]]; then
-  printf '%s\\n' "${TEST_TAMPER_CID}" >"${PPU_CI_ARTIFACT_DIR}/container-id.txt"
-fi
-docker start --attach "${container}"
-""",
-    )
-    _init_git_repo(sail_stub)
-    _commit(sail_stub, "sail")
-
-    sail_wheels_dir = _make_native_wheel_dir(tmp_path)
-
-    live_containers_dir = tmp_path / "live-containers"
-    live_containers_dir.mkdir()
-    docker_calls = tmp_path / "docker-calls.log"
-    real_docker = tmp_path / "bin" / "docker"
-    real_docker.parent.mkdir(parents=True)
-    _write_executable(
-        real_docker,
-        f"""#!/usr/bin/env python3
-import hashlib, json, os, re, sys, zipfile
-from pathlib import Path
-
-args = sys.argv[1:]
-sub = args[0]
-live_dir = Path("{live_containers_dir}")
-with open("{docker_calls}", "a", encoding="utf-8") as f:
-    f.write(" ".join(args) + "\\n")
-
-def _load_all():
-    out = []
-    for p in sorted(live_dir.iterdir()):
-        if not p.is_file():
-            continue
-        raw = p.read_text(encoding="utf-8").strip()
-        try:
-            doc = json.loads(raw)
-        except ValueError:
-            doc = {{"name": p.name, "cid": raw, "labels": {{}}}}
-        out.append((p, doc))
-    return out
-
-def _find_by_target(target):
-    return [
-        (p, doc)
-        for p, doc in _load_all()
-        if p.name == target or doc.get("name") == target or doc.get("cid") == target
-    ]
-
-if sub == "stop":
-    target = args[-1]
-    hits = _find_by_target(target)
-    if not hits:
-        print(f"Error response from daemon: No such container: {{target}}", file=sys.stderr)
-        raise SystemExit(1)
-    raise SystemExit(0)
-
-if sub == "rm":
-    target = args[-1]
-    hits = _find_by_target(target)
-    if not hits:
-        print(f"Error response from daemon: No such container: {{target}}", file=sys.stderr)
-        raise SystemExit(1)
-    for p, _ in hits:
-        p.unlink(missing_ok=True)
-    raise SystemExit(0)
-
-if sub == "ps":
-    filters = []
-    idx = 1
-    while idx < len(args):
-        if args[idx] == "--filter" and idx + 1 < len(args):
-            filters.append(args[idx + 1])
-            idx += 2
-        elif args[idx].startswith("--filter="):
-            filters.append(args[idx].split("=", 1)[1])
-            idx += 1
-        else:
-            idx += 1
-    for _, doc in _load_all():
-        ok = True
-        for flt in filters:
-            if flt.startswith("label="):
-                k, _, v = flt[len("label="):].partition("=")
-                if doc.get("labels", {{}}).get(k) != v:
-                    ok = False
-                    break
-            elif flt.startswith("name="):
-                if not re.search(flt[len("name="):], "/" + doc.get("name", "")):
-                    ok = False
-                    break
-        if ok:
-            print(doc["cid"])
-    raise SystemExit(0)
-
-if sub == "inspect":
-    target = args[-1]
-    hits = _find_by_target(target)
-    if not hits:
-        print(f"Error: No such object: {{target}}", file=sys.stderr)
-        raise SystemExit(1)
-    _, doc = hits[0]
-    labels = doc.get("labels", {{}})
-    if "{{.Id}}" in " ".join(args) or ".Id" in " ".join(args):
-        print(doc["cid"])
-    else:
-        print(f"{{labels.get('io.vllm-sail.run-id', '')}}:{{labels.get('io.vllm-sail.run-attempt', '')}}:/{{doc.get('name', '')}}")
-    raise SystemExit(0)
-
-if sub == "create":
-    name = args[args.index("--name") + 1]
-    labels = {{}}
-    i = 1
-    while i < len(args):
-        if args[i] == "--label" and i + 1 < len(args):
-            k, _, v = args[i + 1].partition("=")
-            labels[k] = v
-            i += 2
-        else:
-            i += 1
-    cid = hashlib.sha256(name.encode("utf-8")).hexdigest()
-    (live_dir / name).write_text(json.dumps({{"name": name, "cid": cid, "labels": labels}}), encoding="utf-8")
-    print(cid)
-    raise SystemExit(0)
-
-if sub == "start":
-    raise SystemExit(137)
-
-assert sub == "run", args
-out_mount = next(a for a in args if a.endswith(":/out"))
-out_dir = Path(out_mount[:-5])
-out_dir.mkdir(parents=True, exist_ok=True)
-with zipfile.ZipFile(out_dir / "vllm-0.1.0-cp312-cp312-linux_x86_64.whl", "w") as zf:
-    zf.writestr("vllm-0.1.0.dist-info/METADATA", "Metadata-Version: 2.1\\nName: vllm\\nVersion: 0.1.0\\n")
-    zf.writestr("vllm/vllm-rs", b"rustbin")
-""",
-    )
-
-    def _seed(name: str, cid: str, labels: dict[str, str]) -> None:
-        (live_containers_dir / name).write_text(
-            json.dumps({"name": name, "cid": cid, "labels": labels}), encoding="utf-8"
-        )
-
-    foreign_cid = "deadbeef" * 8
-    other_run_cid = "1111" * 16
-    _seed("monitoring-agent", foreign_cid, {})
-    _seed(
-        "vllm-sail-otherrun-1-recipe-sanity",
-        other_run_cid,
-        {
-            "io.vllm-sail.managed": "true",
-            "io.vllm-sail.run-id": "otherrun",
-            "io.vllm-sail.run-attempt": "1",
-        },
-    )
-
-    # Subcase 1: Tampered /artifacts/container-id.txt on 137 exit must be inspected & rejected.
-    monkeypatch.setenv("PATH", f"{real_docker.parent}:{os.environ['PATH']}")
-    monkeypatch.setenv("GITHUB_RUN_ID", "374001")
-    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
-    monkeypatch.setenv("TEST_TAMPER_CID", foreign_cid)
-    ledger_1 = tmp_path / "ledger-1.txt"
-    ledger_1.write_text("", encoding="utf-8")
-    monkeypatch.setenv("PPU_CI_OWNED_CONTAINERS_FILE", str(ledger_1))
-    bisect_1 = tmp_path / "bisect-1"
-    bisect_1.mkdir()
-    calls_before_1 = docker_calls.stat().st_size if docker_calls.exists() else 0
-    rc_1 = post_merge.run_ppu_bisect_probe(
-        vllm_repo=cpu_repo,
-        sail_root=sail_stub,
-        sail_wheels_dir=sail_wheels_dir,
-        bisect_dir=bisect_1,
-        candidate_sha=pin_sha,
-        build_image="download.t-head.cn/docker_release/pytorch@sha256:" + "a" * 64,
-        verified_pin=pin_sha,
-        output_json=tmp_path / "probe-1.json",
-        python_exe=sys.executable,
-    )
-    assert rc_1 == 2
-    calls_1 = docker_calls.read_text(encoding="utf-8")[calls_before_1:].splitlines()
-    assert any(line.startswith("inspect ") and foreign_cid in line for line in calls_1)
-    assert not any(
-        line.startswith(("stop ", "rm ")) and foreign_cid in line for line in calls_1
-    )
-    assert (live_containers_dir / "monitoring-agent").is_file()
-    assert (live_containers_dir / "vllm-sail-otherrun-1-recipe-sanity").is_file()
-    assert not (live_containers_dir / "vllm-sail-374001-1-recipe-sanity").exists()
-
-    # Subcase 2: Legitimate own 64-hex CID on 137 exit is inspected, verified, and removed.
-    monkeypatch.delenv("TEST_TAMPER_CID", raising=False)
-    ledger_2 = tmp_path / "ledger-2.txt"
-    ledger_2.write_text("", encoding="utf-8")
-    monkeypatch.setenv("PPU_CI_OWNED_CONTAINERS_FILE", str(ledger_2))
-    bisect_2 = tmp_path / "bisect-2"
-    bisect_2.mkdir()
-    calls_before_2 = docker_calls.stat().st_size
-    rc_2 = post_merge.run_ppu_bisect_probe(
-        vllm_repo=cpu_repo,
-        sail_root=sail_stub,
-        sail_wheels_dir=sail_wheels_dir,
-        bisect_dir=bisect_2,
-        candidate_sha=pin_sha,
-        build_image="download.t-head.cn/docker_release/pytorch@sha256:" + "a" * 64,
-        verified_pin=pin_sha,
-        output_json=tmp_path / "probe-2.json",
-        python_exe=sys.executable,
-    )
-    assert rc_2 == 2
-    calls_2 = docker_calls.read_text(encoding="utf-8")[calls_before_2:].splitlines()
-    own_cid_2 = hashlib.sha256(b"vllm-sail-374001-1-recipe-sanity").hexdigest()
-    assert any(line.startswith("inspect ") and own_cid_2 in line for line in calls_2)
-    assert any(line.startswith("rm --force ") and own_cid_2 in line for line in calls_2)
-    assert not (live_containers_dir / "vllm-sail-374001-1-recipe-sanity").exists()
 
 
 def _run_smoke_case(
@@ -10540,6 +10092,145 @@ exit 1
     assert "RuntimeError: silent json diagnostic" in silent_err
     assert "/home/runner" not in silent_err
     assert "target_signature=unspecified" in silent_err
+
+
+@pytest.fixture
+def cpu_registration_probe(tmp_path, cpu_patch_probe, monkeypatch):
+    """Run the CPU registration subprocess with real SAIL bootstrap and platform."""
+    upstream = tmp_path / "vllm"
+    upstream.mkdir()
+    (upstream / "__init__.py").touch()
+    (upstream / "logger.py").write_text("from logging import getLogger as init_logger")
+    (upstream / "platforms").mkdir()
+    run = subprocess.run
+
+    def probe(extension, code, *, target=VERIFIED_PIN):
+        (upstream / "version.py").write_text(f"__version__ = '0.0.0+g{target}'")
+        (upstream / "platforms/cuda.py").write_text(
+            f"import vllm.{extension}\n"
+            "class CudaPlatformBase:\n"
+            "    device_id_to_physical_device_id = staticmethod(int)\n"
+        )
+        (tmp_path / "probe_patch.py").write_text(code)
+
+        def register(cmd, **kwargs):
+            # Emulate the installed packages and limit patch loading to the
+            # imports under test, retaining the runner's sitecustomize and env.
+            env = kwargs["env"]
+            env["PYTHONPATH"] += os.pathsep + os.pathsep.join(
+                (str(tmp_path), str(REPO_ROOT))
+            )
+            setup = (
+                "import vllm_sail, runpy\n"
+                "vllm_sail.register_out_of_tree = lambda: runpy.run_module('probe_patch')\n"
+            )
+            return run([cmd[0], "-c", setup + cmd[2]], **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(subprocess, "run", register)
+            rc = cpu_patch_probe(target_sha=target, max_stage="plugin_registration")
+        return rc, _read_json(tmp_path / "cpu-result.json")
+
+    return probe
+
+
+@pytest.mark.parametrize("mask", ["", "-1", "2,3"])
+def test_cpu_registration_without_hgml(cpu_registration_probe, monkeypatch, mask):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", mask)
+    rc, result = cpu_registration_probe(
+        "_C_stable_libtorch",
+        """
+import sys
+from collections import namedtuple
+from types import SimpleNamespace as NS
+from vllm_sail.native import hgml
+
+def no_device(self):
+    raise hgml.HgmlError("hgmlInit_v2 failed with HGML status 9")
+
+hgml.Hgml.__init__ = no_device
+sys.modules["torch"] = NS(cuda=NS(is_initialized=lambda: False),
+                          backends=NS(cuda=NS(enable_cudnn_sdp=lambda _: None)))
+sys.modules["vllm.platforms.interface"] = NS(
+    PlatformEnum=NS(CUDA=0), get_assigned_physical_gpu_ids=lambda: None,
+    DeviceCapability=namedtuple("DeviceCapability", "major minor"))
+sys.modules["vllm.v1.attention.backends.registry"] = NS(AttentionBackendEnum=object)
+from vllm_sail.platform import PPUPlatform
+
+# flash_linear_attention/ops/utils.py evaluates both queries at import time.
+assert PPUPlatform.get_device_name(0) == "PPU-CPU-Probe"
+assert PPUPlatform.get_device_capability(0).major == 8
+assert PPUPlatform.device_count() == 1
+assert PPUPlatform.get_device_total_memory(0) > 0
+assert PPUPlatform.device_control_id_to_physical_device_id(PPUPlatform.get_device_uuid()) == 0
+assert PPUPlatform.get_all_gpu_pci_bus_ids() == {0: "0000:00:00.0"}
+assert hgml.get_hgml().numa_node(0) == 0
+""",
+    )
+    assert rc == 0, result
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == mask
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_cpu_registration_reports_missing_or_broken_extension(
+    cpu_registration_probe, tmp_path, broken
+):
+    # Upstream #77128 imports _C even on empty wheels. A CPU-only import
+    # shim would hide the same registration failure in real PPU pods.
+    if broken:
+        (tmp_path / "vllm/_C.py").write_text("raise ImportError('broken extension')")
+    rc, result = cpu_registration_probe(
+        "_C", "import vllm.platforms.cuda", target=_sha(901)
+    )
+    assert rc == 1
+    assert result["stage"] == "plugin_registration"
+    assert result["error_summary"] == (
+        "ImportError: broken extension"
+        if broken
+        else "ModuleNotFoundError: No module named 'vllm._C'"
+    )
+
+
+@pytest.mark.parametrize("query", ["count", "name"])
+def test_cpu_registration_preserves_real_extension_and_hgml(
+    cpu_registration_probe, tmp_path, query
+):
+    (tmp_path / "vllm/_C.py").write_text("real = True")
+    rc, result = cpu_registration_probe(
+        "_C",
+        f"""
+from types import SimpleNamespace
+import vllm.platforms.cuda
+from vllm_sail.native import hgml
+
+assert vllm._C.real
+
+def broken_query(*args):
+    raise hgml.HgmlError("device {query} query failed")
+
+hgml._instance = SimpleNamespace(count=lambda: 2)
+hgml._instance.{query} = broken_query
+assert hgml.get_hgml() is hgml._instance
+hgml.get_hgml().name(0)
+""",
+    )
+    assert rc == 1
+    assert f"device {query} query failed" in result["error_summary"]
+
+
+def test_cpu_registration_hgml_with_no_devices(cpu_registration_probe):
+    rc, result = cpu_registration_probe(
+        "_C_stable_libtorch",
+        """
+from types import SimpleNamespace
+from vllm_sail.native import hgml
+
+hgml._instance = SimpleNamespace(count=lambda: 0)
+assert hgml.get_hgml().count() == 1
+assert hgml.get_hgml().capability(0) == (8, 9)
+""",
+    )
+    assert rc == 0, result
 
 
 def _run_sdk_shim(check_code, fake_site, **env):

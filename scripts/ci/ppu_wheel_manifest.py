@@ -40,6 +40,7 @@ UPSTREAM_BUILD_INPUTS = (
     ".github/workflows/_ppu-build.yaml",
     "requirements/build.txt",
     "scripts/ci/build_ppu_wheels.sh",
+    "scripts/ci/ppu_build_image.json",
     "scripts/ci/ppu_image_stack.py",
 )
 NATIVE_INPUTS = (
@@ -140,8 +141,23 @@ def wheel_records(directory: Path) -> dict:
     return records
 
 
+def _predates_recipes(source: Path) -> bool:
+    # v0.33 lacks both Recipe inputs and the fingerprint compatibility map.
+    # A partial tree or dangling symlink must still fail normal validation.
+    return not any(
+        os.path.lexists(source / path)
+        for path in (
+            *RECIPE_BUNDLE_INPUTS,
+            FINGERPRINT_COMPAT,
+            "scripts/ci/ppu_build_image.json",
+        )
+    )
+
+
 def _native_files(source: Path):
     for relative in NATIVE_INPUTS:
+        if relative == FINGERPRINT_COMPAT and _predates_recipes(source):
+            continue
         path = source / relative
         if not path.exists():
             raise ValueError(f"native build input is missing: {relative}")
@@ -233,6 +249,8 @@ def _native_fingerprints(
         for relative, path in _native_files(source)
         if relative != FINGERPRINT_COMPAT
     }
+    if _predates_recipes(source):
+        return fingerprint(file_digests), None
     compat = (source / FINGERPRINT_COMPAT).read_bytes()
     file_digests[FINGERPRINT_COMPAT] = hashlib.sha256(compat).hexdigest()
     legacy_digests = (
@@ -294,7 +312,14 @@ def _recipe_bundle_files(source: Path) -> list[tuple[str, Path]]:
         raise ValueError("sail source must be a non-symlink directory")
     resolved_root = source.resolve()
     collected: dict[str, Path] = {}
+    # v0.34 and v0.35 keep model definitions inside tests/ppu.
+    legacy = (
+        not os.path.lexists(source / "recipes")
+        and (source / "tests/ppu/recipes").is_dir()
+    )
     for relative in RECIPE_BUNDLE_INPUTS:
+        if legacy and relative == "recipes":
+            continue
         root = source / relative
         if root.is_symlink() or not root.exists():
             raise ValueError(f"recipe bundle input is missing or symlinked: {relative}")
@@ -329,8 +354,9 @@ def _recipe_bundle_files(source: Path) -> list[tuple[str, Path]]:
                 )
             rel_posix = _safe_archive_relpath(rel_res)
             collected[rel_posix] = candidate
-    if not any(path.startswith("recipes/models/") for path in collected):
-        raise ValueError("recipe bundle must contain recipes/models entries")
+    models = "tests/ppu/recipes" if legacy else "recipes/models"
+    if not any(path.startswith(f"{models}/") for path in collected):
+        raise ValueError(f"recipe bundle must contain {models} entries")
     if "scripts/ci/ppu_recipe.py" not in collected:
         raise ValueError("recipe bundle must contain scripts/ci/ppu_recipe.py")
     return sorted(collected.items())
@@ -766,9 +792,8 @@ def main() -> None:
             )
         wheels = wheel_records(args.directory)
         sail_wheel = args.directory / wheels["vllm-sail"]["file"]
-        tree_sha256 = build_recipes_archive(
-            args.sail_source, args.directory / RECIPES_ARCHIVE
-        )
+        if (args.directory / MANIFEST).is_symlink():
+            raise ValueError("wheel manifest destination cannot be a symlink")
         # K8s staging may omit the SAIL checkout's .git directory. The probe
         # supplies the revision verified on the runner in that case.
         if args.sail_commit and not (args.sail_source / ".git").exists():
@@ -790,12 +815,15 @@ def main() -> None:
                 "vllm-sail": sail_commit,
             },
             "wheels": wheels,
-            "recipe_tree_sha256": tree_sha256,
             "native_reuse": {
                 "fingerprint": native_fingerprint(args.sail_source, **settings),
                 "extensions": native_extension_records(sail_wheel),
             },
         }
+        if not _predates_recipes(args.sail_source):
+            result["recipe_tree_sha256"] = build_recipes_archive(
+                args.sail_source, args.directory / RECIPES_ARCHIVE
+            )
         if args.vllm_fingerprint:
             if not _is_sha256(args.vllm_fingerprint):
                 parser.error("invalid vLLM build fingerprint")

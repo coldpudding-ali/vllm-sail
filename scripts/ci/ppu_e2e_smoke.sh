@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 #
-# PPU end-to-end smoke test, executed inside the CUDA-compatible runtime
-# container created on a self-hosted PPU runner. It installs the CI-built vLLM
-# and vLLM SAIL wheels, self-checks the SAIL platform, serves a model from the
-# read-only NAS checkpoint mount, and verifies one chat completion end to end.
+# The model-test pod installs the CI-built vLLM and vLLM SAIL wheels,
+# self-checks the SAIL platform, serves a model from the read-only NAS
+# checkpoint mount, and verifies one chat completion end to end.
 #
-# Environment contract (injected by ppu_runtime_container.sh):
+# Environment contract (injected by ppu_k8s_pod_entrypoint.sh):
 #   MODEL_ID            Hugging Face repository ID resolved from the offline cache
 #   SERVED_NAME         served-model-name exposed by vLLM
 #   TP_SIZE             tensor-parallel size (matches the pod's PPU card count)

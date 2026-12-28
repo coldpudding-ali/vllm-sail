@@ -57,6 +57,7 @@ jobs:
         shell: bash
     timeout-minutes: 15
     outputs:
+      build_image: ${{ steps.sdk.outputs.build_image }}
       verified_pin: ${{ steps.pin.outputs.verified_pin }}
       sail_main_sha: ${{ steps.pin.outputs.sail_main_sha }}
       acceptance_digest: ${{ steps.pin.outputs.acceptance_digest }}
@@ -78,6 +79,10 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+
+      - name: Resolve SDK build image
+        id: sdk
+        run: python3 -I scripts/ci/ppu_ci_images.py --build-image --github-output "$GITHUB_OUTPUT"
 
       - name: Resolve the verified upstream pin from SAIL main
         id: pin
@@ -107,205 +112,12 @@ jobs:
 
       - name: Discover prior cursor
         id: prior
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const fs = require("fs");
-            fs.mkdirSync("state", { recursive: true });
-            const { owner, repo } = context.repo;
-            const retryBaseMs = Number(process.env.CURSOR_DISCOVERY_RETRY_MS || 200);
-            const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-            async function withRetry(label, fn, attempts = 3) {
-              let lastErr;
-              for (let i = 1; i <= attempts; i++) {
-                try {
-                  return await fn();
-                } catch (err) {
-                  lastErr = err;
-                  if (i < attempts && retryBaseMs > 0) {
-                    await sleep(retryBaseMs * i);
-                  }
-                }
-              }
-              throw new Error(
-                `${label} failed after ${attempts} attempts: ${lastErr && lastErr.message ? lastErr.message : lastErr}`
-              );
-            }
-
-            // Discover globally newest non-expired post-merge cursor artifact across the
-            // retention window (including late reruns of older workflow runs), failing closed
-            // on any unrecovered GitHub REST error instead of falling back to stale/empty state.
-            const perPage = 100;
-            const nowMs = Date.now();
-            const maxRunCreatedAgeMs = 65 * 24 * 60 * 60 * 1000;
-            const maxRunUpdatedAgeMs = 32 * 24 * 60 * 60 * 1000;
-
-            function isBetterCursor(cand, best) {
-              if (!best) return true;
-              if (cand.runId === best.runId && cand.attempt !== best.attempt) {
-                return cand.attempt > best.attempt;
-              }
-              if (
-                Number.isFinite(cand.createdMs) &&
-                Number.isFinite(best.createdMs) &&
-                cand.createdMs !== best.createdMs
-              ) {
-                return cand.createdMs > best.createdMs;
-              }
-              if (cand.id > 0 && best.id > 0 && cand.id !== best.id) {
-                return cand.id > best.id;
-              }
-              if (cand.runId !== best.runId) {
-                return cand.runId > best.runId;
-              }
-              return cand.attempt > best.attempt;
-            }
-
-            let best = null;
-            async function scanRunCursorArtifacts(runId, maxExclusiveAttempt = 0) {
-              let artPage = 1;
-              let seenArts = 0;
-              while (true) {
-                const artsRes = await withRetry(
-                  `listWorkflowRunArtifacts(run_id=${runId}, page=${artPage})`,
-                  () =>
-                    github.rest.actions.listWorkflowRunArtifacts({
-                      owner,
-                      repo,
-                      run_id: runId,
-                      per_page: 100,
-                      page: artPage,
-                    })
-                );
-                const artData = (artsRes && artsRes.data) || {};
-                const artifacts = Array.isArray(artData.artifacts) ? artData.artifacts : [];
-                for (const a of artifacts) {
-                  if (!a || a.expired || typeof a.name !== "string") continue;
-                  if (!a.name.startsWith("upstream-post-merge-cursor-")) continue;
-                  const m = a.name.match(/-(\d+)$/);
-                  const cand = {
-                    runId,
-                    name: a.name,
-                    id: Number(a.id || 0),
-                    attempt: Number((m && m[1]) || 0),
-                    createdMs: a.created_at ? Date.parse(a.created_at) : NaN,
-                  };
-                  if (maxExclusiveAttempt > 0 && cand.attempt >= maxExclusiveAttempt) {
-                    continue;
-                  }
-                  if (isBetterCursor(cand, best)) {
-                    best = cand;
-                  }
-                }
-                seenArts += artifacts.length;
-                const totalArts = typeof artData.total_count === "number" ? artData.total_count : null;
-                if (artifacts.length < 100 || (totalArts !== null && seenArts >= totalArts)) {
-                  break;
-                }
-                artPage += 1;
-              }
-            }
-
-            // Include this workflow run's own committed prior attempts when running a full rerun
-            // (active runs have status="in_progress" and are omitted from status="completed").
-            let scannedOwnRun = false;
-            const inProgRes = await withRetry(
-              "listWorkflowRuns(upstream-canary.yaml, in_progress)",
-              () =>
-                github.rest.actions.listWorkflowRuns({
-                  owner,
-                  repo,
-                  workflow_id: "upstream-canary.yaml",
-                  branch: "main",
-                  status: "in_progress",
-                  per_page: perPage,
-                  page: 1,
-                })
-            );
-            const inProgRuns = Array.isArray(inProgRes && inProgRes.data && inProgRes.data.workflow_runs)
-              ? inProgRes.data.workflow_runs
-              : [];
-            const selfActive = inProgRuns.find((r) => r && r.id === context.runId);
-            if (selfActive) {
-              scannedOwnRun = true;
-              const ownAttempt = Number(
-                process.env.GITHUB_RUN_ATTEMPT || context.runAttempt || selfActive.run_attempt || 0
-              );
-              await scanRunCursorArtifacts(selfActive.id, ownAttempt);
-            }
-
-            let page = 1;
-            let seenRuns = 0;
-            let reachedRetentionHorizon = false;
-            while (!reachedRetentionHorizon) {
-              const canaryRes = await withRetry(
-                `listWorkflowRuns(upstream-canary.yaml, page=${page})`,
-                () =>
-                  github.rest.actions.listWorkflowRuns({
-                    owner,
-                    repo,
-                    workflow_id: "upstream-canary.yaml",
-                    branch: "main",
-                    status: "completed",
-                    per_page: perPage,
-                    page,
-                  })
-              );
-              const data = (canaryRes && canaryRes.data) || {};
-              const runs = Array.isArray(data.workflow_runs) ? data.workflow_runs : [];
-              if (runs.length === 0) break;
-
-              for (const run of runs) {
-                if (!run || typeof run.id !== "number") continue;
-                if (run.id === context.runId) {
-                  if (!scannedOwnRun) {
-                    scannedOwnRun = true;
-                    const ownAttempt = Number(
-                      process.env.GITHUB_RUN_ATTEMPT || context.runAttempt || run.run_attempt || 0
-                    );
-                    await scanRunCursorArtifacts(run.id, ownAttempt);
-                  }
-                  continue;
-                }
-
-                const runCreatedMs = run.created_at ? Date.parse(run.created_at) : NaN;
-                const runUpdatedMs = run.updated_at ? Date.parse(run.updated_at) : NaN;
-                if (Number.isFinite(runCreatedMs) && nowMs - runCreatedMs > maxRunCreatedAgeMs) {
-                  reachedRetentionHorizon = true;
-                  break;
-                }
-                const latestTouchMs = Number.isFinite(runUpdatedMs) ? runUpdatedMs : runCreatedMs;
-                if (Number.isFinite(latestTouchMs) && nowMs - latestTouchMs > maxRunUpdatedAgeMs) {
-                  continue;
-                }
-                if (
-                  best &&
-                  Number.isFinite(best.createdMs) &&
-                  run.run_attempt === 1 &&
-                  Number.isFinite(runUpdatedMs) &&
-                  runUpdatedMs + 60000 < best.createdMs
-                ) {
-                  continue;
-                }
-
-                await scanRunCursorArtifacts(run.id, 0);
-              }
-
-              seenRuns += runs.length;
-              const totalRuns = typeof data.total_count === "number" ? data.total_count : null;
-              if (runs.length < perPage || (totalRuns !== null && seenRuns >= totalRuns)) {
-                break;
-              }
-              page += 1;
-            }
-
-            if (best) {
-              core.setOutput("prior_canary_run_id", String(best.runId));
-              core.setOutput("prior_cursor_artifact", best.name);
-            } else {
-              core.setOutput("prior_canary_run_id", "");
-              core.setOutput("prior_cursor_artifact", "");
-            }
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/ci/ppu_upstream_post_merge.py discover-cursor \
+            --repository "$GITHUB_REPOSITORY" --current-run-id "$GITHUB_RUN_ID" \
+            --current-run-attempt "$GITHUB_RUN_ATTEMPT" --github-output "$GITHUB_OUTPUT"
 
       - name: Restore prior cursor artifact when available
         if: steps.prior.outputs.prior_canary_run_id != ''
@@ -434,7 +246,7 @@ jobs:
     with:
       pr_head_sha: ${{ github.sha }}
       # Candidate wheels and the canary's CPU/PPU checks share this SDK.
-      build_image: download.t-head.cn/docker_release/pytorch@sha256:d339b143cdb53f9ae686d2c6fb501c295e41da2025e66c285552339bd305764b
+      build_image: ${{ needs.route.outputs.build_image }}
       vllm_ref: ${{ needs.route.outputs.target_sha }}
       resolve_native_donors: true
       diagnostics_mode: public
@@ -456,7 +268,7 @@ jobs:
       has_cpu_artifact: ${{ steps.cpu_meta.outputs.has_cpu_artifact }}
       cpu_artifact_name: ${{ steps.cpu_meta.outputs.cpu_artifact_name }}
     container:
-      image: download.t-head.cn/docker_release/pytorch@sha256:d339b143cdb53f9ae686d2c6fb501c295e41da2025e66c285552339bd305764b
+      image: ${{ needs.route.outputs.build_image }}
     env:
       SAIL_PIP_INDEX_URL: https://mirrors.aliyun.com/pypi/simple/
       MAX_JOBS: "16"
@@ -870,10 +682,7 @@ jobs:
         with:
           github-server-url: https://github.com
           ref: ${{ github.sha }}
-          sparse-checkout: |
-            scripts/ci/ppu_k8s_pod_entrypoint.sh
-            scripts/ci/ppu_recipe_retention.py
-          sparse-checkout-cone-mode: false
+          sparse-checkout: scripts/ci
           path: ${{ steps.runtime.outputs.trusted_rel }}
           persist-credentials: false
 
@@ -925,65 +734,11 @@ jobs:
 
       - name: Set the CI runtime image
         id: runtime-image
-        uses: actions/github-script@v7
-        with:
-          retries: 3
-          script: |
-            if (!/^[0-9a-f]{40}$/.test(context.sha)) {
-              throw new Error('Expected 40-character workflow commit SHA');
-            }
-            const { data } = await github.rest.repos.getContent({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              path: 'scripts/ci/ppu_ci_images.json',
-              ref: context.sha,
-            });
-            if (Array.isArray(data) || data.type !== 'file' || typeof data.content !== 'string') {
-              throw new Error('scripts/ci/ppu_ci_images.json must be a regular file');
-            }
-            const parsed = JSON.parse(Buffer.from(data.content, 'base64').toString('utf8'));
-            const keys = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? Object.keys(parsed).sort().join(',') : '';
-            if (keys !== 'runtime_image,schema' || parsed.schema !== 1 || typeof parsed.runtime_image !== 'string') {
-              throw new Error('Invalid schema in scripts/ci/ppu_ci_images.json');
-            }
-            const image = parsed.runtime_image;
-            const validHost = (hostPort) => {
-              let host = hostPort;
-              let hasPort = false;
-              if (hostPort.includes(':')) {
-                const idx = hostPort.lastIndexOf(':');
-                host = hostPort.slice(0, idx);
-                const portStr = hostPort.slice(idx + 1);
-                if (!/^[1-9][0-9]{0,4}$/.test(portStr) || Number(portStr) > 65535) return false;
-                hasPort = true;
-              }
-              if (!host || host.length > 253) return false;
-              if (host === 'localhost') return true;
-              const label = '[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
-              if (new RegExp(`^${label}(?:\\.${label})+$`).test(host)) return true;
-              return hasPort && new RegExp(`^${label}$`).test(host);
-            };
-            const validRepo = (repo) => {
-              if (!repo || repo.length > 255 || repo.includes('..') || repo.includes('//') || repo.includes('@')) return false;
-              const parts = repo.split('/');
-              return parts.length >= 2
-                && validHost(parts[0])
-                && parts.slice(1).every((seg) => /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/.test(seg));
-            };
-            let ok = Boolean(image) && !/[\s\x00-\x1f]/.test(image);
-            if (ok && image.includes('@')) {
-              const at = image.indexOf('@');
-              ok = validRepo(image.slice(0, at)) && /^sha256:[0-9a-f]{64}$/.test(image.slice(at + 1));
-            } else if (ok) {
-              const lastSlash = image.lastIndexOf('/');
-              const colon = image.lastIndexOf(':');
-              ok = colon > lastSlash && validRepo(image.slice(0, colon)) && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(image.slice(colon + 1));
-            }
-            if (!ok) {
-              throw new Error('Invalid runtime_image in scripts/ci/ppu_ci_images.json');
-            }
-            core.exportVariable('PPU_CI_RUNTIME_IMAGE', image);
-            core.setOutput('image', image);
+        env:
+          TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
+          PR_IMAGE_DIGEST: ""
+        run: |
+          python3 -I "$TRUSTED_DIR/scripts/ci/ppu_ci_images.py" --k8s-image --github-output "$GITHUB_OUTPUT" --github-env "$GITHUB_ENV"
 
       - name: Run 1-card Qwen3.8-27B TP1 smoke on K8s PPU cluster
         id: smoke
@@ -1024,402 +779,17 @@ jobs:
 
       - name: Collect and validate K8s smoke pod artifacts
         id: collect
-        if: always() && steps.runtime.outcome == 'success'
+        if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success'
         env:
+          TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
           LOG_DIR: ${{ steps.runtime.outputs.log_dir }}
           JOB_NAME: ${{ steps.smoke.outputs.job_name }}
           ART_NONCE: ${{ steps.runtime.outputs.art_nonce }}
           PPU_CI_ARTIFACT_DIR: ${{ steps.runtime.outputs.artifacts }}
           WORKER_OUTCOME: ${{ steps.smoke.outcome }}
-          ARTIFACT_MODE: recipe-sanity
+          ARTIFACT_MODE: ppu-probe-smoke
         run: &collect-probe-artifacts |
-          python3 -I - <<'PY'
-          import base64
-          import hashlib
-          import io
-          import json
-          import os
-          import posixpath
-          import re
-          import shutil
-          import tarfile
-          import tempfile
-          from pathlib import Path
-
-          MODE = os.environ["ARTIFACT_MODE"]
-          NONCE = os.environ["ART_NONCE"]
-          LOG_DIR = os.environ.get("LOG_DIR", "")
-          JOB_NAME = os.environ.get("JOB_NAME", "")
-          ARTIFACT_DIR = os.environ["PPU_CI_ARTIFACT_DIR"]
-          WORKER_OUTCOME = os.environ.get("WORKER_OUTCOME", "")
-
-          if not re.fullmatch(r"[0-9a-f]{32}", NONCE):
-              raise SystemExit("Invalid artifact nonce")
-
-          os.umask(0o077)
-          art_path = Path(ARTIFACT_DIR)
-          if art_path.is_symlink():
-              raise SystemExit("Artifact directory must not be a symlink")
-          art_path.mkdir(parents=True, exist_ok=True)
-          art_path.chmod(0o700)
-
-          ALLOW_RE = re.compile(
-              r"^(results/summary\.json|provenance\.json|recipe-phase\.txt|"
-              r"runtime-image-id\.txt|runtime-image-digest\.txt|runtime-fingerprint\.json|"
-              r"results/gsm8k_per_question\.jsonl|results/vllm_serve_fast_2l\.log|"
-              r"results/vllm_serve_fast_full\.log|results/vllm_serve_model_sanity\.log)$"
-          )
-          REQUIRED = {"results/summary.json", "provenance.json"}
-
-          if MODE == "ppu-probe-bisect":
-              ALLOW_RE = re.compile(r"^bisect-result\.json$")
-              REQUIRED = {"bisect-result.json"}
-
-          if not LOG_DIR or not os.path.isdir(LOG_DIR) or os.path.islink(LOG_DIR):
-              if WORKER_OUTCOME == "success" or MODE == "ppu-probe-bisect":
-                  raise SystemExit("Missing K8s log_dir for successful worker")
-              raise SystemExit(0)
-
-          if JOB_NAME:
-              if Path(JOB_NAME).name != JOB_NAME or JOB_NAME in (".", ".."):
-                  raise SystemExit("Invalid K8s job name")
-              job_log_dir = Path(LOG_DIR) / JOB_NAME
-              if job_log_dir.is_symlink():
-                  raise SystemExit("Refusing symlink job directory")
-          else:
-              matches = sorted(
-                  p for p in Path(LOG_DIR).iterdir()
-                  if p.name != "_setup" and p.is_dir() and not p.is_symlink()
-              )
-              job_log_dir = matches[0] if len(matches) == 1 else None
-
-          monitor_log = job_log_dir / "monitor.log" if job_log_dir is not None else None
-          if monitor_log is None or not monitor_log.exists():
-              if WORKER_OUTCOME == "success" or MODE == "ppu-probe-bisect":
-                  raise SystemExit("Missing worker monitor.log for successful worker")
-              raise SystemExit(0)
-          if monitor_log.is_symlink() or not monitor_log.is_file():
-              raise SystemExit("monitor.log must be a regular non-symlink file")
-
-          begin_re = re.compile(
-              r"^SAIL_K8S_ARTIFACT_BUNDLE_BEGIN ([0-9a-f]{32}) sha256=([0-9a-f]{64}) bytes=([0-9]+)$"
-          )
-          chunk_re = re.compile(
-              r"^SAIL_K8S_ARTIFACT_BUNDLE_CHUNK ([0-9a-f]{32}) ([0-9]+) ([A-Za-z0-9+/=]+)$"
-          )
-          end_re = re.compile(
-              r"^SAIL_K8S_ARTIFACT_BUNDLE_END ([0-9a-f]{32}) chunks=([0-9]+)$"
-          )
-          err_re = re.compile(r"^SAIL_K8S_ARTIFACT_BUNDLE_ERROR ([0-9a-f]{32}) (.+)$")
-          ts_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ")
-
-          raw_lines = [
-              ln.rstrip("\r")
-              for ln in monitor_log.read_text(encoding="utf-8", errors="replace").split("\n")
-          ]
-          if raw_lines and raw_lines[-1] == "":
-              raw_lines.pop()
-
-          worker_stream = [
-              ln[len("[worker-0] "):] for ln in raw_lines if ln.startswith("[worker-0] ")
-          ]
-          failed_stream = []
-          in_w0_group = False
-          target_pod = f"{JOB_NAME}-worker-0" if JOB_NAME else None
-          for ln in raw_lines:
-              if ln.startswith("::group::Failed worker log: "):
-                  pod_name = ln[len("::group::Failed worker log: "):].strip()
-                  in_w0_group = (pod_name == target_pod) if target_pod else pod_name.endswith("-worker-0")
-                  continue
-              if ln == "::endgroup::":
-                  in_w0_group = False
-                  continue
-              if in_w0_group and ts_re.match(ln):
-                  failed_stream.append(ts_re.sub("", ln, count=1))
-
-          marker_inline_re = re.compile(
-              rf"SAIL_K8S_ARTIFACT_BUNDLE_(?:BEGIN|CHUNK|END|ERROR) {NONCE}\b"
-          )
-
-          def _split_embedded_markers(lines):
-              out = []
-              for ln in lines:
-                  while ln:
-                      m = marker_inline_re.search(ln, 1)
-                      if not m:
-                          out.append(ln)
-                          break
-                      out.append(ln[:m.start()])
-                      ln = ln[m.start():]
-              return out
-
-          def _scan_stream(stream_lines):
-              valid = []
-              invalid = []
-              plain = []
-              in_bundle = False
-              cur_meta = None
-              cur_b64 = []
-              expected_seq = 0
-
-              def _reset():
-                  return False, None, [], 0
-
-              for line in _split_embedded_markers(stream_lines):
-                  m_err = err_re.match(line)
-                  if m_err and m_err.group(1) == NONCE:
-                      raise SystemExit(f"K8s artifact packer error: {m_err.group(2)}")
-                  m_begin = begin_re.match(line)
-                  if m_begin and m_begin.group(1) == NONCE:
-                      if in_bundle:
-                          invalid.append("Interrupted K8s artifact bundle before replay")
-                      in_bundle = True
-                      cur_meta = (m_begin.group(2), int(m_begin.group(3)))
-                      cur_b64 = []
-                      expected_seq = 0
-                      continue
-                  if in_bundle:
-                      m_chunk = chunk_re.match(line)
-                      if m_chunk and m_chunk.group(1) == NONCE:
-                          seq = int(m_chunk.group(2))
-                          if seq != expected_seq:
-                              invalid.append("Out-of-order or missing K8s artifact chunk")
-                              in_bundle, cur_meta, cur_b64, expected_seq = _reset()
-                              continue
-                          cur_b64.append(m_chunk.group(3))
-                          expected_seq += 1
-                          continue
-                      m_end = end_re.match(line)
-                      if m_end and m_end.group(1) == NONCE:
-                          declared_sha, declared_bytes = cur_meta
-                          declared_chunks = int(m_end.group(2))
-                          b64_payload = "".join(cur_b64)
-                          got_seq = expected_seq
-                          in_bundle, cur_meta, cur_b64, expected_seq = _reset()
-                          if got_seq != declared_chunks:
-                              invalid.append("K8s artifact bundle chunk count mismatch")
-                              continue
-                          if declared_bytes > 32 * 1024 * 1024:
-                              invalid.append("Artifact bundle exceeds 32 MiB size limit")
-                              continue
-                          try:
-                              candidate_tar = base64.b64decode(b64_payload, validate=True)
-                          except Exception:
-                              invalid.append("Corrupt base64 in K8s artifact bundle")
-                              continue
-                          if len(candidate_tar) != declared_bytes:
-                              invalid.append("Artifact bundle byte length mismatch")
-                              continue
-                          if hashlib.sha256(candidate_tar).hexdigest() != declared_sha:
-                              invalid.append("Artifact bundle SHA-256 mismatch")
-                              continue
-                          valid.append((declared_sha, candidate_tar))
-                          continue
-                      plain.append(line)
-                      continue
-                  plain.append(line)
-              if in_bundle:
-                  invalid.append("Truncated K8s artifact bundle in monitor.log")
-              return valid, invalid, plain
-
-          w_valid, w_invalid, w_plain = _scan_stream(worker_stream)
-          f_valid, f_invalid, f_plain = (
-              _scan_stream(failed_stream) if failed_stream else ([], [], [])
-          )
-          all_valid = w_valid + f_valid
-          plain_lines = w_plain if (w_valid or (worker_stream and not f_valid)) else f_plain
-
-          raw_tar = None
-          if all_valid:
-              if len({sha for sha, _ in all_valid}) > 1:
-                  raise SystemExit("Conflicting K8s artifact bundles for nonce")
-              raw_tar = (w_valid[-1] if w_valid else f_valid[-1])[1]
-          elif w_invalid or f_invalid:
-              raise SystemExit((w_invalid + f_invalid)[-1])
-          elif WORKER_OUTCOME == "success":
-              raise SystemExit("Missing K8s artifact bundle for successful worker")
-
-          stage_path = Path(tempfile.mkdtemp(prefix=".stage-", dir=art_path.parent))
-          try:
-              def _safe_write_bytes(dest: Path, data: bytes) -> None:
-                  dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                  cur = dest.parent
-                  while cur != cur.parent:
-                      if cur.is_symlink():
-                          raise SystemExit(f"Refusing symlink directory in artifact path: {cur}")
-                      if cur == stage_path:
-                          cur.chmod(0o700)
-                          break
-                      cur.chmod(0o700)
-                      cur = cur.parent
-                  fd = os.open(
-                      dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
-                  )
-                  with os.fdopen(fd, "wb") as handle:
-                      handle.write(data)
-
-              extracted = {}
-              if raw_tar is not None:
-
-                  total_extracted = 0
-                  try:
-                      with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:gz") as tf:
-                          for member in tf:
-                              if (
-                                  member.issym()
-                                  or member.islnk()
-                                  or member.isdev()
-                                  or member.isfifo()
-                                  or not (member.isdir() or member.isreg())
-                              ):
-                                  raise SystemExit(f"Disallowed tar entry type: {member.name}")
-                              if MODE == "ppu-probe-bisect" and not (
-                                  member.isreg() and ALLOW_RE.fullmatch(member.name)
-                              ):
-                                  raise SystemExit("Unexpected bisect artifact member")
-                              if member.isdir():
-                                  continue
-                              if "\x00" in member.name or member.name.startswith("/"):
-                                  raise SystemExit(f"Unsafe tar entry path: {member.name}")
-                              norm = posixpath.normpath(member.name)
-                              if norm in ("", ".") or norm.startswith("../") or norm == ".." or norm.startswith("/"):
-                                  raise SystemExit(f"Path traversal in tar archive: {member.name}")
-                              if not ALLOW_RE.match(norm):
-                                  raise SystemExit(f"Disallowed file in K8s artifact bundle: {norm}")
-                              if norm in extracted:
-                                  raise SystemExit(f"Duplicate file in K8s artifact bundle: {norm}")
-                              if member.size > 24 * 1024 * 1024 or total_extracted + member.size > 32 * 1024 * 1024:
-                                  raise SystemExit(f"Artifact file exceeds extraction budget: {norm}")
-                              fobj = tf.extractfile(member)
-                              if fobj is None:
-                                  raise SystemExit(f"Unreadable tar member: {norm}")
-                              data = fobj.read()
-                              if len(data) != member.size:
-                                  raise SystemExit(f"Short read in tar archive: {norm}")
-                              total_extracted += len(data)
-                              extracted[norm] = data
-                  except tarfile.TarError as exc:
-                      raise SystemExit("Corrupt gzip tar stream in K8s artifact bundle") from exc
-              elif WORKER_OUTCOME == "success":
-                  raise SystemExit("Missing K8s artifact bundle for successful worker")
-
-              if WORKER_OUTCOME == "success":
-                  missing = sorted(REQUIRED - set(extracted))
-                  if missing:
-                      raise SystemExit(f"Missing required K8s artifacts: {', '.join(missing)}")
-
-              for rel_path, data in extracted.items():
-                  _safe_write_bytes(stage_path / rel_path, data)
-
-              if MODE == "ppu-probe-bisect":
-                  # Validate and rebuild clean public JSON; never pass raw unvalidated bytes.
-                  if "bisect-result.json" not in extracted:
-                      raise SystemExit("Missing bisect result")
-                  source_dir = (
-                      os.environ.get("PPU_CI_SOURCE_DIR")
-                      or os.environ.get("TRUSTED_DIR")
-                      or ""
-                  ).strip()
-                  pm_path = Path(source_dir) / "scripts" / "ci" / "ppu_upstream_post_merge.py" if source_dir else None
-                  if pm_path is None or not pm_path.is_file() or pm_path.is_symlink():
-                      raise SystemExit("Missing ppu_upstream_post_merge.py for bisect sanitization")
-                  import importlib.util
-                  import sys
-                  spec = importlib.util.spec_from_file_location("ppu_upstream_post_merge", pm_path)
-                  if spec is None or spec.loader is None:
-                      raise SystemExit("Unable to load bisect sanitizer")
-                  pm_mod = importlib.util.module_from_spec(spec)
-                  sys.modules[spec.name] = pm_mod
-                  spec.loader.exec_module(pm_mod)
-                  try:
-                      clean_json = pm_mod.sanitize_bisect_result_payload(extracted["bisect-result.json"])
-                  except ValueError as exc:
-                      raise SystemExit(f"Invalid or unsafe bisect-result.json: {exc}") from None
-                  except Exception:
-                      raise SystemExit("Invalid or unsafe bisect-result.json") from None
-                  clean_stage = stage_path / "bisect-result.clean.json"
-                  _safe_write_bytes(clean_stage, clean_json.encode("utf-8"))
-                  dest = art_path / "bisect-result.json"
-                  if dest.is_symlink() or dest.exists():
-                      raise SystemExit("Unexpected existing bisect result")
-                  os.replace(clean_stage, dest)
-                  raise SystemExit(0)
-
-              runtime_text = "\n".join(plain_lines) + ("\n" if plain_lines else "")
-              _safe_write_bytes(stage_path / "runtime.log", runtime_text.encode("utf-8"))
-
-              launcher_chunks = []
-              candidates = sorted(Path(LOG_DIR).glob("_setup/setup-*.log")) + [
-                  job_log_dir / name
-                  for name in ("stage.log", "submit.log", "cleanup.log", "summary.log")
-              ]
-              for path in candidates:
-                  if path.exists():
-                      if path.is_symlink() or not path.is_file():
-                          raise SystemExit(f"Refusing non-regular phase log: {path.name}")
-                      launcher_chunks.append(path.read_bytes())
-              _safe_write_bytes(stage_path / "launcher.log", b"".join(launcher_chunks))
-
-              pod_status_path = job_log_dir / "pod-status.json"
-              if pod_status_path.exists() and not pod_status_path.is_symlink() and pod_status_path.is_file():
-                  try:
-                      pod_doc = json.loads(pod_status_path.read_text(encoding="utf-8"))
-                  except Exception:
-                      pod_doc = None
-                  if isinstance(pod_doc, dict):
-                      statuses = pod_doc.get("status", {}).get("containerStatuses", [])
-                      image_id_raw = next(
-                          (
-                              c.get("imageID", "")
-                              for c in statuses
-                              if isinstance(c, dict) and c.get("name") == "worker" and c.get("imageID")
-                          ),
-                          "",
-                      )
-                      image_id_clean = image_id_raw.strip()
-                      m_dig = re.search(r"@(sha256:[0-9a-f]{64})$", image_id_clean)
-                      m_id = (
-                          None
-                          if m_dig
-                          else re.fullmatch(
-                              r"(?:docker://|containerd://)?(sha256:[0-9a-f]{64})",
-                              image_id_clean,
-                          )
-                      )
-                      if m_dig:
-                          dig_val = f"@{m_dig.group(1)}"
-                          if "runtime-image-digest.txt" not in extracted:
-                              _safe_write_bytes(stage_path / "runtime-image-digest.txt", (dig_val + "\n").encode("utf-8"))
-                          for jname in ("runtime-fingerprint.json", "provenance.json"):
-                              jpath = stage_path / jname
-                              if jpath.is_file():
-                                  try:
-                                      jobj = json.loads(jpath.read_text(encoding="utf-8"))
-                                      if isinstance(jobj, dict) and not jobj.get("runtime_image_digest"):
-                                          jobj["runtime_image_digest"] = dig_val
-                                          jpath.write_text(json.dumps(jobj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-                                  except Exception:
-                                      pass
-                      elif m_id:
-                          id_val = m_id.group(1)
-                          if "runtime-image-id.txt" not in extracted:
-                              _safe_write_bytes(stage_path / "runtime-image-id.txt", (id_val + "\n").encode("utf-8"))
-                          for jname in ("runtime-fingerprint.json", "provenance.json"):
-                              jpath = stage_path / jname
-                              if jpath.is_file():
-                                  try:
-                                      jobj = json.loads(jpath.read_text(encoding="utf-8"))
-                                      if isinstance(jobj, dict) and not jobj.get("runtime_image_id"):
-                                          jobj["runtime_image_id"] = id_val
-                                          jpath.write_text(json.dumps(jobj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-                                  except Exception:
-                                      pass
-
-              for item in stage_path.iterdir():
-                  shutil.move(str(item), str(art_path / item.name))
-          finally:
-              shutil.rmtree(stage_path, ignore_errors=True)
-          PY
+          python3 -I "$TRUSTED_DIR/scripts/ci/ppu_k8s_recipe_collect.py"
 
       - name: Retain private recipe probe diagnostics on runner
         if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success'
@@ -1561,10 +931,10 @@ jobs:
 
       - name: Collect and validate K8s bisect result
         id: collect-bisect
-        if: always() && steps.bisect.outcome != 'skipped'
+        if: always() && steps.bisect.outcome != 'skipped' && steps.verify-trusted.outcome == 'success'
         continue-on-error: true
         env:
-          PPU_CI_SOURCE_DIR: ${{ steps.runtime.outputs.source }}
+          TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
           LOG_DIR: ${{ steps.runtime.outputs.bisect_log_dir }}
           JOB_NAME: ${{ steps.bisect.outputs.job_name }}
           ART_NONCE: ${{ steps.runtime.outputs.bisect_art_nonce }}
@@ -2028,6 +1398,7 @@ jobs:
       issues: write
     steps:
       - name: Check out vLLM SAIL
+        id: publisher-checkout
         uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
@@ -2037,6 +1408,7 @@ jobs:
         id: latest_cursor
         if: >-
           always() &&
+          steps.publisher-checkout.outcome == 'success' &&
           needs.route.result == 'success' &&
           needs.route.outputs.target_sha != '' &&
           (needs.route.outputs.selected_gear == 'probe' || needs.route.outputs.selected_gear == 'rc_qualify')
@@ -2045,263 +1417,12 @@ jobs:
           SELECTED_GEAR: ${{ needs.route.outputs.selected_gear || 'probe' }}
           RUN_CPU: ${{ needs.route.outputs.run_cpu || 'false' }}
           RUN_PPU: ${{ needs.route.outputs.run_ppu || 'false' }}
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const { owner, repo } = context.repo;
-            const retryBaseMs = Number(process.env.CURSOR_DISCOVERY_RETRY_MS || 200);
-            const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-            async function withRetry(label, fn, attempts = 3) {
-              let lastErr;
-              for (let i = 1; i <= attempts; i++) {
-                try {
-                  return await fn();
-                } catch (err) {
-                  lastErr = err;
-                  if (i < attempts && retryBaseMs > 0) {
-                    await sleep(retryBaseMs * i);
-                  }
-                }
-              }
-              throw new Error(
-                `${label} failed after ${attempts} attempts: ${lastErr && lastErr.message ? lastErr.message : lastErr}`
-              );
-            }
-
-            const perPage = 100;
-            const nowMs = Date.now();
-            const maxRunCreatedAgeMs = 65 * 24 * 60 * 60 * 1000;
-            const maxRunUpdatedAgeMs = 32 * 24 * 60 * 60 * 1000;
-
-            function isBetterCursor(cand, best) {
-              if (!best) return true;
-              if (cand.runId === best.runId && cand.attempt !== best.attempt) {
-                return cand.attempt > best.attempt;
-              }
-              if (
-                Number.isFinite(cand.createdMs) &&
-                Number.isFinite(best.createdMs) &&
-                cand.createdMs !== best.createdMs
-              ) {
-                return cand.createdMs > best.createdMs;
-              }
-              if (cand.id > 0 && best.id > 0 && cand.id !== best.id) {
-                return cand.id > best.id;
-              }
-              if (cand.runId !== best.runId) {
-                return cand.runId > best.runId;
-              }
-              return cand.attempt > best.attempt;
-            }
-
-            let best = null;
-            async function scanRunCursorArtifacts(runId, maxExclusiveAttempt = 0) {
-              let artPage = 1;
-              let seenArts = 0;
-              while (true) {
-                const artsRes = await withRetry(
-                  `listWorkflowRunArtifacts(run_id=${runId}, page=${artPage})`,
-                  () =>
-                    github.rest.actions.listWorkflowRunArtifacts({
-                      owner,
-                      repo,
-                      run_id: runId,
-                      per_page: 100,
-                      page: artPage,
-                    })
-                );
-                const artData = (artsRes && artsRes.data) || {};
-                const artifacts = Array.isArray(artData.artifacts) ? artData.artifacts : [];
-                for (const a of artifacts) {
-                  if (!a || a.expired || typeof a.name !== "string") continue;
-                  if (!a.name.startsWith("upstream-post-merge-cursor-")) continue;
-                  const m = a.name.match(/-(\d+)$/);
-                  const cand = {
-                    runId,
-                    name: a.name,
-                    id: Number(a.id || 0),
-                    attempt: Number((m && m[1]) || 0),
-                    createdMs: a.created_at ? Date.parse(a.created_at) : NaN,
-                  };
-                  if (maxExclusiveAttempt > 0 && cand.attempt >= maxExclusiveAttempt) {
-                    continue;
-                  }
-                  if (isBetterCursor(cand, best)) {
-                    best = cand;
-                  }
-                }
-                seenArts += artifacts.length;
-                const totalArts = typeof artData.total_count === "number" ? artData.total_count : null;
-                if (artifacts.length < 100 || (totalArts !== null && seenArts >= totalArts)) {
-                  break;
-                }
-                artPage += 1;
-              }
-            }
-
-            // Include this workflow run's own committed prior attempts when running a full rerun
-            // (active runs have status="in_progress" and are omitted from status="completed").
-            let scannedOwnRun = false;
-            const inProgRes = await withRetry(
-              "listWorkflowRuns(upstream-canary.yaml, in_progress)",
-              () =>
-                github.rest.actions.listWorkflowRuns({
-                  owner,
-                  repo,
-                  workflow_id: "upstream-canary.yaml",
-                  branch: "main",
-                  status: "in_progress",
-                  per_page: perPage,
-                  page: 1,
-                })
-            );
-            const inProgRuns = Array.isArray(inProgRes && inProgRes.data && inProgRes.data.workflow_runs)
-              ? inProgRes.data.workflow_runs
-              : [];
-            const selfActive = inProgRuns.find((r) => r && r.id === context.runId);
-            if (selfActive) {
-              scannedOwnRun = true;
-              const ownAttempt = Number(
-                process.env.GITHUB_RUN_ATTEMPT || context.runAttempt || selfActive.run_attempt || 0
-              );
-              await scanRunCursorArtifacts(selfActive.id, ownAttempt);
-            }
-
-            let page = 1;
-            let seenRuns = 0;
-            let reachedRetentionHorizon = false;
-            while (!reachedRetentionHorizon) {
-              const canaryRes = await withRetry(
-                `listWorkflowRuns(upstream-canary.yaml, page=${page})`,
-                () =>
-                  github.rest.actions.listWorkflowRuns({
-                    owner,
-                    repo,
-                    workflow_id: "upstream-canary.yaml",
-                    branch: "main",
-                    status: "completed",
-                    per_page: perPage,
-                    page,
-                  })
-              );
-              const data = (canaryRes && canaryRes.data) || {};
-              const runs = Array.isArray(data.workflow_runs) ? data.workflow_runs : [];
-              if (runs.length === 0) break;
-
-              for (const run of runs) {
-                if (!run || typeof run.id !== "number") continue;
-                if (run.id === context.runId) {
-                  if (!scannedOwnRun) {
-                    scannedOwnRun = true;
-                    const ownAttempt = Number(
-                      process.env.GITHUB_RUN_ATTEMPT || context.runAttempt || run.run_attempt || 0
-                    );
-                    await scanRunCursorArtifacts(run.id, ownAttempt);
-                  }
-                  continue;
-                }
-
-                const runCreatedMs = run.created_at ? Date.parse(run.created_at) : NaN;
-                const runUpdatedMs = run.updated_at ? Date.parse(run.updated_at) : NaN;
-                if (Number.isFinite(runCreatedMs) && nowMs - runCreatedMs > maxRunCreatedAgeMs) {
-                  reachedRetentionHorizon = true;
-                  break;
-                }
-                const latestTouchMs = Number.isFinite(runUpdatedMs) ? runUpdatedMs : runCreatedMs;
-                if (Number.isFinite(latestTouchMs) && nowMs - latestTouchMs > maxRunUpdatedAgeMs) {
-                  continue;
-                }
-                if (
-                  best &&
-                  Number.isFinite(best.createdMs) &&
-                  run.run_attempt === 1 &&
-                  Number.isFinite(runUpdatedMs) &&
-                  runUpdatedMs + 60000 < best.createdMs
-                ) {
-                  continue;
-                }
-
-                await scanRunCursorArtifacts(run.id, 0);
-              }
-
-              seenRuns += runs.length;
-              const totalRuns = typeof data.total_count === "number" ? data.total_count : null;
-              if (runs.length < perPage || (totalRuns !== null && seenRuns >= totalRuns)) {
-                break;
-              }
-              page += 1;
-            }
-
-            const routePrior = process.env.ROUTE_PRIOR_CURSOR_ARTIFACT || "";
-            const observedOwnAttempt = Number((selfActive && selfActive.run_attempt) || 0);
-            const effectiveAttempt = Number(
-              process.env.GITHUB_RUN_ATTEMPT || context.runAttempt || observedOwnAttempt || 1
-            );
-            if (best && best.name !== routePrior) {
-              // A committed earlier attempt of this run may already include an
-              // external verdict. Keep that parent even on a publisher-only retry.
-              if (effectiveAttempt > 1 && best.runId !== context.runId) {
-                const isRc = process.env.SELECTED_GEAR === "rc_qualify";
-                const runCpu = isRc || process.env.RUN_CPU === "true";
-                const runPpu = isRc || process.env.RUN_PPU === "true";
-                const required = new Set();
-                if (runCpu || runPpu) required.add("Build candidate wheels & reuse SAIL .so");
-                if (runCpu) required.add("SDK container CPU fast check & static bisect");
-                if (isRc) {
-                  required.add("RC PPU pin unit tests");
-                  required.add("RC PPU recipe fast sanity");
-                  required.add("RC PPU recipe model sanity");
-                } else if (runPpu) {
-                  required.add("PPU 1-card sliding-window smoke & bisect");
-                }
-                const gateCount = required.size;
-                // The build and CPU gate use route's exact target SHA. Rerunning
-                // the CPU gate also reruns its dependent RC jobs and their matrices.
-                for (let jobPage = 1; required.size; jobPage += 1) {
-                  const { data } = await withRetry(
-                    `listJobsForWorkflowRunAttempt(run_id=${context.runId}, attempt=${effectiveAttempt}, page=${jobPage})`,
-                    () =>
-                      github.rest.actions.listJobsForWorkflowRunAttempt({
-                        owner,
-                        repo,
-                        run_id: context.runId,
-                        attempt_number: effectiveAttempt,
-                        per_page: perPage,
-                        page: jobPage,
-                      })
-                  );
-                  const jobs = Array.isArray(data && data.jobs) ? data.jobs : [];
-                  for (const j of jobs) {
-                    if (
-                      !j || typeof j.name !== "string" || j.status !== "completed" ||
-                      !["success", "failure"].includes(j.conclusion) ||
-                      (j.run_attempt != null && Number(j.run_attempt) !== effectiveAttempt)
-                    ) continue;
-                    for (const gate of required) {
-                      if (j.name === gate || j.name.startsWith(gate + " / ")) {
-                        required.delete(gate);
-                      }
-                    }
-                  }
-                  if (jobs.length < perPage || jobPage * perPage >= data.total_count) break;
-                }
-                if (required.size) {
-                  const reason = required.size === gateCount
-                    ? "publisher-only retry (retested_lanes=0)"
-                    : "partial retry (missing " + [...required].join(", ") + ")";
-                  throw new Error(
-                    `Refusing ${reason} in attempt ${effectiveAttempt} after newer cursor ${best.name}; dispatch a fresh workflow run for the target SHA.`
-                  );
-                }
-              }
-              core.setOutput("has_newer_external_cursor", "true");
-              core.setOutput("latest_canary_run_id", String(best.runId));
-              core.setOutput("latest_cursor_artifact", best.name);
-            } else {
-              core.setOutput("has_newer_external_cursor", "false");
-              core.setOutput("latest_canary_run_id", "");
-              core.setOutput("latest_cursor_artifact", "");
-            }
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/ci/ppu_upstream_post_merge.py discover-cursor \
+            --repository "$GITHUB_REPOSITORY" --current-run-id "$GITHUB_RUN_ID" \
+            --current-run-attempt "$GITHUB_RUN_ATTEMPT" --github-output "$GITHUB_OUTPUT" \
+            --route-prior "$ROUTE_PRIOR_CURSOR_ARTIFACT"
 
       - name: Download latest committed cursor when superseded
         if: >-
@@ -2477,7 +1598,7 @@ jobs:
           always() &&
           needs.route.result == 'success' &&
           needs.route.outputs.target_sha != '' &&
-          (steps.latest_cursor.outcome == 'success' || steps.latest_cursor.outcome == 'skipped') &&
+          steps.latest_cursor.outcome == 'success' &&
           steps.publish.outcome == 'success' &&
           (needs.route.outputs.selected_gear == 'probe' || needs.route.outputs.selected_gear == 'rc_qualify') &&
           steps.publish.outputs.final_status != 'noop'
@@ -2503,7 +1624,7 @@ jobs:
             if (!payload.should_file_sail_issue || !payload.title || !payload.body) return;
 
             const { owner, repo } = context.repo;
-            const { data: issues } = await github.rest.issues.listForRepo({
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
               owner,
               repo,
               state: "open",

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Validate and export the single-source PPU CI runtime image configuration."""
+"""Validate and export the single-source PPU CI image configuration."""
 
 import argparse
 import base64
@@ -19,6 +19,7 @@ from urllib.request import (
 )
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().with_name("ppu_ci_images.json")
+BUILD_CONFIG_PATH = DEFAULT_CONFIG_PATH.with_name("ppu_build_image.json")
 MAX_REPO_LENGTH = 255
 _REPO_SEGMENT_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$")
 _DOMAIN_LABEL_RE = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
@@ -128,6 +129,24 @@ def _parse_config(raw: object) -> dict:
     return {"schema": 1, "runtime_image": runtime_image}
 
 
+def load_build_image(path: Path = BUILD_CONFIG_PATH) -> str:
+    """Load the pinned SDK independently of PR runtime image selection."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(raw, dict)
+        or set(raw) != {"schema", "build_image"}
+        or type(raw["schema"]) is not int
+        or raw["schema"] != 1
+    ):
+        raise ValueError("Invalid SDK image config")
+    image = raw["build_image"]
+    if not isinstance(image, str) or not re.fullmatch(
+        r"download\.t-head\.cn/docker_release/pytorch@sha256:[0-9a-f]{64}", image
+    ):
+        raise ValueError("Expected a digest-pinned SDK build image")
+    return image
+
+
 def _image_repo(image: str) -> str:
     return image.split("@", 1)[0] if "@" in image else image.rsplit(":", 1)[0]
 
@@ -213,13 +232,15 @@ def resolve_manifest_digest(repo: str, tag: str) -> str:
 def select_recipe_image(config: dict, environ=None) -> dict:
     """Select a digest, resolving mutable tags against the trusted repository.
 
-    As in the host workflow, main uses checked-in config and the release can
-    use its runner-specific default. A repository override is only relevant
+    Only v0.34.0 has a runner-specific default. All other releases use
+    checked-in config like main. A repository override is only relevant
     to an explicit tag or digest; neither can expand the repository allowlist.
     """
     env = os.environ if environ is None else environ
     version = env.get("PPU_CI_RUNTIME_VERSION", "")
-    if version not in ("", "main", "v0.34.0"):
+    if version not in ("", "main") and not re.fullmatch(
+        r"v[0-9]+\.[0-9]+\.[0-9]+", version
+    ):
         raise ValueError("Unsupported runtime version")
     trusted_image = validate_runtime_image(config["runtime_image"])
     allowed_repo = _image_repo(trusted_image)
@@ -284,6 +305,12 @@ def _main(argv=None) -> int:
     parser = _SafeArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument(
+        "--k8s-image",
+        action="store_true",
+        help="Export the configured image or its validated PR digest for cluster-run",
+    )
+    modes.add_argument("--build-image", action="store_true")
+    modes.add_argument(
         "--recipe-image",
         action="store_true",
         help="Select a recipe image and append masked image and digest step outputs",
@@ -296,8 +323,7 @@ def _main(argv=None) -> int:
     parser.add_argument(
         "--config",
         type=Path,
-        default=DEFAULT_CONFIG_PATH,
-        help="Path to ppu_ci_images.json",
+        help="Override the config path for the selected image mode",
     )
     parser.add_argument(
         "--github-output",
@@ -319,7 +345,33 @@ def _main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     with _stage("trusted-config"):
-        config = load_ci_images(args.config)
+        if args.build_image:
+            if not args.github_output or args.github_env or args.print_runtime_image:
+                raise ValueError(
+                    "Build image selection requires only a step output file"
+                )
+            image = load_build_image(args.config or BUILD_CONFIG_PATH)
+            _append_kv(args.github_output, "build_image", image)
+            return 0
+        path = args.config or DEFAULT_CONFIG_PATH
+        if args.k8s_image and (path.is_symlink() or not path.is_file()):
+            raise ValueError("Expected a regular image config")
+        config = load_ci_images(path)
+    if args.k8s_image:
+        if not args.github_output or not args.github_env or args.print_runtime_image:
+            raise ValueError("K8s selection requires both step output and environment")
+        # Keep tags as configured. Only the PR controller can supply a digest,
+        # and it cannot change the repository. No registry access is needed.
+        image = config["runtime_image"]
+        digest = os.environ.get("PR_IMAGE_DIGEST", "")
+        if digest:
+            if not _DIGEST_RE.fullmatch(digest):
+                raise ValueError("Invalid PR image digest")
+            image = f"{_image_repo(image)}@{digest}"
+        # Do not add-mask this value: reuse forwards it as a job output.
+        _append_kv(args.github_env, "PPU_CI_RUNTIME_IMAGE", image)
+        _append_kv(args.github_output, "image", image)
+        return 0
     if args.recipe_image or args.resolve_image:
         if (
             args.github_output is None

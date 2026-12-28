@@ -89,6 +89,14 @@ jobs:
           config="$(mktemp "${RUNNER_TEMP}/git-config-clean.XXXXXX")"
           printf 'GIT_CONFIG_GLOBAL=%s\n' "$config" >> "$GITHUB_ENV"
           printf 'GIT_CONFIG_NOSYSTEM=1\n' >> "$GITHUB_ENV"
+      # Container shell steps do not receive the Actions cache policy.
+      - name: Require disabled cache access
+        uses: actions/github-script@v7
+        with:
+          script: |
+            if (process.env.ACTIONS_CACHE_MODE !== 'none') {
+              core.setFailed('PPU CI requires cache-mode: none');
+            }
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
@@ -113,7 +121,6 @@ jobs:
           CARGO_BUILD_JOBS: "16"
         run: |
           set -euo pipefail
-          test "$ACTIONS_CACHE_MODE" = none
           test "$(git -c safe.directory="$PWD/trusted" -C trusted rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git -c safe.directory="$PWD/candidate" -C candidate rev-parse HEAD)" = "$HEAD_SHA"
           python3 trusted/scripts/ci/ppu_wheel_manifest.py verify wheels \
@@ -192,7 +199,7 @@ jobs:
       contents: read
       actions: read
       issues: write
-      pull-requests: read
+      pull-requests: write
     steps:
       - uses: actions/checkout@v4
         with:

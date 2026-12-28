@@ -161,7 +161,7 @@ for PR and Nightly policy coverage.
 
 The runner administrator must
 set `PPU_CI_PRIVATE_RESULTS_ROOT` in the runner service environment on every
-eligible runner to retain private results after the runtime container exits.
+eligible runner to retain private results after the test pod exits.
 Provision a persistent root that does not overlap with the job workspace or
 temporary storage. Results are retained under
 `<root>/vllm/logs/vllm-sail/<run_id>-<attempt>/<tier>/<model_key>/`.

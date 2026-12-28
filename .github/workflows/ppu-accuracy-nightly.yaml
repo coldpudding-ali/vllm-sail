@@ -40,7 +40,7 @@ on:
         default: false
         type: boolean
       notify:
-        description: "Send Nightly summary notification on official branches (default: false; scheduled runs always notify)"
+        description: "Ignored for compatibility. Only full dispatches by t-head-pr-security-bot[bot] on main or releases/* notify DingTalk."
         required: false
         default: false
         type: boolean
@@ -54,47 +54,27 @@ permissions:
   actions: read
 cache-mode: none
 
-env:
-  # Named branch overrides retain their own runtime version. For a tag or
-  # SHA override, --ref continues to specify the workflow and runtime version.
-  NIGHTLY_VERSION: >-
-    ${{ (inputs.target_ref == 'releases/v0.34.0' ||
-    inputs.target_ref == 'refs/heads/releases/v0.34.0' ||
-    (github.ref == 'refs/heads/releases/v0.34.0' &&
-    inputs.target_ref != 'main' && inputs.target_ref != 'refs/heads/main')) &&
-    'v0.34.0' || 'main' }}
-
 concurrency:
-  # Isolate concurrency queues per Nightly version (main vs v0.34.0) so both
-  # versions can run in parallel across the runner pool while still serializing
-  # re-entrant runs of the same version. Workflow-level concurrency cannot read
-  # env.*, so evaluate the same version rule directly from github/inputs.
-  # Disabled cron ticks route to a per-run group so they do not wait on a queue,
-  # and manual branch dispatches without a target override queue by branch,
-  # including releases other than v0.34.0.
-  # Note: GitHub Actions workflow-level expressions compare strings case-insensitively;
-  # exact case-sensitive branch enforcement for notifications is applied in
-  # jobs.notify-summary's configured step.
+  # Expressions cannot strip a prefix. Normalize short release targets to
+  # full branch refs so --ref and target_ref share a queue. Tags and SHAs
+  # inherit the workflow branch. Disabled ticks never enter an active queue.
   group: >-
     ${{ (github.event_name == 'schedule' && vars.PPU_NIGHTLY_SCHEDULE_DISABLED == 'true') &&
     format('accuracy-nightly-disabled-schedule-{0}', github.run_id) ||
-    ((github.event_name == 'workflow_dispatch' &&
-    github.ref_type == 'branch' &&
-    github.ref != 'refs/heads/main' &&
-    github.ref != 'refs/heads/releases/v0.34.0' &&
-    inputs.target_ref == '') &&
-    format('accuracy-nightly-dev-{0}', github.ref_name) ||
-    ((inputs.target_ref == 'releases/v0.34.0' ||
-    inputs.target_ref == 'refs/heads/releases/v0.34.0' ||
-    (github.ref == 'refs/heads/releases/v0.34.0' &&
-    inputs.target_ref != 'main' && inputs.target_ref != 'refs/heads/main')) &&
-    'accuracy-nightly-v0.34.0' || 'accuracy-nightly-main')) }}
+    (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' &&
+    github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/releases/v') &&
+    inputs.target_ref == '') && format('accuracy-nightly-dev-{0}', github.ref_name) ||
+    format('accuracy-nightly-{0}',
+    startsWith(inputs.target_ref, 'releases/v') && format('refs/heads/{0}', inputs.target_ref) ||
+    startsWith(inputs.target_ref, 'refs/heads/releases/v') && inputs.target_ref ||
+    (inputs.target_ref != 'main' && inputs.target_ref != 'refs/heads/main' &&
+    startsWith(github.ref, 'refs/heads/releases/v') && github.ref) || 'main') }}
   cancel-in-progress: false
   queue: max
 
 jobs:
   dispatch-release:
-    name: Dispatch v0.34.0 Nightly
+    name: Dispatch release Nightlies
     if: >-
       ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' &&
       github.run_attempt == '1' && vars.PPU_NIGHTLY_SCHEDULE_DISABLED != 'true' }}
@@ -107,9 +87,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           MODELS: ${{ vars.PPU_RECIPE_PUBLIC_ENABLED == 'true' && 'recipe:all' || '' }}
+          RELEASE_BRANCHES: ${{ vars.PPU_NIGHTLY_RELEASE_BRANCHES || 'releases/v0.34.0' }}
+        shell: bash
         run: |
-          gh workflow run ppu-accuracy-nightly.yaml --repo "$GITHUB_REPOSITORY" \
-            --ref releases/v0.34.0 -f "models=$MODELS" -f notify=true
+          # Validate the entire list before dispatching any runs.
+          mapfile -t branches < <(printf '%s' "$RELEASE_BRANCHES" | tr ',[:space:]' '\n' | awk 'NF && !seen[$0]++')
+          (( ${#branches[@]} > 0 )) || exit 1
+          for branch in "${branches[@]}"; do
+            if [[ ! "$branch" =~ ^releases/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo 'Invalid branch in PPU_NIGHTLY_RELEASE_BRANCHES' >&2
+              exit 1
+            fi
+          done
+          # Older release workflows still honor notify=true for non-bot dispatches.
+          for branch in "${branches[@]}"; do
+            gh workflow run ppu-accuracy-nightly.yaml --repo "$GITHUB_REPOSITORY" \
+              --ref "$branch" -f "models=$MODELS"
+          done
 
   build:
     name: Build nightly wheels
@@ -152,7 +146,18 @@ jobs:
     steps:
       - name: Record Nightly version
         id: version
+        env:
+          TARGET_REF: ${{ inputs.target_ref }}
         run: |
+          # A named target takes precedence. Tags and SHAs retain --ref's version.
+          ref="$GITHUB_REF"
+          case "$TARGET_REF" in
+            main|refs/heads/main|releases/v*|refs/heads/releases/v*) ref="$TARGET_REF" ;;
+          esac
+          NIGHTLY_VERSION=main
+          if [[ "${ref#refs/heads/}" =~ ^releases/(v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            NIGHTLY_VERSION="${BASH_REMATCH[1]}"
+          fi
           printf 'version=%s\n' "$NIGHTLY_VERSION" >> "$GITHUB_OUTPUT"
           printf '## [vllm-sail | %s] Nightly\n' "$NIGHTLY_VERSION" >> "$GITHUB_STEP_SUMMARY"
 
@@ -270,42 +275,41 @@ jobs:
               `target_ref resolved to ${targetSha}, which is not in ${defaultBranch}, releases/*, or repository tag history.`
             );
 
+      # The selected revision can predate the bootstrap helper.
+      - name: Check out selector bootstrap
+        id: bootstrap-checkout
+        if: vars.PPU_RECIPE_PUBLIC_ENABLED == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            scripts/ci/ppu_ci_pyyaml.sh
+            scripts/ci/ppu_recipe.py
+            tests/ppu/policy/models
+          sparse-checkout-cone-mode: false
+          path: .ppu-bootstrap
+          persist-credentials: false
+      - name: Install Recipe selector dependency
+        if: vars.PPU_RECIPE_PUBLIC_ENABLED == 'true'
+        run: bash .ppu-bootstrap/scripts/ci/ppu_ci_pyyaml.sh
+
+      - name: Read workflow schedules for older target selectors
+        id: schedules
+        if: vars.PPU_RECIPE_PUBLIC_ENABLED == 'true' && inputs.target_ref != ''
+        run: |
+          python3 -I - >> "$GITHUB_OUTPUT" <<'PY'
+          import json
+          import sys
+          sys.path.insert(0, ".ppu-bootstrap/scripts/ci")
+          from ppu_recipe import model_sanity_overrides
+          print("overrides=" + json.dumps(model_sanity_overrides(), separators=(",", ":")))
+          PY
+
       - name: Check out vLLM SAIL
         uses: actions/checkout@v4
         with:
           ref: ${{ steps.verify_target.outputs.target_sha }}
           persist-credentials: false
-
-      - name: Install Recipe selector dependency
-        if: vars.PPU_RECIPE_PUBLIC_ENABLED == 'true'
-        run: |
-          set -euo pipefail
-          if ! python3 -I -c 'import yaml' >/dev/null 2>&1; then
-            if python3 -m pip --version >/dev/null 2>&1; then
-              elevate=()
-              if (( EUID != 0 )); then elevate=(/usr/bin/sudo -n -H); fi
-              (cd / && "${elevate[@]}" python3 -m pip install --quiet --no-cache-dir --break-system-packages PyYAML==6.0.3)
-            else
-              apt_prefix=()
-              if (( EUID != 0 )); then apt_prefix=(/usr/bin/sudo -n); fi
-              (
-                cd / &&
-                (
-                  "${apt_prefix[@]}" env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update -qq ||
-                  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                    "${apt_prefix[@]}" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update -qq
-                ) &&
-                (
-                  "${apt_prefix[@]}" env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends python3-yaml ||
-                  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                    "${apt_prefix[@]}" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends python3-yaml
-                )
-              )
-            fi
-          fi
-          python3 -I -c 'import yaml'
 
       - name: Select accuracy models
         id: select
@@ -317,6 +321,7 @@ jobs:
           SKIP_WHEEL_BUILD: ${{ inputs.skip_wheel_build }}
           CAPTURE_BASELINE: ${{ inputs.capture_baseline }}
           VERIFIED_TARGET_SHA: ${{ steps.verify_target.outputs.target_sha }}
+          LEGACY_SCHEDULES: ${{ steps.schedules.outputs.overrides }}
           SCHEDULED_REUSE: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
           TARGET_REF: ${{ inputs.target_ref }}
           IMAGE_OVERRIDE: ${{ inputs.image_tag || inputs.image_digest }}
@@ -349,13 +354,15 @@ jobs:
 
           def write_recipe_matrices(handle, matrix, *, explicit=False):
               by_hardware = {"zhenwu_m890": [], "zhenwu_810e": []}
+              overrides = json.loads(os.environ.get("LEGACY_SCHEDULES") or "{}")
               for entry in matrix["include"]:
+                  if "priority" not in entry:
+                      entry.update(overrides.get(entry["key"], {}))
                   by_hardware[entry.get("hardware", "zhenwu_m890")].append(entry)
-              # Overlap the two longest full-weight evaluations first.
-              long_evaluations = {"minimax-m3-810e", "minimax-m3.1-flash-810e"}
-              by_hardware["zhenwu_810e"].sort(key=lambda entry: entry["key"] not in long_evaluations)
               for hardware, suffix in (("zhenwu_m890", ""), ("zhenwu_810e", "_810e")):
                   entries = by_hardware[hardware]
+                  # Stable ties keep the selected order, including on older refs.
+                  entries.sort(key=lambda entry: -entry.get("priority", 0))
                   models = ",".join(entry["key"] for entry in entries) if explicit or suffix else ""
                   lane = json.dumps({"include": entries}, separators=(",", ":"))
                   handle.write(f"recipe{suffix}_models={models}\n")
@@ -585,6 +592,7 @@ jobs:
       wheel_source_sha: ${{ !inputs.skip_wheel_build && needs.select.outputs.target_sha || '' }}
       build_run_id: ${{ !inputs.skip_wheel_build && github.run_id || '' }}
       models: ${{ needs.select.outputs.recipe_models }}
+      nightly_matrix: ${{ needs.select.outputs.recipe_matrix }}
       runtime_version: ${{ needs.select.outputs.version }}
       image_tag: ${{ inputs.image_tag }}
       image_digest: ${{ needs.resolve-image.outputs.image_digest || inputs.image_digest }}
@@ -613,6 +621,7 @@ jobs:
       build_run_id: ${{ !inputs.skip_wheel_build && github.run_id || '' }}
       hardware: zhenwu_810e
       models: ${{ needs.select.outputs.recipe_810e_models }}
+      nightly_matrix: ${{ needs.select.outputs.recipe_810e_matrix }}
       runtime_version: ${{ needs.select.outputs.version }}
       image_tag: ${{ inputs.image_tag }}
       image_digest: ${{ needs.resolve-image.outputs.image_digest || inputs.image_digest }}
@@ -643,13 +652,16 @@ jobs:
   notify-summary:
     name: Notify Nightly summary
     needs: [select, build, resolve-image, recipe-model-sanity, recipe-model-sanity-810e, recipe-light-perf, upstream-reuse]
+    # Pin t-head-pr-security-bot[bot] by account ID and reject reruns by other users.
     if: >-
       always() && !cancelled() &&
       github.repository == 'vllm-project/vllm-sail' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/releases/')) &&
-      ((github.event_name == 'schedule' && vars.PPU_NIGHTLY_SCHEDULE_DISABLED != 'true') ||
-       (github.event_name == 'workflow_dispatch' && inputs.notify == true &&
-        needs.select.result == 'success' && needs.select.outputs.full_run == 'true'))
+      github.event_name == 'workflow_dispatch' &&
+      github.actor_id == '339566145' &&
+      github.triggering_actor == github.actor &&
+      needs.select.result == 'success' &&
+      needs.select.outputs.full_run == 'true'
     runs-on: sail-cluster
     container:
       image: ghcr.io/actions/actions-runner:latest
@@ -669,6 +681,8 @@ jobs:
           PPU_CI_NOTIFY_WEBHOOK_URL: ${{ secrets.PPU_CI_NOTIFY_WEBHOOK_URL }}
         run: |
           # Job-level if: uses case-insensitive GitHub Actions expressions.
+          [[ "$GITHUB_ACTOR" == 't-head-pr-security-bot[bot]' &&
+             "$GITHUB_TRIGGERING_ACTOR" == "$GITHUB_ACTOR" ]] || exit 0
           # Enforce exact-case repository and branch matching here so mixed-case
           # refs such as refs/heads/Main or refs/heads/Releases/candidate cannot send.
           if [[ -n "$PPU_CI_NOTIFY_TARGETS_JSON" || -n "$PPU_CI_NOTIFY_WEBHOOK_URL" ]]; then
@@ -745,7 +759,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NOTIFY_SELECT_RESULT: ${{ needs.select.result }}
           NOTIFY_REF: ${{ inputs.target_ref || github.ref_name }}
-          NOTIFY_NIGHTLY_VERSION: ${{ env.NIGHTLY_VERSION }}
+          NOTIFY_NIGHTLY_VERSION: ${{ needs.select.outputs.version }}
           NOTIFY_BUILD_RESULT: ${{ needs.build.result }}
           NOTIFY_SKIP_BUILD: ${{ inputs.skip_wheel_build == true }}
           NOTIFY_IMAGE_RESULT: ${{ needs.resolve-image.result }}

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Recover the allowlisted Recipe files from the private cluster monitor log."""
+"""Recover allowlisted K8s artifacts from the private cluster monitor log."""
 
 import base64
 import hashlib
@@ -8,6 +8,7 @@ import json
 import os
 import posixpath
 import re
+import runpy
 import shutil
 import tarfile
 import tempfile
@@ -29,33 +30,61 @@ if art_path.is_symlink():
 art_path.mkdir(parents=True, exist_ok=True)
 art_path.chmod(0o700)
 
-TIER = os.environ.get("TIER", "fast_sanity")
-ALLOW_RE = re.compile(
-    r"^(results/summary\.json|provenance\.json|recipe-phase\.txt|"
-    r"runtime-image-id\.txt|runtime-image-digest\.txt|runtime-fingerprint\.json|"
-    r"results/gsm8k_per_question\.jsonl|results/vllm_serve_fast_2l\.log|"
-    r"results/vllm_serve_fast_full\.log|results/vllm_serve_model_sanity\.log)$"
-)
-REQUIRED = {"results/summary.json", "provenance.json"}
-if TIER in {"model_sanity", "light_perf"}:
-    REQUIRED.add("runtime-fingerprint.json")
-if TIER == "light_perf" and os.environ.get("PPU_LIGHT_PERF_CAPTURE_BASELINE") == "true":
-    REQUIRED.update({"results/measurement.json", "results/forward.json"})
-EXTRA = {
-    "model_sanity": {"results/gsm8k.pending-review.json"},
-    "light_perf": {
-        "image-stack.json",
-        "results/commands.json",
-        "results/measurement.json",
-        "results/forward.json",
-        "results/forward.log",
-        "results/prefill.json",
-        "results/prefill.log",
-    },
-}.get(TIER, set())
+MODE = os.environ.get("ARTIFACT_MODE", "recipe-sanity")
+BISECT = MODE == "ppu-probe-bisect"
+CANARY = BISECT or MODE == "ppu-probe-smoke"
+EXTRA = set()
+if MODE == "pin-ut":
+    ALLOW_RE = re.compile(
+        r"pin-ut\.xml|pin-ut\.log|environment\.log|image-stack\.json|image-constraints\.txt"
+    )
+    REQUIRED = {"pin-ut.xml", "pin-ut.log", "environment.log"}
+elif MODE == "model-test":
+    ALLOW_RE = re.compile(r"serve\.log")
+    REQUIRED = {"serve.log"}
+elif MODE == "upstream-reuse":
+    ALLOW_RE = re.compile(r"reuse/[A-Za-z0-9._-]+\.(log|json|xml|txt|md)")
+    REQUIRED = {
+        "reuse/runtime-identity.json",
+        "reuse/pytest.log",
+        "reuse/environment.log",
+    }
+elif BISECT:
+    ALLOW_RE = re.compile(r"bisect-result\.json")
+    REQUIRED = {"bisect-result.json"}
+elif MODE in {"recipe-sanity", "ppu-probe-smoke"}:
+    TIER = "fast_sanity" if CANARY else os.environ.get("TIER", "fast_sanity")
+    ALLOW_RE = re.compile(
+        r"^(results/summary\.json|provenance\.json|recipe-phase\.txt|"
+        r"runtime-image-id\.txt|runtime-image-digest\.txt|runtime-fingerprint\.json|"
+        r"results/gsm8k_per_question\.jsonl|results/vllm_serve_fast_2l\.log|"
+        r"results/vllm_serve_fast_full\.log|results/vllm_serve_model_sanity\.log)$"
+    )
+    REQUIRED = {"results/summary.json", "provenance.json"}
+    if TIER in {"model_sanity", "light_perf"}:
+        REQUIRED.add("runtime-fingerprint.json")
+    if (
+        TIER == "light_perf"
+        and os.environ.get("PPU_LIGHT_PERF_CAPTURE_BASELINE") == "true"
+    ):
+        REQUIRED.update({"results/measurement.json", "results/forward.json"})
+    EXTRA = {
+        "model_sanity": {"results/gsm8k.pending-review.json"},
+        "light_perf": {
+            "image-stack.json",
+            "results/commands.json",
+            "results/measurement.json",
+            "results/forward.json",
+            "results/forward.log",
+            "results/prefill.json",
+            "results/prefill.log",
+        },
+    }.get(TIER, set())
+else:
+    raise SystemExit("Invalid K8s artifact mode")
 
 if not LOG_DIR or not os.path.isdir(LOG_DIR) or os.path.islink(LOG_DIR):
-    if WORKER_OUTCOME == "success":
+    if WORKER_OUTCOME == "success" or BISECT:
         raise SystemExit("Missing K8s log_dir for successful worker")
     raise SystemExit(0)
 
@@ -76,7 +105,7 @@ if job_log_dir is not None and job_log_dir.is_symlink():
 
 monitor_log = job_log_dir / "monitor.log" if job_log_dir is not None else None
 if monitor_log is None or not monitor_log.exists():
-    if WORKER_OUTCOME == "success":
+    if WORKER_OUTCOME == "success" or BISECT:
         raise SystemExit("Missing worker monitor.log for successful worker")
     raise SystemExit(0)
 if monitor_log.is_symlink() or not monitor_log.is_file():
@@ -223,11 +252,98 @@ elif w_invalid or f_invalid:
 elif WORKER_OUTCOME == "success":
     raise SystemExit("Missing K8s artifact bundle for successful worker")
 
-for child in list(art_path.iterdir()):
-    if child.is_symlink() or not child.is_dir():
-        child.unlink()
+
+def _sanitize_bisect_result(extracted):
+    # Load only the sibling in the trusted sparse checkout, even under python -I.
+    path = Path(__file__).with_name("ppu_upstream_post_merge.py")
+    if path.is_symlink() or not path.is_file():
+        raise SystemExit("Missing ppu_upstream_post_merge.py for bisect sanitization")
+    sanitize = runpy.run_path(str(path))["sanitize_bisect_result_payload"]
+    try:
+        return sanitize(extracted["bisect-result.json"]).encode("utf-8")
+    except ValueError as exc:
+        raise SystemExit(f"Invalid or unsafe bisect-result.json: {exc}") from None
+    except Exception:
+        raise SystemExit("Invalid or unsafe bisect-result.json") from None
+
+
+def _write_recipe_logs(extracted):
+    launcher_chunks = []
+    candidates = sorted(Path(LOG_DIR).glob("_setup/setup-*.log")) + [
+        job_log_dir / name
+        for name in ("stage.log", "submit.log", "cleanup.log", "summary.log")
+    ]
+    for path in candidates:
+        if path.exists():
+            if path.is_symlink() or not path.is_file():
+                raise SystemExit("Refusing non-regular phase log")
+            launcher_chunks.append(path.read_bytes())
+    _safe_write_bytes(stage_path / "launcher.log", b"".join(launcher_chunks))
+
+    pod_status_path = job_log_dir / "pod-status.json"
+    if pod_status_path.is_symlink() or not pod_status_path.is_file():
+        return
+    try:
+        pod_doc = json.loads(pod_status_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    status = pod_doc.get("status") if isinstance(pod_doc, dict) else None
+    if not isinstance(status, dict):
+        return
+    statuses = status.get("containerStatuses")
+    if not isinstance(statuses, list):
+        return
+    image_id = next(
+        (
+            c["imageID"].strip()
+            for c in statuses
+            if isinstance(c, dict)
+            and c.get("name") == "worker"
+            and isinstance(c.get("imageID"), str)
+            and c["imageID"]
+        ),
+        "",
+    )
+    # Only a pullable repo@sha256 is a manifest digest. A bare runtime
+    # sha256 identifies the image config and must never stand in for it.
+    digest = re.search(r"@(sha256:[0-9a-f]{64})$", image_id)
+    if digest:
+        kind, value = "digest", "@" + digest.group(1)
     else:
-        shutil.rmtree(child)
+        config_id = re.fullmatch(
+            r"(?:docker://|containerd://)?(sha256:[0-9a-f]{64})", image_id
+        )
+        if not config_id:
+            return
+        kind, value = "id", config_id.group(1)
+
+    filename = f"runtime-image-{kind}.txt"
+    if filename not in extracted:
+        _safe_write_bytes(stage_path / filename, (value + "\n").encode("utf-8"))
+    key = f"runtime_image_{kind}"
+    for name in ("runtime-fingerprint.json", "provenance.json"):
+        if name not in extracted:
+            continue
+        path = stage_path / name
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict) and not doc.get(key):
+                doc[key] = value
+                path.write_text(
+                    json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+                )
+        except (OSError, ValueError):
+            # Preserve partial worker diagnostics on failed runs.
+            continue
+
+
+# Canary shares the bisect directory with the downloaded routing cursor.
+if not CANARY:
+    for child in list(art_path.iterdir()):
+        if child.is_symlink() or not child.is_dir():
+            child.unlink()
+        else:
+            shutil.rmtree(child)
 
 stage_path = Path(tempfile.mkdtemp(prefix=".stage-", dir=art_path.parent))
 try:
@@ -252,7 +368,7 @@ try:
         total_extracted = 0
         try:
             with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:gz") as tf:
-                for member in tf.getmembers():
+                for member in tf:
                     if (
                         member.issym()
                         or member.islnk()
@@ -261,6 +377,10 @@ try:
                         or not (member.isdir() or member.isreg())
                     ):
                         raise SystemExit("Disallowed tar entry type")
+                    if BISECT and not (
+                        member.isreg() and ALLOW_RE.fullmatch(member.name)
+                    ):
+                        raise SystemExit("Unexpected bisect artifact member")
                     if member.isdir():
                         continue
                     if "\x00" in member.name or member.name.startswith("/"):
@@ -292,108 +412,36 @@ try:
                     extracted[norm] = data
         except tarfile.TarError as exc:
             raise SystemExit("Corrupt gzip tar stream in K8s artifact bundle") from exc
-    elif WORKER_OUTCOME == "success":
-        raise SystemExit("Missing K8s artifact bundle for successful worker")
 
-    if WORKER_OUTCOME == "success":
+    if WORKER_OUTCOME == "success" or BISECT:
         missing = sorted(REQUIRED - set(extracted))
         if missing:
             raise SystemExit(f"Missing required K8s artifacts: {', '.join(missing)}")
 
+    if BISECT:
+        # Publish only reconstructed public JSON, never the worker's raw bytes.
+        clean = _sanitize_bisect_result(extracted)
+        dest = art_path / "bisect-result.json"
+        if dest.is_symlink() or dest.exists():
+            raise SystemExit("Unexpected existing bisect result")
+        _safe_write_bytes(stage_path / dest.name, clean)
+        os.replace(stage_path / dest.name, dest)
+        raise SystemExit(0)
+
     for rel_path, data in extracted.items():
         _safe_write_bytes(stage_path / rel_path, data)
 
-    runtime_text = "\n".join(plain_lines) + ("\n" if plain_lines else "")
-    _safe_write_bytes(stage_path / "runtime.log", runtime_text.encode("utf-8"))
-
-    launcher_chunks = []
-    candidates = sorted(Path(LOG_DIR).glob("_setup/setup-*.log")) + [
-        job_log_dir / name
-        for name in ("stage.log", "submit.log", "cleanup.log", "summary.log")
-    ]
-    for path in candidates:
-        if path.exists():
-            if path.is_symlink() or not path.is_file():
-                raise SystemExit("Refusing non-regular phase log")
-            launcher_chunks.append(path.read_bytes())
-    _safe_write_bytes(stage_path / "launcher.log", b"".join(launcher_chunks))
-
-    pod_status_path = job_log_dir / "pod-status.json"
-    if (
-        pod_status_path.exists()
-        and not pod_status_path.is_symlink()
-        and pod_status_path.is_file()
-    ):
-        try:
-            pod_doc = json.loads(pod_status_path.read_text(encoding="utf-8"))
-        except Exception:
-            pod_doc = None
-        if isinstance(pod_doc, dict):
-            statuses = pod_doc.get("status", {}).get("containerStatuses", [])
-            image_id_raw = next(
-                (
-                    c.get("imageID", "")
-                    for c in statuses
-                    if isinstance(c, dict)
-                    and c.get("name") == "worker"
-                    and c.get("imageID")
-                ),
-                "",
+    if MODE == "upstream-reuse":
+        hours = os.environ.get("OCCUPIED_HOURS", "")
+        if re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", hours):
+            _safe_write_bytes(
+                stage_path / "reuse" / "cluster-hours.txt", hours.encode()
             )
-            image_id_clean = image_id_raw.strip()
-            m_dig = re.search(r"@(sha256:[0-9a-f]{64})$", image_id_clean)
-            m_id = (
-                None
-                if m_dig
-                else re.fullmatch(
-                    r"(?:docker://|containerd://)?(sha256:[0-9a-f]{64})",
-                    image_id_clean,
-                )
-            )
-            if m_dig:
-                dig_val = f"@{m_dig.group(1)}"
-                if "runtime-image-digest.txt" not in extracted:
-                    _safe_write_bytes(
-                        stage_path / "runtime-image-digest.txt",
-                        (dig_val + "\n").encode("utf-8"),
-                    )
-                for jname in ("runtime-fingerprint.json", "provenance.json"):
-                    jpath = stage_path / jname
-                    if jpath.is_file():
-                        try:
-                            jobj = json.loads(jpath.read_text(encoding="utf-8"))
-                            if isinstance(jobj, dict) and not jobj.get(
-                                "runtime_image_digest"
-                            ):
-                                jobj["runtime_image_digest"] = dig_val
-                                jpath.write_text(
-                                    json.dumps(jobj, indent=2, sort_keys=True) + "\n",
-                                    encoding="utf-8",
-                                )
-                        except Exception:
-                            pass
-            elif m_id:
-                id_val = m_id.group(1)
-                if "runtime-image-id.txt" not in extracted:
-                    _safe_write_bytes(
-                        stage_path / "runtime-image-id.txt",
-                        (id_val + "\n").encode("utf-8"),
-                    )
-                for jname in ("runtime-fingerprint.json", "provenance.json"):
-                    jpath = stage_path / jname
-                    if jpath.is_file():
-                        try:
-                            jobj = json.loads(jpath.read_text(encoding="utf-8"))
-                            if isinstance(jobj, dict) and not jobj.get(
-                                "runtime_image_id"
-                            ):
-                                jobj["runtime_image_id"] = id_val
-                                jpath.write_text(
-                                    json.dumps(jobj, indent=2, sort_keys=True) + "\n",
-                                    encoding="utf-8",
-                                )
-                        except Exception:
-                            pass
+    elif MODE in {"model-test", "recipe-sanity", "ppu-probe-smoke"}:
+        runtime_text = "\n".join(plain_lines) + ("\n" if plain_lines else "")
+        _safe_write_bytes(stage_path / "runtime.log", runtime_text.encode("utf-8"))
+        if MODE != "model-test":
+            _write_recipe_logs(extracted)
 
     for item in stage_path.iterdir():
         shutil.move(str(item), str(art_path / item.name))

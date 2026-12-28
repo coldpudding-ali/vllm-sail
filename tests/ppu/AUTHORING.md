@@ -226,6 +226,15 @@ CI runners. Promotion follows three tiers:
    accuracy gate stays failing until a human reviews and promotes it. Do **not**
    duplicate Nightly GSM8K runs for serving-parameter tuning presets.
 
+   Use `tiers.model_sanity.scheduling` only for exceptions. Nightly orders
+   each hardware lane by descending `priority` (0–999, default 0) and keeps
+   selection order for ties. The default `queue_timeout_minutes` is 210,
+   `execution_timeout_minutes` is 120, and `recipe_timeout_minutes` is 110.
+   Use positive whole minutes. Keep the Recipe timeout below the execution
+   timeout and the combined queue and execution budget at or below 330 minutes
+   to leave time for cleanup and artifact upload. See the
+   [MiniMax M3 810E policy](policy/models/minimax-m3-810e.yaml) for an example.
+
 ## 6. Reference Exemplar & Local Verification
 
 Use [`recipes/models/zai-org/GLM-5.3.yaml`](../../recipes/models/zai-org/GLM-5.3.yaml) together

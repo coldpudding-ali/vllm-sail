@@ -57,14 +57,6 @@ on:
         description: Select matching native wheel donors for formal PR builds
         type: boolean
         default: false
-      runtime_version:
-        description: Nightly runtime version selected by the workflow ref
-        type: string
-        default: ''
-      skip_device_tests:
-        description: Build wheels only, without pin-UT, model checks or upstream-reuse lanes
-        type: boolean
-        default: false
       run_all_tests:
         description: Select all runnable fast_sanity policies including pr_default=false
         type: boolean
@@ -223,11 +215,9 @@ jobs:
                 -f "$ci_dir/ppu_recipe.py" &&
                 -f "$ci_dir/ppu_recipe_runner.py" &&
                 -f "$ci_dir/ppu_recipe_retention.py" &&
-                -f "$ci_dir/ppu_runtime_container.sh" &&
                 -f "$ci_dir/ppu_e2e_select.py" &&
                 ( -d "${SOURCE_DIR}/recipes/models" || -d "${SOURCE_DIR}/tests/ppu/recipes" ) &&
                 -d "${SOURCE_DIR}/tests/ppu/policy/models" ]] &&
-             grep -Eq '^[[:space:]]*recipe-sanity\)' "$ci_dir/ppu_runtime_container.sh" &&
              grep -Eq "^[[:space:]]*(if|elif)[[:space:]]+.*argv\\[0\\][[:space:]]*==[[:space:]]*['\"]--recipes['\"][[:space:]]*:" \
                "$ci_dir/ppu_e2e_select.py"; then
             echo supported=true >> "$GITHUB_OUTPUT"
@@ -293,8 +283,7 @@ jobs:
       - name: Resolve fast sanity matrix
         id: recipe_matrix
         if: >-
-          ${{ !inputs.skip_device_tests &&
-          !inputs.upstream_reuse_only && steps.preview_files.outputs.reuse_only != 'true' &&
+          ${{ !inputs.upstream_reuse_only && steps.preview_files.outputs.reuse_only != 'true' &&
           (vars.PPU_RECIPE_PUBLIC_ENABLED == '' || vars.PPU_RECIPE_PUBLIC_ENABLED == 'true') &&
           steps.recipe.outputs.supported == 'true' }}
         env:
@@ -344,39 +333,8 @@ jobs:
           else
             extra_args+=(--pr-default)
           fi
-          py_bin="python3"
-          if ! python3 -I -c 'import yaml' >/dev/null 2>&1; then
-            venv_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pyyaml-venv.XXXXXX")"
-            if python3 -m venv "$venv_dir" &&
-               "$venv_dir/bin/pip" install --quiet --no-cache-dir PyYAML==6.0.3; then
-              py_bin="$venv_dir/bin/python"
-            elif python3 -m pip --version >/dev/null 2>&1; then
-              # -I ignores user site-packages. Install into the system interpreter,
-              # outside both checkouts, when the runner cannot bootstrap a venv.
-              elevate=()
-              if (( EUID != 0 )); then elevate=(/usr/bin/sudo -n -H); fi
-              (cd / && "${elevate[@]}" python3 -m pip install --quiet --break-system-packages --no-cache-dir PyYAML==6.0.3)
-            else
-              apt_prefix=()
-              if (( EUID != 0 )); then apt_prefix=(/usr/bin/sudo -n); fi
-              (
-                cd / &&
-                (
-                  "${apt_prefix[@]}" env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update -qq ||
-                  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                    "${apt_prefix[@]}" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update -qq
-                ) &&
-                (
-                  "${apt_prefix[@]}" env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends python3-yaml ||
-                  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                    "${apt_prefix[@]}" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends python3-yaml
-                )
-              )
-            fi
-          fi
-          "$py_bin" -I -c 'import yaml'
+          venv_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pyyaml-venv.XXXXXX")"
+          py_bin="$(bash "${TRUSTED_DIR}/scripts/ci/ppu_ci_pyyaml.sh" "$venv_dir")"
           matrix_line="$(PYTHONDONTWRITEBYTECODE=1 "$py_bin" -I -B "${trusted_select}" --recipes "" fast_sanity --hardware all --repo-root "${source_dir}" ${extra_args[@]+"${extra_args[@]}"})"
           if [[ "$matrix_line" == *$'\n'* || ! "$matrix_line" =~ ^recipe_matrix=\{\"include\":\[.*\]\}$ ]]; then
             echo "Invalid recipe_matrix output from selector" >&2
@@ -457,7 +415,6 @@ jobs:
     needs: [runtime-image, build]
     if: >-
       ${{ !cancelled() &&
-      !inputs.skip_device_tests &&
       (github.event_name != 'workflow_dispatch' || !contains(inputs.preview_lanes || '', 'pin')) &&
       !inputs.upstream_reuse_only && needs.runtime-image.outputs.preview_reuse_only != 'true' &&
       needs.runtime-image.result == 'success' &&
@@ -486,7 +443,6 @@ jobs:
     needs: [runtime-image, build]
     if: >-
       ${{ !cancelled() &&
-      !inputs.skip_device_tests &&
       (github.event_name != 'workflow_dispatch' || !contains(inputs.preview_lanes || '', 'models')) &&
       !inputs.upstream_reuse_only && needs.runtime-image.outputs.preview_reuse_only != 'true' &&
       needs.runtime-image.result == 'success' &&
@@ -517,7 +473,6 @@ jobs:
     if: >-
       ${{ !cancelled() &&
       (vars.PPU_RECIPE_PUBLIC_ENABLED == '' || vars.PPU_RECIPE_PUBLIC_ENABLED == 'true') &&
-      !inputs.skip_device_tests &&
       (github.event_name != 'workflow_dispatch' || !contains(inputs.preview_lanes || '', 'models')) &&
       !inputs.upstream_reuse_only && needs.runtime-image.outputs.preview_reuse_only != 'true' &&
       needs.runtime-image.result == 'success' &&
@@ -554,7 +509,6 @@ jobs:
     needs: [runtime-image, build]
     if: >-
       ${{ !cancelled() &&
-      !inputs.skip_device_tests &&
       (github.event_name != 'workflow_dispatch' || !contains(inputs.preview_lanes || '', 'upstream')) &&
       needs.runtime-image.result == 'success' &&
       needs.runtime-image.outputs.upstream_reuse == 'true' &&
@@ -605,7 +559,6 @@ jobs:
         env:
           JOB_RESULTS: ${{ toJSON(needs) }}
           SKIP_PPU: ${{ inputs.skip_ppu }}
-          SKIP_DEVICE_TESTS: ${{ inputs.skip_device_tests }}
           UPSTREAM_REUSE_ONLY: ${{ inputs.upstream_reuse_only || needs.runtime-image.outputs.preview_reuse_only == 'true' }}
           PREVIEW_LANES: ${{ inputs.preview_lanes || '' }}
           RUN_ALL_TESTS: ${{ inputs.run_all_tests || '' }}
@@ -621,12 +574,11 @@ jobs:
               print(f"{job}: {result['result']}")
           upstream_reuse_only = os.environ.get("UPSTREAM_REUSE_ONLY") == "true"
           skip_ppu = os.environ["SKIP_PPU"] == "true"
-          skip_device_tests = os.environ["SKIP_DEVICE_TESTS"] == "true"
           preview_lanes = os.environ.get("PREVIEW_LANES", "")
           if preview_lanes:
               if os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch":
                   raise SystemExit("Only formal PR CI can reuse preview lanes")
-              if skip_ppu or skip_device_tests or upstream_reuse_only:
+              if skip_ppu or upstream_reuse_only:
                   raise SystemExit("Cannot combine preview lanes with other skip modes")
               if preview_lanes not in (
                   "pin", "models", "upstream", "pin models", "pin upstream", "models upstream"
@@ -681,8 +633,6 @@ jobs:
                   expected = "success" if job == "upstream-reuse" else "skipped"
                   if result != expected:
                       raise SystemExit(f"{job} must report {expected} for upstream reuse only: {result}")
-                  continue
-              if skip_device_tests and result == "skipped":
                   continue
               if (
                   job == "upstream-reuse"

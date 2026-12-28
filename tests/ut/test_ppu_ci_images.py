@@ -32,6 +32,72 @@ def isolate_image_environment(monkeypatch):
     monkeypatch.setattr(images, "build_opener", no_network)
 
 
+@pytest.mark.parametrize(
+    "digest",
+    [
+        "other.example/repo@" + DIGEST,
+        "@" + DIGEST,
+        DIGEST.upper(),
+        DIGEST + "\nextra=1",
+        "short",
+        "",
+    ],
+)
+def test_k8s_image_rejects_bad_digest_or_symlink_without_leaks(
+    digest, tmp_path, monkeypatch, capsys
+):
+    config = tmp_path / "image.json"
+    config.write_text(json.dumps(CONFIG))
+    if not digest:
+        link = tmp_path / "link.json"
+        link.symlink_to(config)
+        config = link
+    out = tmp_path / "output"
+    env = tmp_path / "environment"
+    monkeypatch.setenv("PR_IMAGE_DIGEST", digest)
+    args = [
+        "--k8s-image",
+        "--config",
+        str(config),
+        "--github-output",
+        str(out),
+        "--github-env",
+        str(env),
+    ]
+    assert images.main(args) == 2
+    assert not out.exists() and not env.exists()
+    stdout, stderr = capsys.readouterr()
+    assert not stdout and REPO not in stderr and (not digest or digest not in stderr)
+
+
+def test_build_image_rejects_invalid_config_without_output(tmp_path, capsys):
+    path = tmp_path / "sdk.json"
+    out = tmp_path / "output"
+    args = ["--build-image", "--config", str(path), "--github-output", str(out)]
+    sdk = images.load_build_image()
+    for payload in (
+        CONFIG,
+        {**CONFIG, "build_image": sdk},
+        {"schema": True, "build_image": sdk},
+        {"schema": 2, "build_image": sdk},
+        {"schema": 1, "build_image": None},
+        {
+            "schema": 1,
+            "build_image": "download.t-head.cn/docker_release/pytorch:latest",
+        },
+        {"schema": 1, "build_image": "other.example/sdk@" + DIGEST},
+        {"schema": 1, "build_image": sdk + "\nOUTPUT=bad"},
+    ):
+        path.write_text(json.dumps(payload))
+        assert images.main(args) != 0
+        assert not out.exists()
+        assert sdk not in capsys.readouterr().err
+    alternate = sdk.split("@")[0] + "@" + DIGEST
+    path.write_text(json.dumps({"schema": 1, "build_image": alternate}))
+    assert images.main(args) == 0
+    assert out.read_text() == f"build_image={alternate}\n"
+
+
 @pytest.fixture
 def pr_image(monkeypatch):
     from tests.ut.test_ppu_ci_command import (
@@ -375,6 +441,8 @@ def test_tag_only_resolves_even_with_pinned_runner_image(monkeypatch):
         ("", ":v0.34.0-build"),
         ("main", ":v0.34.0-build"),
         ("v0.34.0", ":release-runner"),
+        ("v0.35.0", ":v0.34.0-build"),
+        ("v0.36.0", ":v0.34.0-build"),
     ],
 )
 def test_version_specific_runner_overrides(version, expected, monkeypatch):
@@ -396,7 +464,7 @@ def test_version_specific_runner_overrides(version, expected, monkeypatch):
 @pytest.mark.parametrize(
     "env",
     [
-        {"PPU_CI_RUNTIME_VERSION": "v0.35.0"},
+        {"PPU_CI_RUNTIME_VERSION": "v0.35.0-rc"},
         {"PPU_CI_RUNTIME_VERSION": "MAIN"},
         {
             "PPU_CI_RUNTIME_VERSION": "v0.34.0",
@@ -588,4 +656,4 @@ def test_image_selection_does_not_use_subprocess_or_docker():
     source = images.Path(images.__file__).read_text()
     assert "import subprocess" not in source
     assert "docker pull" not in source
-    assert "ppu_runtime_image.sh" not in source
+    assert "os.system(" not in source

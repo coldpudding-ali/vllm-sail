@@ -332,7 +332,7 @@ def test_nightly_passes_exact_matrix_without_second_selector_install(
     )
     assert (
         install["if"]
-        == "inputs.selected_matrix == '' && inputs.light_perf_matrix == ''"
+        == "inputs.selected_matrix == '' && inputs.nightly_matrix == '' && inputs.light_perf_matrix == ''"
     )
     assert parent["env"]["CAPTURE_BASELINE"] == "${{ inputs.capture_baseline }}"
     assert (
@@ -396,6 +396,7 @@ def test_nightly_passes_exact_matrix_without_second_selector_install(
         {"MODELS": "unrelated"},
         {"WHEEL_SHA": "b" * 40},
         {"SELECTED_MATRIX": values["light_perf_matrix"]},
+        {"NIGHTLY_MATRIX": values["light_perf_matrix"]},
         {"LIGHT_PERF_MATRIX": json.dumps({"include": [job, job]})},
         {
             "LIGHT_PERF_MATRIX": json.dumps(

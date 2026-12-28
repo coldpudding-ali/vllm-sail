@@ -5,16 +5,25 @@ set -Eeuo pipefail
 # The public entry point uses an already activated SDK/Python environment.
 # With no arguments, retain the pinned CI image setup.
 PREPARED_ENV=0
+manifest_digest=""
+CI_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd -- "${CI_DIR}/../.." && pwd)"
 if [[ "${1:-}" == "--prepared-env" ]]; then
     PREPARED_ENV=1
     shift
+elif [[ "${1:-}" == "--source-dir" ]]; then
+    # Only the build inputs come from the candidate. Keep the working
+    # directory and all control scripts outside its Python import path.
+    ROOT_DIR="$(cd -- "${2:?missing candidate checkout}" && pwd)"
+    cd -- "${CI_DIR}"
+    manifest_digest="$(sha256sum "${CI_DIR}/ppu_wheel_manifest.py")"
+    shift 2
 fi
 if (($#)); then
     printf 'unknown build argument: %s\n' "$1" >&2
     exit 2
 fi
 
-ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 ARTIFACT_DIR="${ARTIFACT_DIR:-${ROOT_DIR}/artifacts}"
 mkdir -p "${ARTIFACT_DIR}"
 ARTIFACT_DIR="$(cd -- "${ARTIFACT_DIR}" && pwd)"
@@ -172,7 +181,7 @@ if ((PREPARED_ENV == 0)); then
     command -v hgcc
 fi
 "${HGCC}" --version 2>&1 | tee "${LOG_DIR}/hgcc-version.log"
-python "${ROOT_DIR}/scripts/ci/ppu_image_stack.py" capture \
+python "${CI_DIR}/ppu_image_stack.py" capture \
     --sdk "${PPU_SDK}" --output "${LOG_DIR}/image-stack.json" \
     --constraints "${PIP_CONSTRAINT}" | tee -a "${MANIFEST}"
 python - <<'PY' 2>&1 | tee "${LOG_DIR}/torch-env.log"
@@ -202,9 +211,10 @@ elif ((PREPARED_ENV == 0)) &&
     printf 'build_image_id=%s\n' "${VLLM_SAIL_BUILD_IMAGE_ID}" >>"${MANIFEST}"
 fi
 if ((PREPARED_ENV == 0 && immutable_image)) &&
+    [[ -f "${ROOT_DIR}/scripts/ci/ppu_build_image.json" ]] &&
     [[ "${VLLM_REF}" =~ ^[0-9a-f]{40}$ &&
        "${VLLM_REPOSITORY}" == https://github.com/vllm-project/vllm.git ]]; then
-    vllm_fingerprint="$(python "${ROOT_DIR}/scripts/ci/ppu_wheel_manifest.py" \
+    vllm_fingerprint="$(python -IS "${CI_DIR}/ppu_wheel_manifest.py" \
         fingerprint-vllm "${ROOT_DIR}" --vllm-commit "${VLLM_REF}" \
         --build-image "${build_image}")"
 fi
@@ -227,7 +237,7 @@ prepare_native_reuse() {
     shift
     donor_extensions="$(mktemp -d "${WORK_DIR}/donor.XXXXXX")" || return 1
     echo "Verifying native reuse donor: ${donor_dir}"
-    if python "${ROOT_DIR}/scripts/ci/ppu_wheel_manifest.py" reuse-native \
+    if python -IS "${CI_DIR}/ppu_wheel_manifest.py" reuse-native \
         "${donor_dir}" --vllm-commit "${VLLM_REF}" --sail-source "${ROOT_DIR}" \
         --output "${donor_extensions}" --wheel-output "${VLLM_WHEEL_DIR}" \
         "${fingerprint_args[@]}" --vllm-fingerprint "${vllm_fingerprint}" "$@"; then
@@ -242,7 +252,7 @@ prepare_native_reuse() {
     rm -rf "${donor_extensions}"
     if [[ -n "${CANDIDATE_VLLM_COMMIT:-}" ]]; then
         donor_extensions="$(mktemp -d "${WORK_DIR}/donor.XXXXXX")" || return 1
-        if python "${ROOT_DIR}/scripts/ci/ppu_wheel_manifest.py" reuse-native \
+        if python -IS "${CI_DIR}/ppu_wheel_manifest.py" reuse-native \
             "${donor_dir}" --sail-only --sail-source "${ROOT_DIR}" \
             --output "${donor_extensions}" "${fingerprint_args[@]}" "$@"; then
             PREBUILT_EXT_DIR="${donor_extensions}"
@@ -262,7 +272,7 @@ prepare_vllm_reuse() {
     local donor_dir="$1"
     shift
     echo "Verifying vLLM wheel donor: ${donor_dir}"
-    if python "${ROOT_DIR}/scripts/ci/ppu_wheel_manifest.py" reuse-vllm \
+    if python -IS "${CI_DIR}/ppu_wheel_manifest.py" reuse-vllm \
         "${donor_dir}" --vllm-commit "${VLLM_REF}" \
         --wheel-output "${VLLM_WHEEL_DIR}" --vllm-fingerprint "${vllm_fingerprint}" "$@"; then
         printf 'reuse_mode=vllm-only\nreuse_source=%s\n' "${donor_dir}" >>"${MANIFEST}"
@@ -453,7 +463,11 @@ if ((VLLM_REUSE == 1)); then
 else
     VLLM_COMMIT="$(git -C "${VLLM_SRC}" rev-parse HEAD)"
 fi
-python "${ROOT_DIR}/scripts/ci/ppu_wheel_manifest.py" create \
+if [[ -n "$manifest_digest" ]]; then
+    # Candidate build backends have run. Refuse modified tooling.
+    [[ "$(sha256sum "${CI_DIR}/ppu_wheel_manifest.py")" == "$manifest_digest" ]] || fail "manifest helper changed during build"
+fi
+python -IS "${CI_DIR}/ppu_wheel_manifest.py" create \
     "${ARTIFACT_DIR}/wheels" "${manifest_vllm_args[@]}" \
     --sail-source "${ROOT_DIR}" "${fingerprint_args[@]}" \
     --vllm-fingerprint "${vllm_fingerprint}"
@@ -468,7 +482,7 @@ mapfile -t sail_wheels < <(
 [[ -s "${vllm_wheels[0]}" ]] || fail "vLLM wheel is empty"
 [[ -s "${sail_wheels[0]}" ]] || fail "vLLM SAIL wheel is empty"
 
-python "${ROOT_DIR}/scripts/ci/ppu_image_stack.py" verify \
+python "${CI_DIR}/ppu_image_stack.py" verify \
     --sdk "${PPU_SDK}" --output "${LOG_DIR}/image-stack.json" | tee -a "${MANIFEST}"
 
 {

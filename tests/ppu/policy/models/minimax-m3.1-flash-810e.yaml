@@ -21,6 +21,11 @@ tiers:
       max_tokens: 16
       temperature: 0.0
   model_sanity:
+    scheduling:
+      priority: 1
+      queue_timeout_minutes: 120
+      execution_timeout_minutes: 210
+      recipe_timeout_minutes: 195
     stages:
       - id: sanity
         kind: sanity

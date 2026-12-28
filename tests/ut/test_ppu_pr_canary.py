@@ -244,6 +244,24 @@ def test_isolation_and_smoke_policy():
     assert JOBS["report"]["steps"][0]["with"]["ref"] == "${{ github.sha }}"
 
 
+def test_cache_guard_and_pr_comment_permissions():
+    steps = JOBS["cpu"]["steps"]
+    guard = next(s for s in steps if s.get("name") == "Require disabled cache access")
+    assert guard["uses"] == "actions/github-script@v7"
+    assert "process.env.ACTIONS_CACHE_MODE !== 'none'" in guard["with"]["script"]
+    assert "core.setFailed" in guard["with"]["script"]
+    assert "if" not in guard and not guard.get("continue-on-error")
+    assert steps.index(guard) < next(
+        i for i, s in enumerate(steps) if "checkout" in s.get("uses", "")
+    )
+    assert JOBS["report"]["permissions"] == {
+        "contents": "read",
+        "actions": "read",
+        "issues": "write",
+        "pull-requests": "write",
+    }
+
+
 def test_cpu_isolates_git_before_both_checkouts(tmp_path):
     steps = JOBS["cpu"]["steps"]
     setup = steps[0]
@@ -318,11 +336,11 @@ def test_cpu_step_requires_both_checks_and_exit_code(tmp_path, drift, rc, expect
         GITHUB_STEP_SUMMARY=str(tmp_path / "summary"),
         GITHUB_OUTPUT=str(tmp_path / "outputs"),
         PPU_SDK=str(tmp_path / "no-sdk"),
-        ACTIONS_CACHE_MODE="none",
         SAIL_PIP_INDEX_URL="unused",
         DATA=json.dumps(data),
         RC=str(rc),
     )
+    env.pop("ACTIONS_CACHE_MODE", None)
     step = JOBS["cpu"]["steps"][-1]
     result = subprocess.run(["bash", "-c", stubs + step["run"]], cwd=tmp_path, env=env)
     assert result.returncode == expected

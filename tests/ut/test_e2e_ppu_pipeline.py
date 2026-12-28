@@ -13,7 +13,6 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 SMOKE = ROOT / "scripts" / "ci" / "ppu_e2e_smoke.sh"
-RUNTIME = ROOT / "scripts" / "ci" / "ppu_runtime_container.sh"
 SELECT = ROOT / "scripts" / "ci" / "ppu_e2e_select.py"
 MODELS = ROOT / "scripts" / "ci" / "ppu_e2e_models.json"
 EVAL_SCRIPT = ROOT / "scripts" / "eval" / "ppu_gsm8k_eval.py"
@@ -56,6 +55,10 @@ def _workflow(path: Path) -> dict:
 # --- model catalog -----------------------------------------------------------
 
 
+def test_retired_kernel_perf_script_is_removed() -> None:
+    assert not (ROOT / "scripts/ci/perf_regression.sh").exists()
+
+
 def test_pr_smoke_catalog_contract() -> None:
     catalog = _catalog()
     assert isinstance(catalog, list) and catalog
@@ -88,6 +91,32 @@ def test_qwen_smoke_catalog_targets_both_boards(key: str, board: str) -> None:
 
 
 # --- matrix selector ---------------------------------------------------------
+
+
+def test_model_sanity_selector_resolves_explicit_board_from_candidate(tmp_path, capsys):
+    policy = "tests/ppu/policy/models/qwen3.8-27b-810e.yaml"
+    recipe = yaml.safe_load((ROOT / policy).read_text())["recipe"]
+    for path in (policy, recipe, "tests/ppu/policy/datasets/gsm8k.yaml"):
+        target = tmp_path / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((ROOT / path).read_bytes())
+    candidate = (tmp_path / policy).with_name("new-model.yaml")
+    (tmp_path / policy).rename(candidate)
+    status = _load_select().main(
+        [
+            "--recipes",
+            "new-model",
+            "model_sanity",
+            "--hardware",
+            "all",
+            "--repo-root",
+            str(tmp_path),
+        ]
+    )
+    assert status == 0
+    result = capsys.readouterr().out
+    (row,) = json.loads(result.removeprefix("recipe_matrix="))["include"]
+    assert (row["key"], row["hardware"]) == ("new-model", "zhenwu_810e")
 
 
 def test_selector_defaults_to_smoke_and_legacy_entries_are_smoke() -> None:
@@ -307,10 +336,9 @@ def test_selector_cli_emits_smoke_matrix() -> None:
 # --- scripts -----------------------------------------------------------------
 
 
-@pytest.mark.parametrize("script", [SMOKE, RUNTIME])
-def test_e2e_shell_scripts_have_valid_bash_syntax(script: Path) -> None:
+def test_e2e_smoke_has_valid_bash_syntax() -> None:
     result = subprocess.run(
-        ["bash", "-n", str(script)],
+        ["bash", "-n", str(SMOKE)],
         capture_output=True,
         text=True,
     )
