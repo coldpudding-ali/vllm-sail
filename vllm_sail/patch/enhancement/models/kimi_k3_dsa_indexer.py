@@ -175,10 +175,14 @@ def _quant_to_fp8(
     """Scaled fp32 -> fp8 elements, saturating at +-FP8_MAX. On SW_FP8
     targets the result is e4m3fn *bytes* (uint8) instead of an fp8 value."""
     y = tl.minimum(tl.maximum(y, -FP8_MAX), FP8_MAX)
+    # PPU MODIFICATION: begin
+    # Keep the unsupported native cast out of the software specialization.
     if SW_FP8:
         return _encode_e4m3fn(y)
-    fp8_dtype = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
-    return y.to(fp8_dtype)
+    else:
+        fp8_dtype = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
+        return y.to(fp8_dtype)
+    # PPU MODIFICATION: end
 
 
 @triton.jit
