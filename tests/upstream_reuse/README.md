@@ -65,6 +65,22 @@ timeout fails the gate. The default 600-second timeout applies separately to
 each file. The runner terminates its process group and continues with the next
 file while the overall budget permits.
 
+## PPU test execution
+
+Each [pytest process](../../scripts/ci/ppu_reuse_pytest.py), including every
+distributed rank, loads the SAIL general plugin before collecting PPU tests.
+This lets tests that import functions by value see the patched implementations.
+Missing patch, registry or model registration fails the file. Each PPU rank
+must also report successful registration to the summary. CPU files keep their
+existing startup path.
+
+When qualifying a file or updating the pin, check which implementation the
+inputs exercise. A loaded plugin can still select an upstream fallback.
+
+For `tests/v1/spec_decode/test_mtp.py`, only the test body runs under
+`torch.inference_mode()` to match model execution. Collection, fixture setup
+and teardown keep their normal behavior.
+
 ## Local verification
 
 Point `UPSTREAM` at a clean checkout of the pinned vLLM commit. Planning and
@@ -82,8 +98,9 @@ python -I "$runner" plan --upstream "$UPSTREAM" --scope all --output all.json
 ```
 
 For an individual CPU module, the runner writes its local plan alongside the
-results. For an individual PPU group set `VLLM_PLUGINS=ppu` and `REUSE_CARDS`
-to the number of assigned devices, and unset `VLLM_TARGET_DEVICE`.
+results. For an individual PPU group set `REUSE_CARDS` to the number of assigned
+devices and unset `VLLM_TARGET_DEVICE`. The runner sets `VLLM_PLUGINS=ppu` for
+each PPU test process.
 
 ```bash
 VLLM_PLUGINS='' VLLM_TARGET_DEVICE=cpu CUDA_VISIBLE_DEVICES='' REUSE_CARDS=0 \

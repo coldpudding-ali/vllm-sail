@@ -335,7 +335,7 @@ def verify_record(file, row, shard):
     if [r["rank"] for r in row["ranks"]] != list(range(ranks)):
         raise ValueError("Missing rank or duplicate/out-of-order receipt")
     for receipt in row["ranks"]:
-        runner.validate_counts(file, receipt)
+        runner.validate_counts(file, receipt, cards=shard["cards_per_node"])
     if not 0 <= row["seconds"] < float("inf"):
         raise ValueError("Invalid duration")
 
