@@ -5,7 +5,8 @@
 
 The fork makes three changes to ``SparseAttnIndexer``:
 
-* ``__init__`` warns instead of raising when DeepGEMM is missing on PPU;
+* ``__init__`` rejects sharded indexer caches on PPU and warns instead
+  of raising when DeepGEMM is missing on PPU;
   logits execution still requires SAIL DeepGEMM. Upstream raises on CUDA,
   which PPU inherits via ``PlatformEnum.CUDA``. Verbatim body with markers —
   delegation cannot intercept the upstream raise.
@@ -64,9 +65,13 @@ def _with_target_globals(fn):
         "the fork's PPU branch must run first. Delegation cannot intercept the "
         "upstream raise, hence the verbatim body. PPU logits still require SAIL "
         "DeepGEMM. The PPU op also publishes its required producer weights "
-        "dtype, following SparseMQAIndexer's contract."
+        "dtype, following SparseMQAIndexer's contract. Reject indexer DCP "
+        "until the PPU op can merge and remap rank-local top-k indices."
     ),
-    remove_when="upstream downgrades the missing-DeepGEMM error to a warning, or PPU always ships DeepGEMM.",
+    remove_when=(
+        "PPU can use upstream DeepGEMM and logits handling and supports "
+        "global top-k selection for DCP-sharded indexer caches."
+    ),
 )
 @_with_target_globals
 def sparse_attn_indexer_init(
@@ -158,6 +163,14 @@ def sparse_attn_indexer_init(
         getattr(k_cache, "parallel_group", None)
     )
     self.dcp_world_size = group_config.decode_context_parallel_size
+    # PPU MODIFICATION: begin
+    if current_platform.is_ppu() and self.dcp_world_size > 1:
+        raise NotImplementedError(
+            "PPU SparseAttnIndexer requires indexer DCP size 1 "
+            "(-dcp.indexer 1): cross-rank top-k merge and global index "
+            "remapping are not implemented."
+        )
+    # PPU MODIFICATION: end
     self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0
     self.use_pcp = parallel_config.prefill_context_parallel_size > 1
     self.pcp_shard_decode_requests = parallel_config.pcp_shard_decode_requests

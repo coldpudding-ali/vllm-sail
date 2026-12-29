@@ -960,6 +960,8 @@ def sparse_indexer(installed):
     group = object()
     indexer_config = types.SimpleNamespace(decode_context_parallel_size=1)
     state.config.parallel_config = types.SimpleNamespace(
+        tensor_parallel_size=2,
+        decode_context_parallel_size=1,
         for_group={group: indexer_config}.__getitem__,
         prefill_context_parallel_size=1,
         pcp_shard_decode_requests=False,
@@ -1068,8 +1070,39 @@ def sparse_indexer(installed):
         return indexer
 
     return types.SimpleNamespace(
-        construct=construct, calls=calls, namespace=namespace, warmups=warmups
+        construct=construct,
+        calls=calls,
+        namespace=namespace,
+        warmups=warmups,
+        indexer_config=indexer_config,
     )
+
+
+def test_ppu_rejects_indexer_only_dcp_before_rank_lookup(sparse_indexer):
+    # TP=2, DCP=1, DCP.indexer=2. No process group is needed to reject this.
+    sparse_indexer.indexer_config.decode_context_parallel_size = 2
+    with pytest.raises(NotImplementedError, match="indexer DCP size 1"):
+        sparse_indexer.construct()
+
+
+def test_ppu_allows_replicated_indexer_with_sharded_attention(
+    installed, sparse_indexer
+):
+    installed.config.parallel_config.decode_context_parallel_size = 2
+    indexer = sparse_indexer.construct()
+    assert (indexer.dcp_world_size, indexer.dcp_rank) == (1, 0)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_non_ppu_preserves_indexer_only_dcp(installed, sparse_indexer, rank):
+    installed.platform.ppu = False
+    installed.config.parallel_config.dcp_comm_backend = "ag_rs"
+    sparse_indexer.indexer_config.decode_context_parallel_size = 2
+    sparse_indexer.namespace["get_dcp_group"] = lambda: types.SimpleNamespace(
+        rank_in_group=rank
+    )
+    indexer = sparse_indexer.construct()
+    assert (indexer.dcp_world_size, indexer.dcp_rank) == (2, rank)
 
 
 @pytest.mark.parametrize("ppu", [False, True])
@@ -1141,6 +1174,14 @@ def test_complete_dense_constructor_preserves_upstream_outside_ppu_regions(
             and ast.unparse(node.test) == "current_platform.is_ppu()"
         ):
             ppu_conditions.append(node)
+            continue
+        if (
+            isinstance(node, ast.If)
+            and ast.unparse(node.test)
+            == "current_platform.is_ppu() and self.dcp_world_size > 1"
+        ):
+            assert len(node.body) == 1 and isinstance(node.body[0], ast.Raise)
+            assert not node.orelse
             continue
         if (
             isinstance(node, ast.AnnAssign)

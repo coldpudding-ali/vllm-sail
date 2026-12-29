@@ -42,7 +42,7 @@
     },
     "tests/kernels/attention/test_cache.py": {
       "seconds": 157,
-      "min_passed": 1365,
+      "min_passed": 1403,
       "allowed_skips": {
         "ROCm backend": 1,
         "NVFP4 requires compute capability >= 10.0 (Blackwell).": 361,

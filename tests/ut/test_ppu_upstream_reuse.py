@@ -431,6 +431,29 @@ def test_failed_peer_interrupts_a_blocked_launcher(tmp_path):
         )
 
 
+def test_two_card_cache_gate_rejects_lost_small_head_and_fp8_cases():
+    module = json.loads((Path(__file__).parents[2] / K).read_text())
+    file = module["metadata"]["tests/kernels/attention/test_cache.py"]
+    # Missing collection changes both counts without causing a skip.
+    qualified = 1365 + 32 + 6  # Previous passes, small heads, FP8 codes.
+    counters = dict(
+        sail_loaded=True,
+        passed=qualified,
+        collected=qualified,
+        failed=0,
+        errors=0,
+        deselected=0,
+        skips={},
+    )
+    reuse.runner.validate_counts(file, counters, cards=2)
+    for missing in (1, 38):
+        reduced = dict(
+            counters, passed=qualified - missing, collected=qualified - missing
+        )
+        with pytest.raises(ValueError, match="Insufficient passes"):
+            reuse.runner.validate_counts(file, reduced, cards=2)
+
+
 @pytest.mark.parametrize("count,reason", [(2, "known"), (1, "not reviewed")])
 def test_allowed_skips_are_reason_and_count_limited(count, reason):
     file = {"allowed_skips": {"known": 1}}
