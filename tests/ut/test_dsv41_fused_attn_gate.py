@@ -56,6 +56,8 @@ _SWITCH_NAMES = (
     "VLLM_PPU_PPU_KV_NVFP4",
     "VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE",
     "VLLM_PPU_FUSED_ATTN_PER_TOKEN_SCALE",
+    "VLLM_SAIL_FUSED_ATTN_FP4_DIRECT",
+    "VLLM_PPU_FUSED_ATTN_FP4_DIRECT",
 )
 
 
@@ -889,6 +891,8 @@ def test_weight_selected_nvfp4_warns_about_accuracy_and_block_stride(gate) -> No
     msg = gate.warnings[0][0]
     assert "288B" in msg and "528B" in msg
     assert "lcm(528,288)=3168" in msg
+    assert "Mixed-width page padding is supported" in msg
+    assert "H64 generic direct kernel" in msg
     assert "accuracy" in msg
 
 
@@ -1677,6 +1681,16 @@ def test_call_fused_reraises_unrelated_errors_unchanged(gate) -> None:
     gate.monkeypatch.setattr(gate.module, "_API", SimpleNamespace(decode=boom))
     with pytest.raises(RuntimeError, match="token_positions"):
         gate.module._call_fused("decode")
+
+
+@pytest.mark.parametrize("entry", ["prefill", "decode"])
+def test_prefill_and_integer_kv_keep_original_dispatch(gate, entry):
+    gate.monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_FP4_DIRECT", "1")
+    api = SimpleNamespace(DECODE_METADATA_ABI=1)
+    setattr(api, entry, lambda **kw: kw)
+    gate.monkeypatch.setattr(gate.module, "_API", api)
+    kwargs = dict(num_per_channels=-4096, extra_k_cache=object())
+    assert gate.module._call_fused(entry, **kwargs) == kwargs
 
 
 # ---------------------------------------------------------------------------
@@ -2604,6 +2618,80 @@ def test_float_decode_uses_fixed_record_width_not_env(packed_case, expected, act
         assert len(calls) == 1
         assert calls[0][1]["extra_k_cache"] is extra
         assert calls[0][1]["k_cache"].dtype == "float8_e4m3fn"
+
+
+@pytest.mark.parametrize("path", ["disabled", "legacy", "direct", "cached", "swa"])
+def test_only_cached_decode_builds_source_key(packed_case, modules, monkeypatch, path):
+    from tests.ut.test_fused_decode_metadata import API, context
+
+    case = packed_case
+    layer = case.layer
+    api, ctx = API(), context()
+    cached = path in ("cached", "swa")
+    api.direct = path == "direct"
+    if path == "legacy":
+        api.DECODE_METADATA_ABI = None
+    monkeypatch.setattr(case.module, "_API", api)
+    monkeypatch.setattr(case.module, "__package__", "vllm_sail.models.deepseek_v41")
+    monkeypatch.setenv(
+        "VLLM_SAIL_FUSED_ATTN_METADATA_CACHE", str(int(path != "disabled"))
+    )
+    monkeypatch.setenv(
+        "VLLM_SAIL_FUSED_ATTN_FP4_DIRECT", str(int(path in ("direct", "swa")))
+    )
+    monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE", "1")
+
+    def unexpected(*args):
+        pytest.fail(f"{path} decode must not access schedule inputs")
+
+    if cached:
+        modules("vllm.forward_context", get_forward_context=lambda: ctx)
+    else:
+        modules("vllm.forward_context", get_forward_context=unexpected)
+        layer._decode_metadata_source_key = unexpected
+        api.metadata_context = unexpected
+
+    q = _PackedTensor((40, 64, 512), "bfloat16")
+    positions = _PackedTensor((40,), "int32")
+    ids = _PackedTensor((40, 512), "int32")
+    layer.swa_cache_layer = SimpleNamespace(kv_cache=case.inputs[1])
+    layer._use_int8_wo_a = lambda: False
+    layer._nvfp4_kv = True
+    layer.compressed_bytes_per_token = 288
+    layer.compress_ratio = 2
+    layer.index_source_layer_id = layer.kv_source_layer_id = 2
+    layer.topk_indices_buffer = ids
+    layer._decode_compressed_kv_and_topk = lambda *a: (
+        _PackedTensor((8, 64, 1, 288)),
+        ids,
+        positions,
+    )
+    layer._store_attn_output = lambda *a: None
+    swa = SimpleNamespace(
+        decode_swa_indices=_PackedTensor((40, 128), "int32"),
+        decode_swa_lens=positions,
+        token_to_req_indices=positions,
+        is_valid_token=_PackedTensor((40,), "bool"),
+        num_decodes=40,
+    )
+    flash = SimpleNamespace(block_table=ids, block_size=64)
+    if path == "swa":
+        layer.compress_ratio = 0
+        layer._decode_compressed_kv_and_topk = lambda *a: (None, None, None)
+        flash = None
+    layer._forward_decode_mega(q, positions, flash, swa, object())
+    assert len(api.seen) == 1
+    assert ("return_metadata" in api.seen[0]) == (cached or api.direct)
+    assert ("metadata" in api.seen[0]) == cached
+    assert bool(ctx.additional_kwargs) == cached
+    if cached:
+        cache = ctx.additional_kwargs["sail_fused_decode_metadata"]
+        (key,) = cache.entries
+        if path == "swa":
+            assert key[-1] is None
+        else:
+            assert key[-1][:2] == (2, 2)
+            assert key[-1][-2:] == (32, 40)
 
 
 @pytest.mark.parametrize("heads", [32, 64])

@@ -21,6 +21,9 @@ Obtain the SDK and its Python packages through your PPU software distribution.
 Use a matched set of libraries for the active SAIL PyTorch build. The plugin's
 Python requirements do not install the SDK.
 
+For DeepSeek V4.1 fused decode schedule reuse, see the
+[FlashMLA metadata dependency and configuration](../user_guide/fused_attention_metadata.md).
+
 Activate that environment, then set paths for your installation:
 
 ```bash

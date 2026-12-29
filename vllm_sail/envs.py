@@ -102,6 +102,8 @@ if TYPE_CHECKING:
     VLLM_SAIL_DEEPEP_LL_MAX_TOKENS: int = 0
     VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE: bool = False
     VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT: str | None = None
+    VLLM_SAIL_FUSED_ATTN_METADATA_CACHE: bool = True
+    VLLM_SAIL_FUSED_ATTN_FP4_DIRECT: bool = False
     VLLM_DEEPEPLL_RECV_HOOK: bool = True
     VLLM_GDN_DECODE_KERNEL: str = "auto"
 
@@ -152,6 +154,8 @@ if TYPE_CHECKING:
     VLLM_PPU_PPU_KV_NVFP4: bool = False
     VLLM_PPU_FUSED_ATTN_PER_TOKEN_SCALE: bool = False
     VLLM_PPU_CANDIDATE_UPSTREAM_COMMIT: str | None = None
+    VLLM_PPU_FUSED_ATTN_METADATA_CACHE: bool = True
+    VLLM_PPU_FUSED_ATTN_FP4_DIRECT: bool = False
 
 _TRUTHY = ("true", "1", "yes", "on")
 
@@ -616,6 +620,22 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         section="Backend selection",
         default=True,
         description="Use Triton dynamic per-token INT8 activation quantization.",
+    ),
+    # Forward-local schedule reuse with FlashMLA metadata ABI 1. Older wheels
+    # keep their uncached decode path. Disable for controlled A/B measurements.
+    _bool_spec(
+        "VLLM_SAIL_FUSED_ATTN_METADATA_CACHE",
+        section="Backend selection",
+        default=True,
+        description="Reuse FlashMLA decode schedules within a forward when metadata ABI 1 is available.",
+    ),
+    # Require the metadata-free H64 FP4 path for its supported query geometry.
+    # SWA-only layers and small batches retain the existing split-KV dispatch.
+    _bool_spec(
+        "VLLM_SAIL_FUSED_ATTN_FP4_DIRECT",
+        section="Backend selection",
+        default=False,
+        description="Require the metadata-free H64 FP4 decode path for supported M890 query geometry.",
     ),
     # DeepEP low-latency deferred recv hook. The hook only pays off on backends
     # that can overlap the deferred receive with other compute; setting this to

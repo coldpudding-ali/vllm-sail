@@ -99,7 +99,12 @@ def prefill(gate, modules, monkeypatch):
     monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE", "0")
     gate.set_capability(NS(major=8, minor=0))
     state = NS(context=NS(additional_kwargs={}), gathers=[], inputs=[], topks=[])
-    modules("vllm.forward_context", get_forward_context=lambda: state.context)
+    state.piecewise = False
+    modules(
+        "vllm.forward_context",
+        get_forward_context=lambda: state.context,
+        in_piecewise_cudagraph=lambda: state.piecewise,
+    )
     state.workspace = Workspace()
     monkeypatch.setattr(mod, "current_workspace_manager", lambda: state.workspace)
 
@@ -219,6 +224,30 @@ def test_reuse_keeps_compressed_values_but_refreshes_swa_and_topk(prefill):
     for i, (kv, indices) in enumerate(prefill.inputs):
         assert kv == [10] * 8 + [20 + i] * 4
         assert set(indices) == {i}
+
+
+@pytest.mark.parametrize("int8", [False, True])
+def test_piecewise_replay_regathers_after_captured_moe_write(prefill, int8):
+    # Capture assigned GEMM2 a view overlapping the retained KV span.
+    moe_output = Tensor((8,))
+
+    class ReplayWorkspace(Workspace):
+        def get_retained(self, key, shape, dtype):
+            _, intact = super().get_retained(key, shape, dtype)
+            return moe_output.view(*shape), intact
+
+    prefill.workspace = ReplayWorkspace()
+    prefill.piecewise = True
+    prefill.plan = [(0, 1, 2, 4)]
+    prefill.run(source=True, ratio=2, int8=int8)
+    # Replay writes through the captured address without asking the manager
+    # for scratch again, so it cannot invalidate a retained span.
+    moe_output.fill_(99)
+    prefill.run(ratio=2, swa=30, int8=int8)
+
+    assert prefill.inputs[-1][0] == [10] * 4 + [30] * 4
+    assert len(prefill.compressed()) == 2
+    assert prefill.workspace.retained_calls == 0
 
 
 @pytest.mark.parametrize("int8", [False, True])

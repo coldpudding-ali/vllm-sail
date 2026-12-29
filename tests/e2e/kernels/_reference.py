@@ -18,6 +18,21 @@ from __future__ import annotations
 
 import torch
 
+
+def assert_fused_decode_outputs_equal(actual, expected):
+    """Compare FP8 bytes, native int32 packed or FP32 per-token scales, and LSE."""
+    data, scale, lse = actual
+    ref_data, ref_scale, ref_lse = expected
+    assert data.dtype == ref_data.dtype == torch.float8_e4m3fn
+    torch.testing.assert_close(
+        data.view(torch.uint8), ref_data.view(torch.uint8), rtol=0, atol=0
+    )
+    # A float32 conversion can erase the low byte of a packed UE8M0 word.
+    assert scale.dtype in (torch.int32, torch.float32)
+    torch.testing.assert_close(scale, ref_scale, rtol=0, atol=0, equal_nan=True)
+    torch.testing.assert_close(lse, ref_lse, rtol=0, atol=0, equal_nan=True)
+
+
 # ---------------------------------------------------------------------------
 # Tolerance table
 # ---------------------------------------------------------------------------

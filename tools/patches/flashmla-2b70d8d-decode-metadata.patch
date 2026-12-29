@@ -1,0 +1,292 @@
+diff --git a/flash_mla/fused_norm_rope_attn_rope_cast.py b/flash_mla/fused_norm_rope_attn_rope_cast.py
+--- a/flash_mla/fused_norm_rope_attn_rope_cast.py
++++ b/flash_mla/fused_norm_rope_attn_rope_cast.py
+@@ -2,6 +2,15 @@
+
+ import torch
+ import flash_mla_cuda as _backend
++
++DECODE_METADATA_ABI = 1 if hasattr(
++    _backend, "fused_norm_rope_attn_rope_cast_decode_with_metadata"
++) else 0
++
++
++def metadata_context(q):
++    """Device, stream, capture status and unique capture ID; no synchronization."""
++    return tuple(_backend.fused_decode_metadata_context(q))
+
+
+ def prefill(
+@@ -105,6 +114,7 @@
+     extra_k_cache: Optional[torch.Tensor] = None,
+     extra_indices_in_kvcache: Optional[torch.Tensor] = None,
+     extra_topk_length: Optional[torch.Tensor] = None,
++    *, metadata=None, return_metadata: bool = False,
+ ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+     """
+     Fused Decoding kernel: Q Norm + Q RoPE + Core Attn (decode, with paged FP8 KV cache) + O RoPE + O cast to FP8, for DeepSeek-V4.1
+@@ -151,13 +161,25 @@
+         - out_sf: per-32 uses [s_q, n_wv_group, 32] int32 packed UE8M0; per-token uses contiguous [s_q, n_wv_group, 1] float32 dequantization scales
+         - lse: [s_q, h_q], float
+     """
+-    out_fp8, out_sf, lse = _backend.fused_norm_rope_attn_rope_cast_decode(
++    if metadata is not None and not return_metadata:
++        raise ValueError("metadata reuse requires return_metadata=True")
++    if return_metadata:
++        backend = _backend.fused_norm_rope_attn_rope_cast_decode_with_metadata
++        metadata_args = ([] if metadata is None else list(metadata),)
++    else:
++        backend = _backend.fused_norm_rope_attn_rope_cast_decode
++        metadata_args = ()
++    results = backend(
+         q, k_cache, indices_in_kvcache, sm_scale, d_v,
+         attn_sink, topk_length,
+         extra_k_cache, extra_indices_in_kvcache, extra_topk_length,
+         enable_q_norm, rms_norm_eps, token_positions, is_rope_neox_style, rope_dim, cos_sin_cache,
+-        n_wv_group, num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0
++        n_wv_group, num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0, *metadata_args
+     )
++    out_fp8, out_sf, lse = results[:3]
++    if return_metadata:
++        schedule = tuple(results[3:]) if results[3].numel() else None
++        return (out_fp8, out_sf, lse), schedule
+     return out_fp8, out_sf, lse
+
+
+diff --git a/csrc/api/api.cpp b/csrc/api/api.cpp
+--- a/csrc/api/api.cpp
++++ b/csrc/api/api.cpp
+@@ -50,6 +50,8 @@
+     m.def("sparse_prefill_fwd", &sparse_attn_prefill_interface);
+     m.def("fused_norm_rope_attn_rope_cast_fwd", &fused_norm_rope_attn_rope_cast_fwd);
+     m.def("fused_norm_rope_attn_rope_cast_decode", &fused_norm_rope_attn_rope_cast_decode);
++    m.def("fused_norm_rope_attn_rope_cast_decode_with_metadata", &fused_norm_rope_attn_rope_cast_decode_with_metadata);
++    m.def("fused_decode_metadata_context", &fused_decode_metadata_context);
+     m.def("permute_q_b_proj", &permute_q_b_proj);
+     m.def("permute_wv_proj", &permute_wv_proj);
+ }
+@@ -76,6 +78,10 @@
+     m.impl("fused_norm_rope_attn_rope_cast_fwd", torch::kCUDA, make_pytorch_shim(&fused_norm_rope_attn_rope_cast_fwd));
+     m.def("fused_norm_rope_attn_rope_cast_decode", make_pytorch_shim(&fused_norm_rope_attn_rope_cast_decode));
+     m.impl("fused_norm_rope_attn_rope_cast_decode", torch::kCUDA, make_pytorch_shim(&fused_norm_rope_attn_rope_cast_decode));
++    m.def("fused_norm_rope_attn_rope_cast_decode_with_metadata", make_pytorch_shim(&fused_norm_rope_attn_rope_cast_decode_with_metadata));
++    m.impl("fused_norm_rope_attn_rope_cast_decode_with_metadata", torch::kCUDA, make_pytorch_shim(&fused_norm_rope_attn_rope_cast_decode_with_metadata));
++    m.def("fused_decode_metadata_context", make_pytorch_shim(&fused_decode_metadata_context));
++    m.impl("fused_decode_metadata_context", torch::kCUDA, make_pytorch_shim(&fused_decode_metadata_context));
+     m.def("permute_q_b_proj", make_pytorch_shim(&permute_q_b_proj));
+     m.impl("permute_q_b_proj", torch::kCUDA, make_pytorch_shim(&permute_q_b_proj));
+     m.def("permute_wv_proj", make_pytorch_shim(&permute_wv_proj));
+diff --git a/csrc/api/fused_norm_rope_attn_rope_cast_fwd.cpp b/csrc/api/fused_norm_rope_attn_rope_cast_fwd.cpp
+--- a/csrc/api/fused_norm_rope_attn_rope_cast_fwd.cpp
++++ b/csrc/api/fused_norm_rope_attn_rope_cast_fwd.cpp
+@@ -123,6 +123,11 @@
+
+ int logical_sm_count();
+
++struct DecodeMetadata {
++    std::vector<at::Tensor> tensors;
++    bool used = false;
++};
++
+ template<FwdMode Mode, int Heads, bool EnableNorm>
+ void launch_fused(const Params& p) {
+     if constexpr (Mode == FwdMode::Prefill) {
+@@ -174,7 +179,7 @@
+ }
+
+ template<int Heads, bool EnableNorm, bool ExtraFP4>
+-void launch_fused_decode_splitkv(const Params& raw, const at::Tensor& q) {
++void launch_fused_decode_splitkv(const Params& raw, const at::Tensor& q, DecodeMetadata* schedule) {
+     Params p = raw;
+     const int sm_count = logical_sm_count();
+     if constexpr (Heads == 8) {
+@@ -242,24 +247,37 @@
+     }
+     const int num_sm_parts = std::min(get_num_sm_parts(Heads, 1, p.s_q, true), sm_count);
+     const auto int_opts = q.options().dtype(torch::kInt32);
+-    auto metadata = torch::empty({num_sm_parts, TileSchedulerMetaDataSize}, int_opts);
+-    auto num_splits = torch::empty({p.s_q + 1}, int_opts);
+-    Mla_metadata_params meta{};
+-    meta.tile_scheduler_metadata_ptr = metadata.data_ptr<int>();
+-    meta.num_splits_ptr = num_splits.data_ptr<int>();
+-    meta.batch_size = p.s_q;
+-    meta.block_size_n = 64;
+-    meta.fixed_overhead_num_blocks = 5;
+-    meta.num_sm_parts = num_sm_parts;
+-    meta.topk = p.topk;
+-    meta.extra_topk = p.extra_topk;
+-    meta.topk_length = const_cast<int*>(p.topk_length);
+-    meta.extra_topk_length = const_cast<int*>(p.extra_topk_length);
+-    if (Heads == 64 && p.arch == 89 && p.s_q >= sm_count && p.topk == 128 && p.extra_topk == 512
+-        && !p.topk_length && !p.extra_topk_length) {
+-        get_mla_uniform_sparse_metadata_func(meta, p.stream);
+-    } else {
+-        get_mla_metadata_func(meta, p.stream);
++    schedule->used = true;
++    const bool reuse = !schedule->tensors.empty();
++    auto metadata = reuse ? schedule->tensors[0]
++        : torch::empty({num_sm_parts, TileSchedulerMetaDataSize}, int_opts);
++    auto num_splits = reuse ? schedule->tensors[1]
++        : torch::empty({p.s_q + 1}, int_opts);
++    for (const auto& tensor : {metadata, num_splits}) {
++        TORCH_CHECK(tensor.device() == q.device() && tensor.scalar_type() == torch::kInt32
++                    && tensor.is_contiguous(), "Invalid decode metadata device, dtype or layout");
++    }
++    KU_CHECK_SHAPE(metadata, num_sm_parts, TileSchedulerMetaDataSize);
++    KU_CHECK_SHAPE(num_splits, p.s_q + 1);
++    if (!reuse) {
++        Mla_metadata_params meta{};
++        meta.tile_scheduler_metadata_ptr = metadata.data_ptr<int>();
++        meta.num_splits_ptr = num_splits.data_ptr<int>();
++        meta.batch_size = p.s_q;
++        meta.block_size_n = 64;
++        meta.fixed_overhead_num_blocks = 5;
++        meta.num_sm_parts = num_sm_parts;
++        meta.topk = p.topk;
++        meta.extra_topk = p.extra_topk;
++        meta.topk_length = const_cast<int*>(p.topk_length);
++        meta.extra_topk_length = const_cast<int*>(p.extra_topk_length);
++        if (Heads == 64 && p.arch == 89 && p.s_q >= sm_count && p.topk == 128 && p.extra_topk == 512
++            && !p.topk_length && !p.extra_topk_length) {
++            get_mla_uniform_sparse_metadata_func(meta, p.stream);
++        } else {
++            get_mla_metadata_func(meta, p.stream);
++        }
++        schedule->tensors = {metadata, num_splits};
+     }
+     const auto f32_opts = q.options().dtype(torch::kFloat32);
+     auto lse_accum = torch::empty({p.s_q + num_sm_parts, 1, Heads}, f32_opts);
+@@ -278,7 +296,7 @@
+ }
+
+ template<int Heads, bool EnableNorm>
+-void launch_fused_decode(const Params& p, const at::Tensor& q) {
++void launch_fused_decode(const Params& p, const at::Tensor& q, DecodeMetadata* schedule) {
+     if constexpr (Heads == 128) {
+         if (p.s_q >= logical_sm_count()) {
+             const bool uniform_topk = !p.topk_length && !p.extra_topk_length;
+@@ -292,20 +310,20 @@
+             }
+         }
+     }
+-    if (p.extra_fp4) launch_fused_decode_splitkv<Heads, EnableNorm, true>(p, q);
+-    else launch_fused_decode_splitkv<Heads, EnableNorm, false>(p, q);
+-}
+-
+-void dispatch_fused_decode(const Params& p, const at::Tensor& q) {
++    if (p.extra_fp4) launch_fused_decode_splitkv<Heads, EnableNorm, true>(p, q, schedule);
++    else launch_fused_decode_splitkv<Heads, EnableNorm, false>(p, q, schedule);
++}
++
++void dispatch_fused_decode(const Params& p, const at::Tensor& q, DecodeMetadata* schedule) {
+     if (p.h_q == 8) {
+-        if (p.enable_q_norm) launch_fused_decode<8, true>(p, q);
+-        else launch_fused_decode<8, false>(p, q);
++        if (p.enable_q_norm) launch_fused_decode<8, true>(p, q, schedule);
++        else launch_fused_decode<8, false>(p, q, schedule);
+     } else if (p.h_q == 64) {
+-        if (p.enable_q_norm) launch_fused_decode<64, true>(p, q);
+-        else launch_fused_decode<64, false>(p, q);
++        if (p.enable_q_norm) launch_fused_decode<64, true>(p, q, schedule);
++        else launch_fused_decode<64, false>(p, q, schedule);
+     } else {
+-        if (p.enable_q_norm) launch_fused_decode<128, true>(p, q);
+-        else launch_fused_decode<128, false>(p, q);
++        if (p.enable_q_norm) launch_fused_decode<128, true>(p, q, schedule);
++        else launch_fused_decode<128, false>(p, q, schedule);
+     }
+ }
+
+@@ -364,7 +382,7 @@
+     return {out_fp8, out_sf, max_logits, lse};
+ }
+
+-std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_decode(
++std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_decode_with_metadata(
+     const at::Tensor& q, const at::Tensor& kv, const at::Tensor& indices,
+     double sm_scale, int64_t d_v, const std::optional<at::Tensor>& attn_sink,
+     const std::optional<at::Tensor>& topk_length, const std::optional<at::Tensor>& extra_kv,
+@@ -373,7 +391,8 @@
+     double rms_norm_eps, const at::Tensor& token_positions, bool is_rope_neox_style,
+     int64_t rope_dim, const at::Tensor& cos_sin_cache, int64_t n_wv_group,
+     int64_t num_per_channels, bool use_tma_aligned_col_major_sf,
+-    bool round_sf, bool use_packed_ue8m0) {
++    bool round_sf, bool use_packed_ue8m0,
++    const std::vector<at::Tensor>& metadata) {
+     KU_CHECK_DEVICE(q);
+     at::cuda::CUDAGuard guard(q.device());
+     auto p = make_fused_params(q, sm_scale, d_v, attn_sink, topk_length, enable_q_norm,
+@@ -449,8 +468,16 @@
+     p.stride_out_sf_token = out_sf.stride(0);
+     p.stride_out_sf_group = out_sf.stride(1);
+     p.stride_out_sf_word = out_sf.stride(2);
+-    dispatch_fused_decode(p, q);
+-    return {out_fp8, out_sf, lse};
++    TORCH_CHECK(metadata.empty() || metadata.size() == 2,
++                "Decode metadata must contain scheduler metadata and num_splits");
++    DecodeMetadata schedule{metadata};
++    dispatch_fused_decode(p, q, &schedule);
++    if (!schedule.used) {
++        // Complete-query kernels generate no scheduler metadata.
++        auto empty = torch::empty({0}, q.options().dtype(torch::kInt32));
++        schedule.tensors = {empty, empty};
++    }
++    return {out_fp8, out_sf, lse, schedule.tensors[0], schedule.tensors[1]};
+ }
+
+ std::vector<at::Tensor> permute_q_b_proj(
+@@ -532,3 +559,33 @@
+     fused::permute_wv_proj::run_permute_wv_proj_kernel(p);
+     return {weight, sf};
+ }
++
++std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_decode(
++    const at::Tensor& q, const at::Tensor& kv, const at::Tensor& indices,
++    double sm_scale, int64_t d_v, const std::optional<at::Tensor>& attn_sink,
++    const std::optional<at::Tensor>& topk_length, const std::optional<at::Tensor>& extra_kv,
++    const std::optional<at::Tensor>& extra_indices,
++    const std::optional<at::Tensor>& extra_topk_length, bool enable_q_norm,
++    double rms_norm_eps, const at::Tensor& token_positions, bool is_rope_neox_style,
++    int64_t rope_dim, const at::Tensor& cos_sin_cache, int64_t n_wv_group,
++    int64_t num_per_channels, bool use_tma_aligned_col_major_sf,
++    bool round_sf, bool use_packed_ue8m0) {
++    auto outputs = fused_norm_rope_attn_rope_cast_decode_with_metadata(
++        q, kv, indices, sm_scale, d_v, attn_sink, topk_length,
++        extra_kv, extra_indices, extra_topk_length, enable_q_norm, rms_norm_eps,
++        token_positions, is_rope_neox_style, rope_dim, cos_sin_cache, n_wv_group,
++        num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0, {});
++    outputs.resize(3);
++    return outputs;
++}
++
++std::vector<int64_t> fused_decode_metadata_context(const at::Tensor& q) {
++    KU_CHECK_DEVICE(q);
++    at::cuda::CUDAGuard guard(q.device());
++    auto stream = at::cuda::getCurrentCUDAStream().stream();
++    hggcStreamCaptureStatus status;
++    unsigned long long capture_id = 0;
++    CHECK_CUDA(hggcStreamGetCaptureInfo(stream, &status, &capture_id));
++    return {q.get_device(), static_cast<int64_t>(reinterpret_cast<uintptr_t>(stream)),
++            static_cast<int64_t>(status), static_cast<int64_t>(capture_id)};
++}
+diff --git a/csrc/api/fused_norm_rope_attn_rope_cast_fwd.h b/csrc/api/fused_norm_rope_attn_rope_cast_fwd.h
+--- a/csrc/api/fused_norm_rope_attn_rope_cast_fwd.h
++++ b/csrc/api/fused_norm_rope_attn_rope_cast_fwd.h
+@@ -30,3 +30,17 @@
+ std::vector<at::Tensor> permute_wv_proj(
+     const at::Tensor& wv_proj, const at::Tensor& scale_factors,
+     int64_t wv_group_size, int64_t d_o);
++
++std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_decode_with_metadata(
++    const at::Tensor& q, const at::Tensor& kv, const at::Tensor& indices,
++    double sm_scale, int64_t d_v, const std::optional<at::Tensor>& attn_sink,
++    const std::optional<at::Tensor>& topk_length, const std::optional<at::Tensor>& extra_kv,
++    const std::optional<at::Tensor>& extra_indices,
++    const std::optional<at::Tensor>& extra_topk_length, bool enable_q_norm,
++    double rms_norm_eps, const at::Tensor& token_positions, bool is_rope_neox_style,
++    int64_t rope_dim, const at::Tensor& cos_sin_cache, int64_t n_wv_group,
++    int64_t num_per_channels, bool use_tma_aligned_col_major_sf,
++    bool round_sf, bool use_packed_ue8m0,
++    const std::vector<at::Tensor>& metadata);
++
++std::vector<int64_t> fused_decode_metadata_context(const at::Tensor& q);
