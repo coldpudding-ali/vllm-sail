@@ -1,22 +1,22 @@
 {
   "metrics": {
     "decode_bs128_ctx128k": {
-      "median_us": 28596.669921875
+      "median_us": 26543.310546875
     },
     "decode_bs128_ctx32k": {
-      "median_us": 27008.349609375
+      "median_us": 25059.3515625
     },
     "decode_bs32_ctx128k": {
-      "median_us": 21694.67578125
+      "median_us": 19980.7890625
     },
     "decode_bs32_ctx32k": {
-      "median_us": 20504.99609375
+      "median_us": 18816.3515625
     },
     "decode_bs8_ctx128k": {
-      "median_us": 17965.419921875
+      "median_us": 16382.470703125
     },
     "decode_bs8_ctx32k": {
-      "median_us": 17180.8203125
+      "median_us": 15653.349609375
     }
   },
   "schema_version": 1

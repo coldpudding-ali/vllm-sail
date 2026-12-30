@@ -1,7 +1,7 @@
 {
   "metrics": {
     "prefill_100k": {
-      "median_us": 2672478.75
+      "median_us": 2383143.0
     },
     "prefill_16k": {
       "median_us": 416366.4375
@@ -13,7 +13,7 @@
       "median_us": 124155.75
     },
     "prefill_64k": {
-      "median_us": 1652245.5
+      "median_us": 1509565.875
     }
   },
   "schema_version": 1

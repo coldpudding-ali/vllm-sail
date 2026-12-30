@@ -1,22 +1,22 @@
 {
   "metrics": {
     "verify_bs1_ctx128k": {
-      "median_us": 13049.28515625
+      "median_us": 11928.7548828125
     },
     "verify_bs1_ctx32k": {
-      "median_us": 11899.849609375
+      "median_us": 10765.3095703125
     },
     "verify_bs32_ctx128k": {
-      "median_us": 34155.6875
+      "median_us": 31983.4453125
     },
     "verify_bs32_ctx32k": {
-      "median_us": 32134.64453125
+      "median_us": 30487.4609375
     },
     "verify_bs8_ctx128k": {
-      "median_us": 18686.03515625
+      "median_us": 17390.92578125
     },
     "verify_bs8_ctx32k": {
-      "median_us": 18243.79296875
+      "median_us": 16978.93359375
     }
   },
   "schema_version": 1

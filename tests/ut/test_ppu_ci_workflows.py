@@ -2421,6 +2421,35 @@ def test_e2e_concurrency_isolates_reuse_consumers_only_in_pr_mode(pr_mode, event
     assert groups_by_ref[0].isdisjoint(groups_by_ref[1])
 
 
+def test_recipe_concurrency_is_bounded_and_isolates_runs_hardware_and_tiers():
+    concurrency = workflow("_ppu-recipe-model-sanity.yaml")["concurrency"]
+    assert concurrency["cancel-in-progress"] is False
+    models = ",".join(f"model-{i}-flash-dp-ep" for i in range(21))
+
+    def group(run_id="101", hardware="zhenwu_m890", light_perf=False):
+        context = {
+            "github.ref": "refs/heads/main",
+            "github.run_id": run_id,
+            "inputs.models": models,
+            "inputs.hardware": hardware,
+            "inputs.light_perf": light_perf,
+        }
+        return re.sub(
+            r"\$\{\{.*?\}\}",
+            lambda match: str(expression(match[0], context)),
+            concurrency["group"],
+        )
+
+    groups = {
+        group(),
+        group(run_id="102"),
+        group(hardware="zhenwu_810e"),
+        group(light_perf=True),
+    }
+    assert all(len(name) < 400 for name in groups)
+    assert len(groups) == 4
+
+
 @pytest.fixture(scope="module")
 def build_jobs():
     return workflow("ppu-build-and-test.yaml")["jobs"]

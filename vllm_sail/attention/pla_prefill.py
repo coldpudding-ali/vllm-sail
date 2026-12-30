@@ -44,6 +44,7 @@ _lock = threading.Lock()
 _resolved: bool = False
 _chunk_fwd_fn: Callable[..., Any] | None = None
 _supported_head_configs: frozenset[tuple[int, int]] = frozenset()
+_supports_raw_cu_seqlens = False
 
 
 def _resolve_sail_cuda_pla_prefill() -> None:
@@ -52,7 +53,7 @@ def _resolve_sail_cuda_pla_prefill() -> None:
     Thread-safe: guarded by a module-level lock so concurrent calls from
     multiple threads resolve exactly once.
     """
-    global _resolved, _chunk_fwd_fn, _supported_head_configs
+    global _resolved, _chunk_fwd_fn, _supported_head_configs, _supports_raw_cu_seqlens
     if not current_platform.is_ppu() or not envs.VLLM_SAIL_USE_PLA:
         return
     # Fast path: after the first resolution, skip the lock entirely.
@@ -102,6 +103,7 @@ def _resolve_sail_cuda_pla_prefill() -> None:
             _chunk_fwd_fn = partial(chunk_gated_delta_rule_fwd, is_inference=False)
         else:
             _chunk_fwd_fn = chunk_gated_delta_rule_fwd
+        _supports_raw_cu_seqlens = "raw_cu_seqlens" in params
         _supported_head_configs = SUPPORTED_HEAD_CONFIGS
         _resolved = True
         logger.info_once(
@@ -116,6 +118,11 @@ def get_sail_cuda_pla_prefill_fwd() -> Callable[..., Any] | None:
         return None
     _resolve_sail_cuda_pla_prefill()
     return _chunk_fwd_fn
+
+
+def pla_prefill_supports_raw_cu_seqlens() -> bool:
+    """Whether the active kernel accepts cumulative query lengths on the host."""
+    return get_sail_cuda_pla_prefill_fwd() is not None and _supports_raw_cu_seqlens
 
 
 def get_sail_cuda_pla_prefill_head_configs() -> frozenset[tuple[int, int]]:

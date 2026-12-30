@@ -410,6 +410,11 @@ def test_pla_prefill_accepts_selected_upstream_call_keywords(
         assert not call.args
         assert all(keyword.arg is not None for keyword in call.keywords)
         signature.bind(object(), **{keyword.arg: object() for keyword in call.keywords})
+        if caller == "_forward_core":
+            # PLA's host offsets travel with the per-batch chunk tensor.
+            args = {kw.arg: ast.unparse(kw.value) for kw in call.keywords}
+            assert args["chunk_offsets"] == "attn_metadata.chunk_offsets"
+            assert args["cu_seqlens"] == "attn_metadata.prefill_query_start_loc"
 
 
 @pytest.mark.parametrize(
@@ -862,6 +867,82 @@ def _run_forward(body, rec, initial_state, capturing=False):
         cu_seqlens=Seq(range(0, 33, 2)),
         use_qk_l2norm_in_kernel=False,
         core_attn_out=None,
+    )
+
+
+@pytest.mark.parametrize("starts", [(0, 2048), (0, 128, 2048)])
+def test_pla_capture_uses_rebased_prefill_offsets(rec, torch_stub, monkeypatch, starts):
+    # After vLLM peels off the decode prefix, only prefill tokens reach PLA.
+    cpu_buffer = list(starts)
+    cpu = NS(tolist=lambda: cpu_buffer)
+    device = NS(tolist=lambda: pytest.fail("device read during graph capture"))
+    indices, offsets = object(), NS()
+    builder = NS(gdn_prefill_backend="pla")
+
+    def upstream(self, cu, cu_cpu, dev):
+        assert self is builder and cu is device and cu_cpu is cpu and dev == "cuda"
+        return indices, offsets
+
+    def kernel(q, *args, cu_seqlens, raw_cu_seqlens=None, **kwargs):
+        assert rec.capturing and cu_seqlens is device
+        if raw_cu_seqlens is None:
+            cu_seqlens.tolist()  # PLA fallback on inference tensors.
+        assert raw_cu_seqlens == starts
+        return None, None, q, None, None
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_sail.attention.pla_prefill",
+        NS(
+            pla_prefill_supports_raw_cu_seqlens=lambda: True,
+            get_sail_cuda_pla_prefill_fwd=lambda: kernel,
+        ),
+    )
+    build = function(
+        PATCH, "_build_chunk_metadata", {"_upstream_build_chunk_metadata": upstream}
+    )
+    idx, off = build(builder, device, cpu, "cuda")
+    assert idx is indices and off is offsets
+    cpu_buffer[:] = [0, 64]  # The runner can reuse its host buffer.
+    forward = function(PATCH, "forward_pla", {"torch": torch_stub})
+    rec.capturing = True
+    q = Tensor((1, 2048, 16, 128), rec)
+    out, _ = forward(
+        None,
+        q,
+        q,
+        q,
+        q,
+        q,
+        initial_state=None,
+        output_final_state=True,
+        cu_seqlens=device,
+        chunk_indices=idx,
+        chunk_offsets=off,
+        use_qk_l2norm_in_kernel=False,
+    )
+    assert out.shape_ == q.shape_
+
+
+@pytest.mark.parametrize("backend", ["triton", "pla"])
+def test_chunk_metadata_unchanged_without_host_offset_support(monkeypatch, backend):
+    def supports_raw():
+        assert backend == "pla"
+        return False
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_sail.attention.pla_prefill",
+        NS(pla_prefill_supports_raw_cu_seqlens=supports_raw),
+    )
+    metadata = (object(), object())
+    build = function(
+        PATCH,
+        "_build_chunk_metadata",
+        {"_upstream_build_chunk_metadata": lambda *_: metadata},
+    )
+    assert (
+        build(NS(gdn_prefill_backend=backend), object(), object(), "cuda") == metadata
     )
 
 

@@ -10,7 +10,7 @@ import sys
 from importlib import import_module
 
 from vllm_sail.patch.bodies import bind_body
-from vllm_sail.patch.utils import PATCH_MARKER, patch
+from vllm_sail.patch.utils import PATCH_MARKER, original_of, patch
 
 _META = dict(
     reason="PPU GDN uses PLA for supported decode/prefill layouts and Triton for other shapes.",
@@ -784,6 +784,38 @@ _log_gdn_backend_decision = patch(
 
 
 # PPU MODIFICATION: begin
+@patch(
+    "vllm.v1.attention.backends.gdn_attn",
+    "GDNAttentionMetadataBuilder._build_chunk_metadata",
+    reason="PLA needs host query offsets to avoid a device read during graph capture.",
+    remove_when="GDN passes host prefill offsets directly to the chunk kernel.",
+)
+def _build_chunk_metadata(
+    self,
+    prefill_query_start_loc: torch.Tensor,
+    prefill_query_start_loc_cpu: torch.Tensor,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    indices, offsets = _upstream_build_chunk_metadata(
+        self, prefill_query_start_loc, prefill_query_start_loc_cpu, device
+    )
+    if self.gdn_prefill_backend == "pla":
+        from vllm_sail.attention.pla_prefill import pla_prefill_supports_raw_cu_seqlens
+
+        if pla_prefill_supports_raw_cu_seqlens():
+            # vLLM has already removed any recurrent decodes and rebased the
+            # prefill offsets. Snapshot them once on the per-batch chunk tensor
+            # passed unchanged to every layer, not on a reusable input buffer.
+            offsets._sail_raw_cu_seqlens = tuple(prefill_query_start_loc_cpu.tolist())
+    return indices, offsets
+
+
+_upstream_build_chunk_metadata = original_of(
+    _build_chunk_metadata,
+    "vllm.v1.attention.backends.gdn_attn.GDNAttentionMetadataBuilder._build_chunk_metadata",
+)
+
+
 def forward_pla(
     self,
     q: torch.Tensor,
@@ -826,6 +858,7 @@ def forward_pla(
     )
 
     pla_chunk_gated_delta_rule_fwd = get_sail_cuda_pla_prefill_fwd()
+    raw_cu = getattr(chunk_offsets, "_sail_raw_cu_seqlens", None)
     _, _, o, _, final_state = pla_chunk_gated_delta_rule_fwd(
         q.unsqueeze(0),
         k.unsqueeze(0),
@@ -836,6 +869,7 @@ def forward_pla(
         initial_state=state,
         cu_seqlens=cu_seqlens,
         output_final_state=output_final_state,
+        **({"raw_cu_seqlens": raw_cu} if raw_cu is not None else {}),
     )
     if final_state is not None:
         # MRv2 scatter_states copies each [H, DV, DK] row as a flat span;

@@ -76,7 +76,9 @@ permissions:
 cache-mode: none
 
 concurrency:
-  group: recipe-model-sanity-${{ github.ref }}-${{ inputs.pr_mode && github.run_id || inputs.build_run_id || github.run_id }}-${{ inputs.models }}-${{ inputs.hardware }}-${{ inputs.light_perf && 'light_perf' || 'model_sanity' }}
+  # Each run calls this workflow once per hardware and tier. Including the
+  # model list can exceed GitHub's 400-character limit for Nightly all.
+  group: recipe-model-sanity-${{ github.run_id }}-${{ inputs.hardware }}-${{ inputs.light_perf && 'light_perf' || 'model_sanity' }}
   cancel-in-progress: false
 
 jobs:

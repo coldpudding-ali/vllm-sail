@@ -1384,7 +1384,7 @@ def test_pla_prefill_preserves_dense_state_contract(
     def legacy_kernel(*, output_final_state):
         return state if output_final_state else None
 
-    def kernel(*, output_final_state, is_inference=True):
+    def kernel(*, output_final_state, is_inference=True, raw_cu_seqlens=None):
         # PLA 1.2 returns an empty tensor for both settings in inference mode.
         if is_inference:
             return ()
@@ -1395,10 +1395,13 @@ def test_pla_prefill_preserves_dense_state_contract(
         chunk_gated_delta_rule_fwd=legacy_kernel if legacy else kernel,
     )
     modules("pla.prefill.flashqla.ops", SUPPORTED_HEAD_CONFIGS=frozenset({(8, 4)}))
+    assert resolver.pla_prefill_supports_raw_cu_seqlens() is (not legacy)
     fwd = resolver.get_sail_cuda_pla_prefill_fwd()
     assert fwd(output_final_state=True) is state
     assert fwd(output_final_state=False) is None
     assert resolver.get_sail_cuda_pla_prefill_fwd() is fwd
+    env.VLLM_SAIL_USE_PLA = False
+    assert not resolver.pla_prefill_supports_raw_cu_seqlens()
 
 
 @pytest.mark.parametrize(
