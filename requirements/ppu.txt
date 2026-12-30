@@ -6,13 +6,15 @@
 # PPU-built from source (or a PPU wheel); vllm_sail/compat.py checks the
 # installed vLLM against csrc/upstream/manifest.toml's upstream_ref at runtime
 # (warn by default; fail closed with VLLM_SAIL_STRICT_COMPAT=1 in CI).
-apache-tvm-ffi==0.1.9
-fastsafetensors>=0.3.2
+# TileLang and XGrammar both require TVM FFI 0.1.11 or newer.
+apache-tvm-ffi==0.1.11
+# Match the fastsafetensors extra in vLLM 0.36.
+fastsafetensors>=0.3.3
 tokenspeed-mla==0.1.2
 # Match vLLM 0.36 requirements/common.txt, including the release lock.
 transformers>=5.18.0,<5.28.0
 # SAIL DeepGEMM wheel from the PPU package index.
-deep_gemm==1.1.0+v1.1.0.ppu2.2.1
+deep_gemm==1.1.0+v1.2.0.ppu2.2.2
 # SAIL DeepSelect wheel from the PPU package index.
 deep_select==1.0.1+v1.0.1.ppu2.2.1
 
