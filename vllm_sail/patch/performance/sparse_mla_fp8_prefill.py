@@ -83,14 +83,11 @@ Contract mapping (Kimi K3.1-Pro, TP8):
            this route, so ``compute_aux=False``.
 
 Gate: ``VLLM_SAIL_SPARSE_MLA_FP8_PREFILL=1`` switches the prefill route and
-validates the deployment in ``use_fp8_mixed_batch``, which upstream calls while
-building the metadata and the impl -- the only context where
-``get_current_vllm_config()`` is set, since it is unset again before forward.
-``_bf16_flash_mla_kernel`` then asserts the per-call tensors. Both raise with the
-flag-off hint and neither falls back: a route this patch switched must also feed
-the quantized kernel, so an unsupported deployment sets
-``VLLM_SAIL_SPARSE_MLA_FP8_PREFILL=0``. With the flag off nothing in this module
-runs.
+validates each layer in ``FlashMLASparseImpl.__init__``. Upstream can skip
+``use_fp8_mixed_batch`` for PCP+DCP gather and non-quantized caches. Only a
+validated instance can use the quantized kernel and its unpadded workspace.
+``_bf16_flash_mla_kernel`` also checks the per-call tensors. Unsupported
+deployments must set ``VLLM_SAIL_SPARSE_MLA_FP8_PREFILL=0`` for upstream routing.
 - PPU platform with device capability >= (8, 9)
 - ``flash_mla.flash_mla_sparse_quantized_fwd`` importable
 - ``kv_cache_dtype == "fp8_ds_mla"``. Only its separate prefill/decode route
@@ -100,12 +97,11 @@ runs.
 - ``model_config.dtype == bfloat16``, (kv_lora_rank, qk_rope_head_dim) ==
   (512, 64) and topk a multiple of 64 and <= 2176
 - no DCP and no PCP+DCP gather (the cross-rank merge needs the per-token LSE)
-
-DCP > 1 with a quantized cache is rejected by this check, before upstream's
-metadata builder raises ``NotImplementedError`` for the same combination.
 """
 
 from __future__ import annotations
+
+from functools import wraps
 
 import torch
 
@@ -121,6 +117,7 @@ _MODULE = "vllm.v1.attention.backends.mla.flashmla_sparse"
 logger = init_logger(__name__)
 
 # Captured before patching so every non-rewritten path can delegate.
+_upstream_init = _flashmla_sparse.FlashMLASparseImpl.__init__
 _upstream_use_fp8_mixed_batch = _flashmla_sparse.use_fp8_mixed_batch
 _upstream_bf16_flash_mla_kernel = (
     _flashmla_sparse.FlashMLASparseImpl._bf16_flash_mla_kernel
@@ -153,10 +150,7 @@ def _quantized_prefill_in_place(self) -> bool:
     Mirrors ``_bf16_flash_mla_kernel``'s own gate, so the call site and the
     kernel can never disagree about whether ``out`` will be honoured.
     """
-    return (
-        bool(sail_envs.VLLM_SAIL_SPARSE_MLA_FP8_PREFILL)
-        and not self.fp8_use_mixed_batch
-    )
+    return getattr(self, "_sail_quantized_prefill", False)
 
 
 def _quantized_kernel_out(
@@ -210,12 +204,7 @@ def _unsupported(reason: str) -> RuntimeError:
 def _require_quantized_prefill(use_dcp: bool) -> None:
     """Raise unless this deployment fits the quantized prefill kernel.
 
-    Called from ``use_fp8_mixed_batch``, which upstream runs while building the
-    metadata and the impl: ``get_current_vllm_config()`` is only set in that
-    context, not during forward. There is no fallback: the route the flag switched
-    is the one that produces the bf16 KV the quantized kernel needs, so a
-    deployment that does not fit turns the flag off instead of running upstream's
-    bf16 kernel on a route it never chose.
+    Run at layer construction while get_current_vllm_config() is available.
     """
     if not _FLASHMLA_QUANTIZED_AVAILABLE:
         raise _unsupported("flash_mla.flash_mla_sparse_quantized_fwd is not importable")
@@ -309,13 +298,38 @@ def use_fp8_mixed_batch(
     num_heads: int, use_hisparse: bool, use_dcp: bool
 ) -> bool:
     if sail_envs.VLLM_SAIL_SPARSE_MLA_FP8_PREFILL:
-        _require_quantized_prefill(use_dcp)
-        logger.info_once(
-            "VLLM_SAIL_SPARSE_MLA_FP8_PREFILL=1: sparse-MQA prefill takes the "
-            "separate prefill/decode path on PPU (fp8_use_mixed_batch=False)."
-        )
         return False
     return _upstream_use_fp8_mixed_batch(num_heads, use_hisparse, use_dcp)
+
+
+@patch(
+    _MODULE,
+    "FlashMLASparseImpl.__init__",
+    reason=(
+        "PCP+DCP gather and non-quantized caches skip use_fp8_mixed_batch. "
+        "Validate the actual layer before enabling quantized prefill."
+    ),
+    remove_when="upstream validates every sparse MLA layer for quantized prefill.",
+)
+@wraps(_upstream_init)
+def init_sparse_mla(self, *args, **kwargs):
+    _upstream_init(self, *args, **kwargs)
+    self._sail_quantized_prefill = False
+    if not sail_envs.VLLM_SAIL_SPARSE_MLA_FP8_PREFILL or self.fp8_use_mixed_batch:
+        return
+
+    if self.pcp_dcp_kv_gather:
+        raise _unsupported("PCP+DCP KV gather is unsupported")
+    if self.kv_cache_dtype != "fp8_ds_mla":
+        raise _unsupported(
+            f"layer kv cache dtype {self.kv_cache_dtype} is not fp8_ds_mla"
+        )
+    _require_quantized_prefill(self.dcp_world_size > 1)
+    self._sail_quantized_prefill = True
+    logger.info_once(
+        "VLLM_SAIL_SPARSE_MLA_FP8_PREFILL=1: sparse-MQA prefill takes the "
+        "separate prefill/decode path on PPU (fp8_use_mixed_batch=False)."
+    )
 
 
 @patch(
